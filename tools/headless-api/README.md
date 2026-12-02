@@ -585,7 +585,7 @@ place of `/template-ids/{template_id}`.
 | POST | `/vm-ids/{vm_id}/start` | Start; optional snapshot/branch and `openDisplay` settings |
 | POST | `/vm-ids/{vm_id}/shutdown` | Graceful shutdown |
 | POST | `/vm-ids/{vm_id}/stop` | Force-stop |
-| POST | `/vm-ids/{vm_id}/delete` | Delete VM |
+| POST | `/vm-ids/{vm_id}/delete` | Delete VM; a protected VM is refused with `403 vm_protected` |
 | GET, POST | `/templates` | List completed templates or create one |
 | GET, DELETE | `/template-ids/{template_id}` | Read/delete a template, or cancel a build where supported |
 | GET, POST, DELETE | `/vm-ids/{vm_id}/display` | Read viewer status, open/focus, or close |
@@ -622,7 +622,7 @@ Errors use this shape:
 | `202` | Lifecycle operation accepted asynchronously |
 | `400` | Invalid arguments, JSON, field types, indices, or request size |
 | `401` | Missing or invalid bearer token |
-| `403` | Requested guest feature has not granted access (`permission_denied`) |
+| `403` | Requested guest feature has not granted access (`permission_denied`), or the VM is protected (`vm_protected`) |
 | `404` | Resource, route, or session not found |
 | `405` | Unsupported HTTP method for the route |
 | `409` | Resource conflict or not ready; examples include `vm_running`, `vm_starting`, `vm_building`, `vms_active`, `no_display`, `display_not_ready`, `not_ready`, and `user_has_control` |
@@ -631,6 +631,43 @@ Errors use this shape:
 | `501` | Unsupported host/guest feature, key, or layout text (`not_supported`) |
 | `503` | Service busy or unavailable |
 | `504` | Operation timed out (`timeout`) |
+
+On a Windows host a VM is protected when its record in `vms.cfg`, in the App
+Sandbox data folder, contains the line `Protected=1`. The line is added or
+removed by hand while App Sandbox is closed; no API call and no window control
+changes it. VM status reports it as `protected`. A protected VM cannot be
+deleted, and its hardware identity and guest state isolation cannot be changed:
+these requests are refused with `403 vm_protected` and change nothing. In the
+window its delete button and the hardware identity part of its edit dialog are
+disabled.
+
+On a Windows host each VM has a hardware identity: seven values its guest sees
+as its hardware. They are `hardwareUuid`, `hardwareSerial`,
+`hardwareManufacturer`, `hardwareProduct`, `hardwareFamily`, `hardwareVersion`
+and `hardwareSku`, and VM status reports them. `POST /vms` accepts them for a
+new VM. `PUT /vm-ids/{vm_id}` changes them on a stopped, fully installed VM,
+and a change is used from the next start. A value that is not given is filled
+in once and then kept: the UUID and the serial number are generated, never the
+host's own, and the five names are copied from the host. An empty string clears
+a value, so that it is filled in again at the next start. A UUID that another
+VM has is refused with `409 hardware_uuid_in_use` before anything in the
+request is saved. Changing any of the seven
+changes the hardware the guest sees; a Windows guest may then ask to be
+activated again. A protected VM keeps its seven values: a request that would
+change one is refused before anything else in it is applied, and sending a
+value it already has is not a change.
+
+On a Windows host a Windows guest is started with guest state isolation unless
+`guestStateIsolation` is `false` for the VM. VM status reports the setting, and
+`PUT /vm-ids/{vm_id}` changes it on a stopped, fully installed VM, used from the
+next start. With isolation the host passes only `hardwareUuid` and
+`hardwareSerial` to the guest: the guest then shows the host layer's own maker
+and model names whatever the five name values are. Without isolation the VM is
+started without a TPM, because the host provides a TPM only together with
+isolation. A VM is always created with isolation, since Windows Setup needs the
+TPM: `POST /vms` refuses `guestStateIsolation` `false` with `400`. The setting
+is kept in the VM's record as the line `GuestStateIsolation=0` when it is off.
+A protected VM keeps its setting, like its seven identity values.
 
 ## Examples and product tests
 

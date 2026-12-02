@@ -974,6 +974,64 @@ static BOOL hcs_ensure_state_file(PCWSTR path, HRESULT (WINAPI *create_file)(PCW
     return SUCCEEDED(hr);
 }
 
+/* The hardware identity comes from the editable VM list (vms.cfg) and from the
+   API, so its characters are checked before they go into the VM definition. */
+BOOL hcs_valid_hardware_uuid(const wchar_t *uuid)
+{
+    int i;
+    if (wcslen(uuid) != 36) return FALSE;
+    for (i = 0; i < 36; i++) {
+        wchar_t c = uuid[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != L'-') return FALSE;
+        } else if (!((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'F') ||
+                     (c >= L'a' && c <= L'f'))) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+BOOL hcs_valid_hardware_serial(const wchar_t *serial)
+{
+    size_t i, length = wcslen(serial);
+    if (length == 0 || length > 39) return FALSE;
+    for (i = 0; i < length; i++) {
+        wchar_t c = serial[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') ||
+              (c >= L'a' && c <= L'z') || c == L'-'))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL hcs_valid_hardware_text(const wchar_t *text)
+{
+    size_t i, length = wcslen(text);
+    if (length > 64) return FALSE;
+    for (i = 0; i < length; i++)
+        if (text[i] < 0x20 || text[i] == 0x7F) return FALSE;
+    return TRUE;
+}
+
+/* Appends ,"name":"value" with the value escaped for JSON. An empty value adds
+   nothing, which leaves that field at the host layer's default. */
+static BOOL append_hardware_text(wchar_t *out, size_t cap, const wchar_t *name, const wchar_t *value)
+{
+    size_t pos = wcslen(out);
+    if (!value[0]) return TRUE;
+    if (!hcs_valid_hardware_text(value)) return FALSE;
+    if (pos + wcslen(name) + 2 * wcslen(value) + 8 >= cap) return FALSE;
+    pos += swprintf_s(out + pos, cap - pos, L",\"%s\":\"", name);
+    for (; *value; value++) {
+        if (*value == L'"' || *value == L'\\') out[pos++] = L'\\';
+        out[pos++] = *value;
+    }
+    out[pos++] = L'"';
+    out[pos] = L'\0';
+    return TRUE;
+}
+
 BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                        wchar_t *json_out, size_t json_out_chars)
 {
@@ -984,6 +1042,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t res_section[512];
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
+    wchar_t identity_section[2048];
     wchar_t nested_section[128];
     wchar_t security_section[512];
     wchar_t guest_state_section[1024];
@@ -1037,6 +1096,40 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     } else {
         wcscpy_s(secureboot_section, 512,
             L",\"ApplySecureBootTemplate\":\"Skip\"");
+    }
+
+    /* Hardware identity. Without it the host gives the VM a new SMBIOS UUID and
+       new serial numbers at every start, so the guest sees different hardware
+       each time. A VM whose record lacks the UUID or the serial number, or
+       holds a malformed value, is not started. */
+    identity_section[0] = L'\0';
+    if (config->hardware_uuid[0] || config->hardware_serial[0] ||
+        config->hardware_manufacturer[0] || config->hardware_product[0] ||
+        config->hardware_family[0] || config->hardware_version[0] || config->hardware_sku[0]) {
+        const size_t cap = ARRAYSIZE(identity_section);
+        if (!hcs_valid_hardware_uuid(config->hardware_uuid) ||
+            !hcs_valid_hardware_serial(config->hardware_serial)) {
+            ui_log(L"Error: VM \"%s\" has an invalid HardwareUuid or HardwareSerial in its record.",
+                   config->name);
+            return FALSE;
+        }
+        swprintf_s(identity_section, cap,
+            L",\"BaseBoardSerialNumber\":\"%s\""
+            L",\"ChassisSerialNumber\":\"%s\""
+            L",\"ChassisAssetTag\":\"%s\""
+            L",\"SystemInformation\":{\"UUID\":\"%s\",\"SerialNumber\":\"%s\"",
+            config->hardware_serial, config->hardware_serial, config->hardware_serial,
+            config->hardware_uuid, config->hardware_serial);
+        if (!append_hardware_text(identity_section, cap, L"Manufacturer", config->hardware_manufacturer) ||
+            !append_hardware_text(identity_section, cap, L"ProductName", config->hardware_product) ||
+            !append_hardware_text(identity_section, cap, L"Family", config->hardware_family) ||
+            !append_hardware_text(identity_section, cap, L"Version", config->hardware_version) ||
+            !append_hardware_text(identity_section, cap, L"SKUNumber", config->hardware_sku)) {
+            ui_log(L"Error: VM \"%s\" has an invalid hardware name in its record (over 64 characters or a control character).",
+                   config->name);
+            return FALSE;
+        }
+        wcscat_s(identity_section, cap, L"}");
     }
 
     wcscpy_s(dir, MAX_PATH, config->vhdx_path);
@@ -1098,7 +1191,13 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
        is bypassed via the autounattend LabConfig keys (disk_util.c). */
     security_section[0] = L'\0';
 #if !ASB_IS_ARM64
-    if (is_windows) {
+    /* With guest state isolation the host layer starts the VM in its "File"
+       firmware mode and hands the firmware only the UUID and the serial numbers
+       of the hardware identity, not the five names. A VM whose record has
+       GuestStateIsolation=0 is started without it, and then without a TPM as
+       well: the host layer refuses to create a VM that asks for a TPM without
+       isolation ("The system cannot find the file specified"). */
+    if (is_windows && !config->guest_isolation_off) {
         wcscpy_s(security_section, 512,
             L",\"SecuritySettings\":{"
             L"\"EnableTpm\":true,"
@@ -1202,6 +1301,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                     L"\"Console\":\"Default\""
                     L"%s"
                 L"}"
+                L"%s"
             L"},"
             L"\"ComputeTopology\":{"
                 L"\"Memory\":{"
@@ -1240,6 +1340,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         L"}",
         config->name,
         secureboot_section,
+        identity_section,
         config->ram_mb,
         config->cpu_cores,
         nested_section,

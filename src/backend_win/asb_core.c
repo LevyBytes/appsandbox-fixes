@@ -603,6 +603,35 @@ static void load_vm_state_json(VmInstance *vm)
     if (vm->legacy_disk_resize_supported) vm_save_state_json(vm);
 }
 
+/* ---- Hardware identity fields ---- */
+
+static const wchar_t *const g_hardware_record_names[ASB_HARDWARE_FIELD_COUNT] = {
+    L"HardwareUuid", L"HardwareSerial", L"HardwareManufacturer", L"HardwareProduct",
+    L"HardwareFamily", L"HardwareVersion", L"HardwareSku"
+};
+static const wchar_t *const g_hardware_json_names[ASB_HARDWARE_FIELD_COUNT] = {
+    L"hardwareUuid", L"hardwareSerial", L"hardwareManufacturer", L"hardwareProduct",
+    L"hardwareFamily", L"hardwareVersion", L"hardwareSku"
+};
+
+/* The buffer in a VM's record for one hardware identity field. */
+static wchar_t *hardware_field(VmInstance *vm, int field, size_t *capacity)
+{
+    wchar_t *buffer = NULL;
+    size_t count = 0;
+    switch (field) {
+    case ASB_HARDWARE_UUID: buffer = vm->hardware_uuid; count = ARRAYSIZE(vm->hardware_uuid); break;
+    case ASB_HARDWARE_SERIAL: buffer = vm->hardware_serial; count = ARRAYSIZE(vm->hardware_serial); break;
+    case ASB_HARDWARE_MANUFACTURER: buffer = vm->hardware_manufacturer; count = ARRAYSIZE(vm->hardware_manufacturer); break;
+    case ASB_HARDWARE_PRODUCT: buffer = vm->hardware_product; count = ARRAYSIZE(vm->hardware_product); break;
+    case ASB_HARDWARE_FAMILY: buffer = vm->hardware_family; count = ARRAYSIZE(vm->hardware_family); break;
+    case ASB_HARDWARE_VERSION: buffer = vm->hardware_version; count = ARRAYSIZE(vm->hardware_version); break;
+    case ASB_HARDWARE_SKU: buffer = vm->hardware_sku; count = ARRAYSIZE(vm->hardware_sku); break;
+    }
+    if (capacity) *capacity = count;
+    return buffer;
+}
+
 /* ---- Config file path ---- */
 
 static void get_config_path(wchar_t *out, size_t out_len)
@@ -786,6 +815,10 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"NetAdapter=%s\n", VM_AT(i).net_adapter);
         if (VM_AT(i).mac_address[0])
             fwprintf(f, L"MacAddress=%s\n", VM_AT(i).mac_address);
+        for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+            const wchar_t *value = hardware_field(&VM_AT(i), field, NULL);
+            if (value[0]) fwprintf(f, L"%s=%s\n", g_hardware_record_names[field], value);
+        }
         if (VM_AT(i).resources_iso_path[0] != L'\0')
             fwprintf(f, L"ResourcesIso=%s\n", VM_AT(i).resources_iso_path);
         if (VM_AT(i).nat_ip[0] != '\0')
@@ -806,6 +839,10 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"SshPubKey=%s\n", VM_AT(i).ssh_pubkey);
         if (VM_AT(i).install_complete)
             fwprintf(f, L"InstallComplete=1\n");
+        if (VM_AT(i).protected_vm)
+            fwprintf(f, L"Protected=1\n");
+        if (VM_AT(i).guest_isolation_off)
+            fwprintf(f, L"GuestStateIsolation=0\n");
         if (VM_AT(i).legacy_disk_resize_supported)
             fwprintf(f, L"DiskResizeSupported=1\n");
         fwprintf(f, L"\n");
@@ -976,6 +1013,14 @@ static void load_vm_list(void)
             wcscpy_s(vm->net_adapter, 256, line + 11);
         else if (wcsncmp(line, L"MacAddress=", 11) == 0)
             wcsncpy_s(vm->mac_address, ARRAYSIZE(vm->mac_address), line + 11, _TRUNCATE);
+        else if (wcsncmp(line, L"Hardware", 8) == 0) {
+            for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+                size_t capacity, length = wcslen(g_hardware_record_names[field]);
+                wchar_t *target = hardware_field(vm, field, &capacity);
+                if (wcsncmp(line, g_hardware_record_names[field], length) == 0 && line[length] == L'=')
+                    wcsncpy_s(target, capacity, line + length + 1, _TRUNCATE);
+            }
+        }
         else if (wcsncmp(line, L"ResourcesIso=", 13) == 0)
             wcscpy_s(vm->resources_iso_path, MAX_PATH, line + 13);
         else if (wcsncmp(line, L"NatIp=", 6) == 0)
@@ -999,6 +1044,10 @@ static void load_vm_list(void)
             wcsncpy_s(vm->ssh_pubkey, 512, line + 10, _TRUNCATE);
         else if (wcsncmp(line, L"InstallComplete=", 16) == 0)
             vm->install_complete = (_wtoi(line + 16) != 0);
+        else if (wcsncmp(line, L"Protected=", 10) == 0)
+            vm->protected_vm = (_wtoi(line + 10) != 0);
+        else if (wcsncmp(line, L"GuestStateIsolation=", 20) == 0)
+            vm->guest_isolation_off = (_wtoi(line + 20) == 0);
         else if (wcscmp(line, L"DiskResizeSupported=1") == 0) {
             vm->disk_resize_supported = TRUE;
             vm->legacy_disk_resize_supported = TRUE;
@@ -1300,6 +1349,159 @@ static HRESULT ensure_vm_mac_address(VmInstance *vm)
             if (i == g_vm_count) {
                 wcscpy_s(vm->mac_address, ARRAYSIZE(vm->mac_address), address);
                 break;
+            }
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return hr;
+}
+
+/* ---- Hardware identity: host values and generation ---- */
+
+/* This host's own SMBIOS system information. */
+typedef struct {
+    wchar_t uuid_shown[40];   /* UUID with the first three fields byte-swapped, as Windows shows it */
+    wchar_t uuid_plain[40];   /* the same UUID in plain byte order */
+    wchar_t text[ASB_HARDWARE_FIELD_COUNT][65];   /* the names, each at its ASB_HARDWARE_ index */
+} HostSystemInfo;
+
+/* Copies string number index (1-based, 0 = none) of an SMBIOS string set. */
+static void smbios_string(const BYTE *strings, const BYTE *end, BYTE index, wchar_t *out, int count)
+{
+    const BYTE *p = strings;
+    int length = 0, written;
+    out[0] = L'\0';
+    if (!index) return;
+    while (--index) {   /* skip the strings before it */
+        if (p >= end || !*p) return;
+        while (p < end && *p) p++;
+        p++;
+    }
+    while (p + length < end && p[length]) length++;
+    while (length && p[length - 1] == ' ') length--;
+    if (!length) return;
+    written = MultiByteToWideChar(CP_UTF8, 0, (const char *)p, length, out, count - 1);
+    out[written > 0 ? written : 0] = L'\0';
+    if (!hcs_valid_hardware_text(out)) out[0] = L'\0';
+}
+
+/* Reads the system information structure (type 1) of this host's firmware
+   table. Returns FALSE when the table cannot be read. */
+static BOOL read_host_system_info(HostSystemInfo *info)
+{
+    DWORD size = GetSystemFirmwareTable('RSMB', 0, NULL, 0);
+    BYTE *table, *p, *end;
+    BOOL found = FALSE;
+
+    ZeroMemory(info, sizeof(*info));
+    if (size < 8) return FALSE;
+    table = (BYTE *)malloc(size);
+    if (!table) return FALSE;
+    if (GetSystemFirmwareTable('RSMB', 0, table, size) != size) {
+        free(table);
+        return FALSE;
+    }
+    p = table + 8;   /* skip the RawSMBIOSData header */
+    end = table + size;
+    while (p + 4 <= end) {
+        BYTE type = p[0], length = p[1];
+        const BYTE *strings;
+        if (length < 4 || p + length > end) break;
+        strings = p + length;
+        if (type == 1 && length >= 0x19) {
+            const BYTE *u = p + 8;
+            swprintf_s(info->uuid_shown, ARRAYSIZE(info->uuid_shown),
+                L"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6],
+                u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+            swprintf_s(info->uuid_plain, ARRAYSIZE(info->uuid_plain),
+                L"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+            smbios_string(strings, end, p[4], info->text[ASB_HARDWARE_MANUFACTURER], 65);
+            smbios_string(strings, end, p[5], info->text[ASB_HARDWARE_PRODUCT], 65);
+            smbios_string(strings, end, p[6], info->text[ASB_HARDWARE_VERSION], 65);
+            if (length >= 0x1B) {
+                smbios_string(strings, end, p[0x19], info->text[ASB_HARDWARE_SKU], 65);
+                smbios_string(strings, end, p[0x1A], info->text[ASB_HARDWARE_FAMILY], 65);
+            }
+            found = TRUE;
+            break;
+        }
+        p = (BYTE *)strings;
+        while (p + 1 < end && (p[0] || p[1])) p++;
+        p += 2;
+    }
+    free(table);
+    return found;
+}
+
+/* A VM must never carry the hardware UUID of the machine it runs on. */
+static BOOL is_host_hardware_uuid(const wchar_t *uuid)
+{
+    HostSystemInfo host;
+    if (!uuid[0] || !read_host_system_info(&host)) return FALSE;
+    return _wcsicmp(uuid, host.uuid_shown) == 0 || _wcsicmp(uuid, host.uuid_plain) == 0;
+}
+
+static BOOL hardware_uuid_in_use(const wchar_t *uuid, const VmInstance *except)
+{
+    for (int i = 0; i < g_vm_count; i++)
+        if (&VM_AT(i) != except && _wcsicmp(uuid, VM_AT(i).hardware_uuid) == 0) return TRUE;
+    return FALSE;
+}
+
+/* Completes a VM's hardware identity; the values are then kept in vms.cfg and
+   used at every start. A missing UUID or serial number is generated. A missing
+   name (manufacturer, product, family, version, SKU) is copied from this host.
+   Returns S_OK when a value was added (the caller saves the VM list) and
+   S_FALSE when nothing was missing. */
+static HRESULT ensure_vm_hardware_identity(VmInstance *vm)
+{
+    HRESULT hr = S_FALSE;
+    HostSystemInfo host;
+    EnterCriticalSection(&g_cs);
+    while (!vm->hardware_uuid[0]) {
+        GUID id;
+        wchar_t uuid[40];
+        hr = CoCreateGuid(&id);
+        if (FAILED(hr)) break;
+        swprintf_s(uuid, ARRAYSIZE(uuid),
+            L"%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            id.Data1, id.Data2, id.Data3, id.Data4[0], id.Data4[1], id.Data4[2],
+            id.Data4[3], id.Data4[4], id.Data4[5], id.Data4[6], id.Data4[7]);
+        if (is_host_hardware_uuid(uuid) || hardware_uuid_in_use(uuid, vm)) continue;
+        wcscpy_s(vm->hardware_uuid, ARRAYSIZE(vm->hardware_uuid), uuid);
+        hr = S_OK;
+    }
+    if (SUCCEEDED(hr) && !vm->hardware_serial[0]) {
+        GUID id;
+        HRESULT serial_hr = CoCreateGuid(&id);
+        if (FAILED(serial_hr)) {
+            hr = serial_hr;
+        } else {
+            /* Same shape as the serial numbers the host generates:
+               six groups of four digits and one of two. */
+            unsigned long long high, low;
+            wchar_t digits[27];
+            memcpy(&high, &id, sizeof(high));
+            memcpy(&low, (const BYTE *)&id + sizeof(high), sizeof(low));
+            swprintf_s(digits, ARRAYSIZE(digits), L"%013llu%013llu",
+                       high % 10000000000000ULL, low % 10000000000000ULL);
+            swprintf_s(vm->hardware_serial, ARRAYSIZE(vm->hardware_serial),
+                       L"%.4s-%.4s-%.4s-%.4s-%.4s-%.4s-%.2s",
+                       digits, digits + 4, digits + 8, digits + 12, digits + 16,
+                       digits + 20, digits + 24);
+            hr = S_OK;
+        }
+    }
+    if (SUCCEEDED(hr) && read_host_system_info(&host)) {
+        for (int field = ASB_HARDWARE_MANUFACTURER; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+            size_t capacity;
+            wchar_t *target = hardware_field(vm, field, &capacity);
+            if (!target[0] && host.text[field][0]) {
+                wcscpy_s(target, capacity, host.text[field]);
+                hr = S_OK;
             }
         }
     }
@@ -3668,6 +3870,34 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         wcscpy_s(cfg.mac_address, ARRAYSIZE(cfg.mac_address), inst->mac_address);
     }
 
+    /* Hardware identity: values given by the caller first, the rest filled in. */
+    for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+        const wchar_t *value = config->hardware[field];
+        const wchar_t *error;
+        size_t capacity;
+        wchar_t *target = hardware_field(inst, field, &capacity);
+        if (!value || !value[0]) continue;
+        error = asb_validate_hardware_value(field, value);
+        if (!error && field == ASB_HARDWARE_UUID && hardware_uuid_in_use(value, inst))
+            error = L"Another VM already uses this hardware UUID.";
+        if (error) {
+            asb_log(L"Error: %s", error);
+            asb_alert(error);
+            return E_INVALIDARG;
+        }
+        wcscpy_s(target, capacity, value);
+        if (field == ASB_HARDWARE_UUID) _wcsupr_s(target, capacity);
+    }
+    hr = ensure_vm_hardware_identity(inst);
+    if (FAILED(hr)) return hr;
+    wcscpy_s(cfg.hardware_uuid, ARRAYSIZE(cfg.hardware_uuid), inst->hardware_uuid);
+    wcscpy_s(cfg.hardware_serial, ARRAYSIZE(cfg.hardware_serial), inst->hardware_serial);
+    wcscpy_s(cfg.hardware_manufacturer, ARRAYSIZE(cfg.hardware_manufacturer), inst->hardware_manufacturer);
+    wcscpy_s(cfg.hardware_product, ARRAYSIZE(cfg.hardware_product), inst->hardware_product);
+    wcscpy_s(cfg.hardware_family, ARRAYSIZE(cfg.hardware_family), inst->hardware_family);
+    wcscpy_s(cfg.hardware_version, ARRAYSIZE(cfg.hardware_version), inst->hardware_version);
+    wcscpy_s(cfg.hardware_sku, ARRAYSIZE(cfg.hardware_sku), inst->hardware_sku);
+
     {
         wchar_t parent[MAX_PATH], default_dir[MAX_PATH];
         const wchar_t *error = resolve_disk_directory(cfg.name, config->disk_directory,
@@ -4013,6 +4243,20 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         if (FAILED(hr)) return hr;
         if (hr == S_OK) save_vm_list();
     }
+    {
+        HRESULT hr = ensure_vm_hardware_identity(inst);
+        if (FAILED(hr)) return hr;
+        if (hr == S_OK) {
+            asb_log(L"VM \"%s\": missing hardware identity values were filled in and saved.", inst->name);
+            save_vm_list();
+        }
+        if (is_host_hardware_uuid(inst->hardware_uuid)) {
+            asb_log(L"Error: VM \"%s\" has this host's hardware UUID in its record and was not started.",
+                    inst->name);
+            asb_alert(L"This VM's record holds the host's hardware UUID. Clear the VM's hardware UUID and start the VM again.");
+            return E_ACCESSDENIED;
+        }
+    }
 
     /* Switch to snapshot/base branch before booting */
     if (snap_idx >= 0 || snap_idx == -2) {
@@ -4072,6 +4316,14 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.gpu_id, ARRAYSIZE(args->config.gpu_id), inst->gpu_id);
         args->config.network_mode = inst->network_mode;
         wcscpy_s(args->config.mac_address, ARRAYSIZE(args->config.mac_address), inst->mac_address);
+        wcscpy_s(args->config.hardware_uuid, ARRAYSIZE(args->config.hardware_uuid), inst->hardware_uuid);
+        wcscpy_s(args->config.hardware_serial, ARRAYSIZE(args->config.hardware_serial), inst->hardware_serial);
+        wcscpy_s(args->config.hardware_manufacturer, ARRAYSIZE(args->config.hardware_manufacturer), inst->hardware_manufacturer);
+        wcscpy_s(args->config.hardware_product, ARRAYSIZE(args->config.hardware_product), inst->hardware_product);
+        wcscpy_s(args->config.hardware_family, ARRAYSIZE(args->config.hardware_family), inst->hardware_family);
+        wcscpy_s(args->config.hardware_version, ARRAYSIZE(args->config.hardware_version), inst->hardware_version);
+        wcscpy_s(args->config.hardware_sku, ARRAYSIZE(args->config.hardware_sku), inst->hardware_sku);
+        args->config.guest_isolation_off = inst->guest_isolation_off;
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
         args->config.ssh_enabled = inst->ssh_enabled;
@@ -4198,6 +4450,10 @@ static HRESULT delete_instance(AsbVm vm,BOOL template_resource)
     if (idx < 0) return E_INVALIDARG;
     inst = &VM_AT(idx);
     if (!!inst->is_template!=!!template_resource) return E_INVALIDARG;
+    if (inst->protected_vm) {
+        asb_log(L"VM \"%s\" is protected and was not deleted.", inst->name);
+        return ASB_E_VM_PROTECTED;
+    }
     if (inst->building_vhdx || inst->starting) return E_ACCESSDENIED;
     if (inst->start_thread) WaitForSingleObject(inst->start_thread, INFINITE);
     if (!get_vm_disk_root(inst->vhdx_path, dir)) return E_INVALIDARG;
@@ -4433,6 +4689,111 @@ ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name)
     if (idx < 0) return E_INVALIDARG;
     if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     return name && !wcscmp(VM_AT(idx).name,name)?S_FALSE:E_INVALIDARG;
+}
+
+ASB_API const wchar_t *asb_hardware_field_json_name(int field)
+{
+    return field >= 0 && field < ASB_HARDWARE_FIELD_COUNT ? g_hardware_json_names[field] : L"";
+}
+
+ASB_API const wchar_t *asb_validate_hardware_value(int field, const wchar_t *value)
+{
+    if (field < 0 || field >= ASB_HARDWARE_FIELD_COUNT || !value)
+        return L"Unknown hardware identity field.";
+    if (!value[0]) return NULL;   /* empty = filled in again at the next start */
+    if (field == ASB_HARDWARE_UUID) {
+        if (!hcs_valid_hardware_uuid(value))
+            return L"hardwareUuid must be 32 hexadecimal digits in the form 8-4-4-4-12.";
+        if (is_host_hardware_uuid(value))
+            return L"hardwareUuid must not be this host's own hardware UUID.";
+        return NULL;
+    }
+    if (field == ASB_HARDWARE_SERIAL)
+        return hcs_valid_hardware_serial(value) ? NULL
+            : L"hardwareSerial may hold up to 39 letters, digits and hyphens.";
+    return hcs_valid_hardware_text(value) ? NULL
+        : L"Hardware names may hold up to 64 characters and no control characters.";
+}
+
+ASB_API const wchar_t *asb_vm_hardware_value(AsbVm vm, int field)
+{
+    VmInstance *inst = vm_inst(vm);
+    const wchar_t *value = inst ? hardware_field(inst, field, NULL) : NULL;
+    return value ? value : L"";
+}
+
+ASB_API HRESULT asb_vm_set_hardware_value(AsbVm vm, int field, const wchar_t *value)
+{
+    int idx = vm_index_of(vm);
+    size_t capacity;
+    wchar_t *target, next[65], previous[65];
+
+    if (idx < 0) return E_INVALIDARG;
+    target = hardware_field(&VM_AT(idx), field, &capacity);
+    if (!target || asb_validate_hardware_value(field, value)) return E_INVALIDARG;
+    wcscpy_s(next, ARRAYSIZE(next), value);
+    if (field == ASB_HARDWARE_UUID) _wcsupr_s(next, ARRAYSIZE(next));
+    /* A protected VM keeps its hardware identity; the same value again is not a change. */
+    if (VM_AT(idx).protected_vm &&
+        (field == ASB_HARDWARE_UUID ? _wcsicmp(target, next) : wcscmp(target, next)) != 0) {
+        asb_log(L"VM \"%s\" is protected; its %s was not changed.",
+                VM_AT(idx).name, g_hardware_record_names[field]);
+        return ASB_E_VM_PROTECTED;
+    }
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
+    if (wcscmp(target, next) == 0) return S_OK;
+    if (field == ASB_HARDWARE_UUID && next[0] && hardware_uuid_in_use(next, &VM_AT(idx)))
+        return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+    wcscpy_s(previous, ARRAYSIZE(previous), target);
+    wcscpy_s(target, capacity, next);
+    if (!save_vm_list()) {
+        wcscpy_s(target, capacity, previous);
+        return E_FAIL;
+    }
+    if (next[0])
+        asb_log(L"VM \"%s\": %s set to \"%s\"; used from the next start.",
+                VM_AT(idx).name, g_hardware_record_names[field], next);
+    else
+        asb_log(L"VM \"%s\": %s cleared; it is filled in again at the next start.",
+                VM_AT(idx).name, g_hardware_record_names[field]);
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API BOOL asb_hardware_uuid_in_use(AsbVm vm, const wchar_t *uuid)
+{
+    return uuid && uuid[0] && hardware_uuid_in_use(uuid, vm_inst(vm));
+}
+
+ASB_API BOOL asb_vm_guest_isolation(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    return inst ? !inst->guest_isolation_off : TRUE;
+}
+
+ASB_API HRESULT asb_vm_set_guest_isolation(AsbVm vm, BOOL enabled)
+{
+    int idx = vm_index_of(vm);
+    BOOL off = !enabled;
+
+    if (idx < 0) return E_INVALIDARG;
+    /* The setting decides which hardware identity values the guest sees, so a
+       protected VM keeps it; the same setting again is not a change. */
+    if (VM_AT(idx).protected_vm && !VM_AT(idx).guest_isolation_off != !off) {
+        asb_log(L"VM \"%s\" is protected; its guest state isolation was not changed.", VM_AT(idx).name);
+        return ASB_E_VM_PROTECTED;
+    }
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
+    if (!VM_AT(idx).guest_isolation_off == !off) return S_OK;
+    VM_AT(idx).guest_isolation_off = off;
+    if (!save_vm_list()) {
+        VM_AT(idx).guest_isolation_off = !off;
+        return E_FAIL;
+    }
+    asb_log(L"VM \"%s\": guest state isolation turned %s; used from the next start.",
+            VM_AT(idx).name, enabled ? L"on" : L"off");
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
 }
 
 ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb)

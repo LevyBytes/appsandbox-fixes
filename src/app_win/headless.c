@@ -304,8 +304,16 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos = append_wstr(out, cap, pos, v->gpu_name);
     pos += sprintf_s(out + pos, cap - pos, ",\"netAdapter\":");
     pos = append_wstr(out, cap, pos, v->net_adapter);
-    pos += sprintf_s(out + pos, cap - pos, ",\"diskResizeSupported\":%s,\"agentVersion\":\"%s\"}",
-        v->disk_resize_supported ? "true" : "false", version[0] ? version : "unknown");
+    pos += sprintf_s(out + pos, cap - pos,
+        ",\"diskResizeSupported\":%s,\"agentVersion\":\"%s\",\"protected\":%s",
+        v->disk_resize_supported ? "true" : "false", version[0] ? version : "unknown",
+        v->protected_vm ? "true" : "false");
+    for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+        pos += sprintf_s(out + pos, cap - pos, ",\"%ls\":", asb_hardware_field_json_name(field));
+        pos = append_wstr(out, cap, pos, asb_vm_hardware_value((AsbVm)v, field));
+    }
+    pos += sprintf_s(out + pos, cap - pos, ",\"guestStateIsolation\":%s}",
+        v->guest_isolation_off ? "false" : "true");
     return pos;
 }
 
@@ -1283,6 +1291,26 @@ static BOOL validate_body(const wchar_t *body)
 
 /* ---- Request dispatch. Returns 1 if the daemon should stop. ---- */
 
+/* Reads the optional hardware identity fields (hardwareUuid, ...) of a create
+   or edit body and checks them. given[] says which fields the body carries.
+   Returns NULL, or the reason the body is refused. */
+static const wchar_t *read_hardware_fields(const wchar_t *body,
+    wchar_t values[ASB_HARDWARE_FIELD_COUNT][66], BOOL given[ASB_HARDWARE_FIELD_COUNT])
+{
+    for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+        const wchar_t *name = asb_hardware_field_json_name(field);
+        const wchar_t *error;
+        values[field][0] = L'\0';
+        given[field] = api_json_has_key(body, name);
+        if (!given[field]) continue;
+        if (!api_json_get_string(body, name, values[field], 66))
+            return L"Hardware identity fields must be strings of at most 64 characters.";
+        error = asb_validate_hardware_value(field, values[field]);
+        if (error) return error;
+    }
+    return NULL;
+}
+
 static int handle_request(PHTTP_REQUEST req)
 {
     const wchar_t *path = req->CookedUrl.pAbsPath ? req->CookedUrl.pAbsPath : L"/";
@@ -1394,6 +1422,8 @@ static int handle_request(PHTTP_REQUEST req)
             wchar_t disk_directory[MAX_PATH + 1]={0};
             wchar_t gpu_id[512]={0};
             char nu[256]={0};
+            wchar_t hardware[ASB_HARDWARE_FIELD_COUNT][66];
+            BOOL hardware_given[ASB_HARDWARE_FIELD_COUNT];
             if (!validate_body(body)) {
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
                          "Request body must contain valid UTF-8 JSON without NUL bytes.");
@@ -1461,6 +1491,18 @@ static int handle_request(PHTTP_REQUEST req)
             cfg.net_adapter = adapter;
             cfg.disk_directory = disk_directory;
             cfg.gpu_id = gpu_id;
+            {
+                const wchar_t *hardware_error = read_hardware_fields(body, hardware, hardware_given);
+                if (hardware_error) {
+                    char message[512] = {0};
+                    WideCharToMultiByte(CP_UTF8, 0, hardware_error, -1, message, sizeof(message), NULL, NULL);
+                    SecureZeroMemory(pass, sizeof(pass));
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg", message);
+                    return 0;
+                }
+                for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++)
+                    if (hardware_given[field]) cfg.hardware[field] = hardware[field];
+            }
             if (api_json_get_int(body, L"ramMb", &iv)) cfg.ram_mb = (DWORD)iv;
             if (api_json_get_int(body, L"hddGb", &iv)) cfg.hdd_gb = (DWORD)iv;
             if (api_json_get_int(body, L"cpuCores", &iv)) cfg.cpu_cores = (DWORD)iv;
@@ -1480,6 +1522,13 @@ static int handle_request(PHTTP_REQUEST req)
             if (api_json_get_bool(body, L"sshEnabled", &bv)) cfg.ssh_enabled = bv;
             if (api_json_get_bool(body, L"sshDeployKey", &bv)) cfg.ssh_deploy_key = bv;
             if (api_json_get_bool(body, L"isTemplate", &bv)) cfg.is_template = bv;
+            if (api_json_get_bool(body, L"guestStateIsolation", &bv) && !bv) {
+                /* Windows Setup needs the TPM, and the TPM needs isolation. */
+                SecureZeroMemory(pass, sizeof(pass));
+                send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                         "A VM is created with guest state isolation. Turn it off with an edit after the VM is installed.");
+                return 0;
+            }
             if (!wcscmp(path,L"/v1/templates")) cfg.is_template=TRUE;
             if (asb_api_guest_support(1,os,cfg.is_template)==ERROR_CALL_NOT_IMPLEMENTED) {
                 SecureZeroMemory(pass,sizeof(pass));
@@ -1603,6 +1652,10 @@ static int handle_request(PHTTP_REQUEST req)
                 int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
                 BOOL has_gpu, has_adapter, has_network_mode;
                 HRESULT hr = S_OK;
+                wchar_t hardware[ASB_HARDWARE_FIELD_COUNT][66];
+                BOOL hardware_given[ASB_HARDWARE_FIELD_COUNT];
+                BOOL has_isolation;
+                int isolation = 1;
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
                    produce. The GUI likewise disables the edit control while a VM is
@@ -1625,6 +1678,41 @@ static int handle_request(PHTTP_REQUEST req)
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
                              "Request body must contain valid UTF-8 JSON without NUL bytes.");
                     return 0;
+                }
+                {
+                    const wchar_t *hardware_error = read_hardware_fields(body, hardware, hardware_given);
+                    if (hardware_error) {
+                        char message[512] = {0};
+                        WideCharToMultiByte(CP_UTF8, 0, hardware_error, -1, message, sizeof(message), NULL, NULL);
+                        send_err(req->RequestId, 400, "Bad Request", "invalid_arg", message);
+                        return 0;
+                    }
+                }
+                has_isolation = api_json_has_key(body, L"guestStateIsolation");
+                if (has_isolation && !api_json_get_bool(body, L"guestStateIsolation", &isolation)) {
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "guestStateIsolation must be true or false.");
+                    return 0;
+                }
+                if (inst->protected_vm) {
+                    /* A protected VM keeps its hardware identity and its guest
+                       state isolation. This is checked before anything else in
+                       the request is applied. */
+                    if (has_isolation && !isolation != !asb_vm_guest_isolation(vm)) {
+                        send_err(req->RequestId, 403, "Forbidden", "vm_protected",
+                                 "this VM is protected; its guest state isolation cannot be changed");
+                        return 0;
+                    }
+                    for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+                        const wchar_t *current = asb_vm_hardware_value(vm, field);
+                        if (!hardware_given[field]) continue;
+                        if ((field == ASB_HARDWARE_UUID ? _wcsicmp(current, hardware[field])
+                                                        : wcscmp(current, hardware[field])) != 0) {
+                            send_err(req->RequestId, 403, "Forbidden", "vm_protected",
+                                     "this VM is protected; its hardware identity cannot be changed");
+                            return 0;
+                        }
+                    }
                 }
                 has_gpu = api_json_has_key(body, L"gpuMode") || api_json_has_key(body, L"gpuId");
                 if (has_gpu) {
@@ -1655,6 +1743,14 @@ static int handle_request(PHTTP_REQUEST req)
                     !api_json_get_string(body, L"netAdapter", adapter, ARRAYSIZE(adapter)))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","netAdapter requires External networking and a string of at most 255 UTF-16 code units.");return 0;
                 }
+                /* A hardware UUID that another VM has is refused here, before
+                   any setting of the request is saved. */
+                if (hardware_given[ASB_HARDWARE_UUID] &&
+                    asb_hardware_uuid_in_use(vm, hardware[ASB_HARDWARE_UUID])) {
+                    send_err(req->RequestId, 409, "Conflict", "hardware_uuid_in_use",
+                             "another VM already uses this hardware UUID");
+                    return 0;
+                }
                 if (hdd_gb) {
                     hr = asb_vm_set_disk_size(vm, (DWORD)hdd_gb);
                     if (hr == E_INVALIDARG) {
@@ -1684,6 +1780,26 @@ static int handle_request(PHTTP_REQUEST req)
                     hr = asb_vm_set_cpu(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && has_gpu)
                     hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
+                for (int field = 0; SUCCEEDED(hr) && field < ASB_HARDWARE_FIELD_COUNT; field++)
+                    if (hardware_given[field]) hr = asb_vm_set_hardware_value(vm, field, hardware[field]);
+                if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+                    send_err(req->RequestId, 409, "Conflict", "hardware_uuid_in_use",
+                             "another VM already uses this hardware UUID");
+                    return 0;
+                }
+                if (hr == ASB_E_VM_PROTECTED) {
+                    send_err(req->RequestId, 403, "Forbidden", "vm_protected",
+                             "this VM is protected; its hardware identity cannot be changed");
+                    return 0;
+                }
+                if (SUCCEEDED(hr) && has_isolation) {
+                    hr = asb_vm_set_guest_isolation(vm, isolation != 0);
+                    if (hr == ASB_E_VM_PROTECTED) {
+                        send_err(req->RequestId, 403, "Forbidden", "vm_protected",
+                                 "this VM is protected; its guest state isolation cannot be changed");
+                        return 0;
+                    }
+                }
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);
@@ -1731,6 +1847,13 @@ static int handle_request(PHTTP_REQUEST req)
                 send_err(req->RequestId, 409, "Conflict", "vm_building",
                          "cannot delete a VM while it is building/staging; "
                          "wait for the build to finish, then delete");
+                return 0;
+            }
+            /* A protected VM (Protected=1 in its vms.cfg record) is never
+               deleted, and the request changes nothing about it. */
+            if (dv && dv->protected_vm) {
+                send_err(req->RequestId, 403, "Forbidden", "vm_protected",
+                         "this VM is protected and cannot be deleted");
                 return 0;
             }
             if (dv && g_gui_hwnd) ui_display_close(dv->unique_id);

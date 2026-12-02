@@ -694,13 +694,37 @@ onNetModeChange();
 
 /* ---- Create VM ---- */
 
+/* Hardware identity of a VM (Windows hosts): the API name of each field and the
+   id of its input. The create form has the names only; the edit dialog also
+   has the UUID and the serial number, with ids that start with "edit-". */
+var HARDWARE_NAME_FIELDS = [
+    ['hardwareManufacturer', 'hw-manufacturer'], ['hardwareProduct', 'hw-product'],
+    ['hardwareFamily', 'hw-family'], ['hardwareVersion', 'hw-version'], ['hardwareSku', 'hw-sku']
+];
+var HARDWARE_EDIT_FIELDS = HARDWARE_NAME_FIELDS.concat([['hardwareUuid', 'hw-uuid'], ['hardwareSerial', 'hw-serial']]);
+
+function hardwareValueError(key, value) {
+    if (!value) return '';
+    if (key === 'hardwareUuid')
+        return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value) ? '' :
+            'Hardware UUID must be 32 hexadecimal digits in the form 8-4-4-4-12.';
+    if (key === 'hardwareSerial')
+        return /^[0-9A-Za-z-]{1,39}$/.test(value) ? '' : 'Hardware serial may hold up to 39 letters, digits and hyphens.';
+    if (value.length > 64) return 'Hardware names may hold up to 64 characters.';
+    for (var i = 0; i < value.length; i++) {
+        var code = value.charCodeAt(i);
+        if (code < 32 || code === 127) return 'Hardware names cannot contain control characters.';
+    }
+    return '';
+}
+
 function gatherConfig() {
     var osType = document.getElementById('os-type').value;
     var gpu = selectedGpu('gpu-mode');
     /* Same ISO-picker path for Windows and Linux. The cloud-image
        Linux-version dropdown is dormant (see applyOsTypeUI). */
     var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
-    return {
+    var config = {
         name:        document.getElementById('vm-name').value.trim(),
         osType:      osType,
         imagePath:   imagePath,
@@ -723,6 +747,13 @@ function gatherConfig() {
         sshEnabled:  document.getElementById('ssh-enabled').checked,
         sshDeployKey: document.getElementById('ssh-deploy-key').checked
     };
+    if (!hostBridge.isMac && osType === 'windows11') {
+        HARDWARE_NAME_FIELDS.forEach(function(field) {
+            var value = document.getElementById(field[1]).value.trim();
+            if (value) config[field[0]] = value;
+        });
+    }
+    return config;
 }
 
 /* "Deploy SSH key" depends on "SSH Server": grey it out (and clear it) unless
@@ -736,6 +767,7 @@ function onSshToggle() {
 
 function clearCreateForm() {
     document.getElementById('image-path').value = '';
+    HARDWARE_NAME_FIELDS.forEach(function(field) { document.getElementById(field[1]).value = ''; });
     selectTemplate('', templateDefaultLabel());
     updateCreateButtons();
 }
@@ -1113,7 +1145,8 @@ function buildRowCells(vm, i, statusTd) {
         sshCell,
         makeIconCell('shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
         makeIconCell('stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
-        makeIconCell('delete', '\uD83D\uDDD1\uFE0F', !bld, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '', 'Delete this VM and its virtual disks'),
+        makeIconCell('delete', '\uD83D\uDDD1\uFE0F', !bld && !vm.protected, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '',
+            vm.protected ? 'This VM is protected and cannot be deleted' : 'Delete this VM and its virtual disks'),
         makeIconCell('edit', '\u270F\uFE0F', canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, '', 'Edit VM configuration — VM must be stopped and fully installed'),
     );
     return cells;
@@ -1178,7 +1211,7 @@ function renderVmTable() {
         var sig = [
             i, i === selectedVm, vm.name,
             vm.running, vm.starting, vm.buildingVhdx, vm.shuttingDown, vm.agentOnline,
-            vm.agentVersion,
+            vm.agentVersion, vm.protected,
             vm.installComplete, vm.isTemplate,
             vm.sshEnabled, vm.sshState, vm.sshPort,
             vm.osType, vm.osName, vm.ramMb, vm.hddGb, vm.cpuCores,
@@ -1291,6 +1324,15 @@ function openEditVmModal(idx) {
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
     onNetModeChange('edit-');
+    HARDWARE_EDIT_FIELDS.forEach(function(field) {
+        var input = document.getElementById('edit-' + field[1]);
+        input.value = vm[field[0]] || '';
+    });
+    document.getElementById('edit-hw-isolation').checked = vm.guestStateIsolation !== false;
+    var hardwareNote = document.getElementById('edit-hw-note');
+    if (!hardwareNote.dataset.text) hardwareNote.dataset.text = hardwareNote.textContent;
+    hardwareNote.textContent = vm.protected
+        ? 'This VM is protected. Its hardware identity and guest state isolation cannot be changed.' : hardwareNote.dataset.text;
     updateEditVmModal();
     document.getElementById('edit-vm-overlay').classList.add('active');
     document.getElementById('edit-ram-size').focus();
@@ -1323,6 +1365,10 @@ function editVmValues() {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
+        HARDWARE_EDIT_FIELDS.forEach(function(field) {
+            values[field[0]] = document.getElementById('edit-' + field[1]).value.trim();
+        });
+        values.guestStateIsolation = document.getElementById('edit-hw-isolation').checked;
     }
     return values;
 }
@@ -1336,6 +1382,12 @@ function editVmValidationError(values) {
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
         return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+    if (!hostBridge.isMac) {
+        for (var i = 0; i < HARDWARE_EDIT_FIELDS.length; i++) {
+            var hardwareError = hardwareValueError(HARDWARE_EDIT_FIELDS[i][0], values[HARDWARE_EDIT_FIELDS[i][0]]);
+            if (hardwareError) return hardwareError;
+        }
+    }
     return '';
 }
 
@@ -1351,6 +1403,7 @@ function updateEditVmModal() {
     disk.min = vm.hddGb;
     if (!hostBridge.isMac) {
         fields.networkMode = 'edit-net-mode';
+        HARDWARE_EDIT_FIELDS.forEach(function(field) { fields[field[0]] = 'edit-' + field[1]; });
         if (vm.netAdapter !== editVmState.initial.netAdapter) {
             if (values.netAdapter === (editVmState.initial.netAdapter || '')) {
                 editVmState.netAdapter = vm.netAdapter || '';
@@ -1382,6 +1435,11 @@ function updateEditVmModal() {
     document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select').forEach(function(el) {
         el.disabled = !!disabled;
     });
+    if (vm.protected) {
+        /* A protected VM keeps its hardware identity and its guest state isolation. */
+        HARDWARE_EDIT_FIELDS.forEach(function(field) { document.getElementById('edit-' + field[1]).disabled = true; });
+        document.getElementById('edit-hw-isolation').disabled = true;
+    }
     var diskError = vm.hasSnapshots ? 'Disk growth requires a VM without snapshots or branches.' : vm.diskResizeAgentError;
     disk.disabled = disabled || !!diskError;
     disk.parentElement.title = diskError || '';
@@ -1430,6 +1488,16 @@ async function saveEditVm() {
     if (!hostBridge.isMac && gpuSelectionValue(values) !== gpuSelectionValue(draft.initial) &&
         gpuSelectionValue(values) !== gpuSelectionValue(vm)) {
         edits.push({ field: 'gpuMode', value: String(values.gpuMode), gpuId: values.gpuId });
+    }
+    if (!hostBridge.isMac) {
+        HARDWARE_EDIT_FIELDS.forEach(function(field) {
+            var key = field[0];
+            if (values[key] !== (draft.initial[key] || '') && values[key] !== (vm[key] || ''))
+                edits.push({ field: key, value: values[key] });
+        });
+        if (values.guestStateIsolation !== (draft.initial.guestStateIsolation !== false) &&
+            values.guestStateIsolation !== (vm.guestStateIsolation !== false))
+            edits.push({ field: 'guestStateIsolation', value: String(values.guestStateIsolation) });
     }
 
     if (values.hddGb > vm.hddGb) {
@@ -1531,6 +1599,7 @@ function showForceStopModal(idx) {
 function onDeleteVm(idx) {
     var vm = vms[idx];
     if (!vm) return;
+    if (vm.protected) return;
     if (vm.isTemplate) { onStopVm(idx); return; }
     showModal(
         'Confirm Delete',

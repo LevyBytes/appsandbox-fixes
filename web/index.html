@@ -164,6 +164,23 @@
                 <label title="Exposes the VM's sshd on a host-loopback port, tunnelled over vsock"><input type="checkbox" id="ssh-enabled" onchange="onSshToggle()"> SSH Server</label>
                 <label title="Deploy the AppSandbox SSH public key so you can connect with key auth (requires SSH Server)"><input type="checkbox" id="ssh-deploy-key" disabled> Deploy SSH key</label>
             </div>
+
+            <details class="win-only hardware-identity">
+                <summary>Hardware identity (optional)</summary>
+                <div class="form-grid">
+                    <label for="hw-manufacturer">Manufacturer:</label>
+                    <div class="form-row"><input type="text" id="hw-manufacturer" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                    <label for="hw-product">Model:</label>
+                    <div class="form-row"><input type="text" id="hw-product" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                    <label for="hw-family">Family:</label>
+                    <div class="form-row"><input type="text" id="hw-family" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                    <label for="hw-version">Version:</label>
+                    <div class="form-row"><input type="text" id="hw-version" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                    <label for="hw-sku">SKU:</label>
+                    <div class="form-row"><input type="text" id="hw-sku" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                </div>
+                <div class="hardware-note">What Windows in the VM sees as its PC maker and model. A blank field uses this PC's own value. The hardware UUID and serial number are generated for the VM. The names reach the VM only after guest state isolation is turned off in the VM's Edit dialog, which also leaves the VM without a TPM.</div>
+            </details>
         </div>
         </div>
         <div class="modal-buttons">
@@ -235,6 +252,28 @@
                     </select>
                     <select id="edit-net-adapter" aria-label="Adapter or switch"></select>
                 </div>
+
+                <details class="win-only hardware-identity">
+                    <summary>Hardware identity</summary>
+                    <div class="form-grid">
+                        <label for="edit-hw-manufacturer">Manufacturer:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-manufacturer" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                        <label for="edit-hw-product">Model:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-product" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                        <label for="edit-hw-family">Family:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-family" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                        <label for="edit-hw-version">Version:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-version" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                        <label for="edit-hw-sku">SKU:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-sku" maxlength="64" placeholder="Same as this PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                        <label for="edit-hw-uuid">UUID:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-uuid" maxlength="36" placeholder="New random UUID" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                        <label for="edit-hw-serial">Serial:</label>
+                        <div class="form-row"><input type="text" id="edit-hw-serial" maxlength="39" placeholder="New random serial number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+                    </div>
+                    <label class="hardware-switch"><input type="checkbox" id="edit-hw-isolation"> Guest state isolation</label>
+                    <div class="hardware-note" id="edit-hw-note">Used from the next start. A blank name takes this PC's value; a blank UUID or serial number gets a new random one. With guest state isolation on, Windows passes only the UUID and serial number to the VM, not the five names; with it off, the VM has no TPM. After a change, Windows in the VM may ask to be activated again.</div>
+                </details>
             </div>
             <span id="edit-vm-warn" class="field-warn" aria-live="polite"></span>
         </div>

@@ -335,6 +335,10 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"starting", v->starting);
     jb_bool(jb, L"shuttingDown", v->shutdown_requested);
     jb_bool(jb, L"agentOnline", v->agent_online);
+    jb_bool(jb, L"protected", v->protected_vm);
+    jb_bool(jb, L"guestStateIsolation", !v->guest_isolation_off);
+    for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++)
+        jb_string(jb, asb_hardware_field_json_name(field), asb_vm_hardware_value(asb_vm_get(i), field));
     char version[ASB_AGENT_VERSION_TEXT_SIZE];
     wchar_t version_w[ASB_AGENT_VERSION_TEXT_SIZE];
     asb_agent_version_format((uint32_t)v->agent_version, version);
@@ -1102,6 +1106,7 @@ static void handle_webview2_message(const wchar_t *json)
         wchar_t gpu_id[512] = {0};
         int val;
         BOOL is_tpl = FALSE;
+        wchar_t hardware[ASB_HARDWARE_FIELD_COUNT][66];
 
         json_get_string(json, L"name", name_buf, 256);
         json_get_string(json, L"osType", os_buf, 32);
@@ -1170,6 +1175,21 @@ static void handle_webview2_message(const wchar_t *json)
         cfg.is_template = is_tpl;
         cfg.disk_directory = disk_buf;
         cfg.gpu_id = gpu_id;
+        for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
+            const wchar_t *name = asb_hardware_field_json_name(field);
+            const wchar_t *error;
+            hardware[field][0] = L'\0';
+            if (!json_has_key(json, name)) continue;
+            error = json_get_string(json, name, hardware[field], 66)
+                ? asb_validate_hardware_value(field, hardware[field])
+                : L"Hardware identity values may hold up to 64 characters.";
+            if (error) {
+                SecureZeroMemory(pass_buf, sizeof(pass_buf));
+                ui_show_alert(error);
+                return;
+            }
+            if (hardware[field][0]) cfg.hardware[field] = hardware[field];
+        }
 
         if (json_get_int(json, L"hddGb", &val)) cfg.hdd_gb = (DWORD)val;
         if (json_get_int(json, L"ramMb", &val)) cfg.ram_mb = (DWORD)val;
@@ -1277,6 +1297,11 @@ static void handle_webview2_message(const wchar_t *json)
             AsbVm vm = asb_vm_get(idx);
             VmInstance *instance = asb_vm_instance(vm);
             if (instance && instance->is_template) { ui_show_alert(L"Use template deletion for templates.");return; }
+            if (instance && instance->protected_vm) {
+                ui_log(L"VM \"%s\" is protected and was not deleted.", asb_vm_name(vm));
+                ui_show_alert(L"This VM is protected and cannot be deleted.");
+                return;
+            }
             ui_log(L"Deleting VM \"%s\"...", asb_vm_name(vm));
             if (instance) ui_display_close(instance->unique_id);
             hr = asb_vm_delete(vm);
@@ -1359,6 +1384,23 @@ static void handle_webview2_message(const wchar_t *json)
                     else {
                         hr = asb_vm_set_network_selection(vm, _wtoi(value), has_adapter ? adapter : NULL);
                         if (FAILED(hr)) error = L"Could not select the network adapter or switch.";
+                    }
+                }
+                else if (wcscmp(field, L"guestStateIsolation") == 0) {
+                    hr = asb_vm_set_guest_isolation(vm, wcscmp(value, L"true") == 0);
+                    if (hr == ASB_E_VM_PROTECTED)
+                        error = L"This VM is protected. Its guest state isolation cannot be changed.";
+                }
+                else {
+                    for (int hardware = 0; hardware < ASB_HARDWARE_FIELD_COUNT; hardware++) {
+                        if (wcscmp(field, asb_hardware_field_json_name(hardware)) != 0) continue;
+                        error = asb_validate_hardware_value(hardware, value);
+                        if (!error) hr = asb_vm_set_hardware_value(vm, hardware, value);
+                        if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+                            error = L"Another VM already uses this hardware UUID.";
+                        if (hr == ASB_E_VM_PROTECTED)
+                            error = L"This VM is protected. Its hardware identity cannot be changed.";
+                        break;
                     }
                 }
                 if (FAILED(hr) && !error) error = L"VM configuration could not be updated.";

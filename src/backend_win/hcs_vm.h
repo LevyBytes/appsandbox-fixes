@@ -48,6 +48,14 @@ typedef struct {
     BOOL    test_mode;               /* TRUE = disable Secure Boot (for test-signed drivers) */
     BOOL    ssh_enabled;             /* TRUE = install OpenSSH Server in guest */
     BOOL    ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key (needs ssh_enabled) */
+    wchar_t hardware_uuid[40];         /* Fixed SMBIOS system UUID; empty = the host picks a new one per start */
+    wchar_t hardware_serial[40];       /* Fixed SMBIOS serial for system, baseboard and chassis */
+    wchar_t hardware_manufacturer[65]; /* SMBIOS system manufacturer; empty = the host layer's default */
+    wchar_t hardware_product[65];      /* SMBIOS system product name, the model Windows shows */
+    wchar_t hardware_family[65];       /* SMBIOS system family */
+    wchar_t hardware_version[65];      /* SMBIOS system version */
+    wchar_t hardware_sku[65];          /* SMBIOS system SKU number */
+    BOOL    guest_isolation_off;       /* TRUE = no guest state isolation and no TPM, so the names above reach the guest */
 } VmConfig;
 
 /* Runtime state of a VM */
@@ -114,6 +122,15 @@ typedef struct {
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;
     BOOL        state_save_pending;
+    wchar_t     hardware_uuid[40];         /* Hardware identity, kept in vms.cfg: UUID and serial are generated once, */
+    wchar_t     hardware_serial[40];       /* the names below are taken from the host once */
+    wchar_t     hardware_manufacturer[65];
+    wchar_t     hardware_product[65];
+    wchar_t     hardware_family[65];
+    wchar_t     hardware_version[65];
+    wchar_t     hardware_sku[65];
+    BOOL        protected_vm;              /* TRUE = Protected=1 in vms.cfg: no delete, no hardware identity or isolation change */
+    BOOL        guest_isolation_off;       /* TRUE = GuestStateIsolation=0 in vms.cfg: started without guest state isolation and without a TPM */
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.
@@ -188,6 +205,12 @@ ASB_API void hcs_stop_monitor(VmInstance *instance);
    endpoint_guid is the HCN endpoint GUID string (NULL if no network). */
 HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpoint_guid,
                                      VmInstance *instance);
+
+/* Checks for the hardware identity values of a VM. The names are SMBIOS
+   strings: at most 64 characters and no control characters. */
+BOOL hcs_valid_hardware_uuid(const wchar_t *uuid);
+BOOL hcs_valid_hardware_serial(const wchar_t *serial);
+BOOL hcs_valid_hardware_text(const wchar_t *text);
 
 /* Build the HCS JSON document for creating a VM.
    json_out must be at least json_out_chars wide chars.

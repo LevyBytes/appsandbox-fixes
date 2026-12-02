@@ -45,6 +45,17 @@ typedef struct AsbDisplay AsbDisplay;
 #define ASB_NET_EXTERNAL 2
 #define ASB_NET_INTERNAL 3
 
+/* ---- Hardware identity of a VM (the SMBIOS values its guest sees) ---- */
+
+#define ASB_HARDWARE_UUID         0
+#define ASB_HARDWARE_SERIAL       1
+#define ASB_HARDWARE_MANUFACTURER 2
+#define ASB_HARDWARE_PRODUCT      3
+#define ASB_HARDWARE_FAMILY       4
+#define ASB_HARDWARE_VERSION      5
+#define ASB_HARDWARE_SKU          6
+#define ASB_HARDWARE_FIELD_COUNT  7
+
 /* ---- VM configuration (for creating a new VM) ---- */
 
 typedef struct {
@@ -67,6 +78,7 @@ typedef struct {
     BOOL   is_template;            /* TRUE = create as template VM */
     const wchar_t *disk_directory; /* parent for a new VM folder; NULL/empty = default */
     const wchar_t *gpu_id;
+    const wchar_t *hardware[ASB_HARDWARE_FIELD_COUNT]; /* identity values by field; NULL or empty = default */
 } AsbVmConfig;
 
 /* ---- Snapshot/branch info (returned by query functions) ---- */
@@ -163,7 +175,13 @@ ASB_API HRESULT asb_vm_shutdown(AsbVm vm);
 /* Force terminate the VM. */
 ASB_API HRESULT asb_vm_stop(AsbVm vm);
 
-/* Stop VM (if running) and delete all files, snapshots, and directories. */
+/* Returned for a VM whose record has Protected=1: by asb_vm_delete, and by
+   asb_vm_set_hardware_value and asb_vm_set_guest_isolation when the value
+   would change. */
+#define ASB_E_VM_PROTECTED HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT)
+
+/* Stop VM (if running) and delete all files, snapshots, and directories.
+   A protected VM is not touched: the call returns ASB_E_VM_PROTECTED. */
 ASB_API HRESULT asb_vm_delete(AsbVm vm);
 
 /* ---- VM queries ---- */
@@ -207,6 +225,30 @@ ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
 ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter);
+
+/* Hardware identity. field is one of the ASB_HARDWARE_ values.
+   asb_hardware_field_json_name gives a field's API name ("hardwareUuid", ...).
+   asb_validate_hardware_value returns NULL for a usable value, or the reason
+   it is refused. An empty value clears a field: at the next start a cleared
+   UUID or serial number is generated anew and a cleared name is taken from
+   this host. The setter needs a stopped, fully installed VM. It returns
+   HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) for a UUID another VM has, and
+   ASB_E_VM_PROTECTED for any change to a protected VM. */
+ASB_API const wchar_t *asb_hardware_field_json_name(int field);
+ASB_API const wchar_t *asb_validate_hardware_value(int field, const wchar_t *value);
+ASB_API const wchar_t *asb_vm_hardware_value(AsbVm vm, int field);
+ASB_API HRESULT asb_vm_set_hardware_value(AsbVm vm, int field, const wchar_t *value);
+/* TRUE when a VM other than vm has this hardware UUID; vm may be NULL. */
+ASB_API BOOL asb_hardware_uuid_in_use(AsbVm vm, const wchar_t *uuid);
+
+/* Guest state isolation of a Windows guest: on, unless the VM's record has
+   GuestStateIsolation=0. With it on, the host layer passes only the UUID and
+   the serial number of the hardware identity to the guest, not the five names.
+   With it off the VM has no TPM. A VM is created with isolation; the setter
+   needs a stopped, fully installed VM and returns ASB_E_VM_PROTECTED for a
+   change to a protected VM. */
+ASB_API BOOL asb_vm_guest_isolation(AsbVm vm);
+ASB_API HRESULT asb_vm_set_guest_isolation(AsbVm vm, BOOL enabled);
 
 /* ---- Snapshots ---- */
 
