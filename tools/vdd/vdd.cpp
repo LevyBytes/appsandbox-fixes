@@ -2655,8 +2655,14 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         return;
     }
     UINT refresh = packet->refresh ? packet->refresh : 60;
-    if (packet->width < DISPLAY_MIN_WIDTH || packet->width > DISPLAY_MAX_WIDTH ||
-        packet->height < DISPLAY_MIN_HEIGHT || packet->height > DISPLAY_MAX_HEIGHT ||
+    /* A size the window bounds allow, or one of the driver's own modes
+       (1280x720 is below the window bounds): display 1 may have either. */
+    BOOL listed = FALSE;
+    for (UINT i = 0; i < g_NumResolutions && !listed; ++i)
+        listed = g_SupportedResolutions[i].width == packet->width &&
+                 g_SupportedResolutions[i].height == packet->height;
+    if ((!listed && (packet->width < DISPLAY_MIN_WIDTH || packet->width > DISPLAY_MAX_WIDTH ||
+                     packet->height < DISPLAY_MIN_HEIGHT || packet->height > DISPLAY_MAX_HEIGHT)) ||
         refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_REFRESH) {
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INVALID_PARAMETER);
         return;

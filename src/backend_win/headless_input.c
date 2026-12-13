@@ -16,6 +16,7 @@ struct AsbInputSession {
     SOCKET connection,negotiating;
     HANDLE thread,stop;
     UINT32 keyboard,mouse,barrier_done,barrier_withheld;
+    BOOL several;   /* the guest has had more than one display (display 1's window says) */
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -272,9 +273,26 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
 {
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
-    DWORD error=s->retired?ERROR_NOT_READY:asb_input_router_send(&s->router,agent,lease,p);
+    DWORD error=s->retired?ERROR_NOT_READY:0;
+    /* With more than one display, an agent's mouse input needs a helper that
+       places it by display (mouse version 3); an older one would put a
+       click meant for display 1 on whichever monitor is primary. */
+    if (!error && agent && s->several && s->mouse<INPUT_MOUSE_DISPLAY_VERSION &&
+        (p->type==INPUT_MOUSE_MOVE || p->type==INPUT_MOUSE_BUTTON || p->type==INPUT_MOUSE_WHEEL)) {
+        error=ASB_WITHHELD;
+        asb_input_router_release(&s->router);
+    }
+    if (!error) error=asb_input_router_send(&s->router,agent,lease,p);
     ReleaseSRWLockExclusive(&s->lock);
     return error;
+}
+
+ASB_API void asb_input_set_several_displays(AsbInputSession *s,BOOL several)
+{
+    if (!s) return;
+    AcquireSRWLockExclusive(&s->lock);
+    s->several=several;
+    ReleaseSRWLockExclusive(&s->lock);
 }
 
 ASB_API DWORD asb_input_send_on(AsbInputSession *s,SOCKET connection,UINT32 generation,const InputPacket *p)
@@ -328,9 +346,9 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
         s->barrier_withheld?ASB_WITHHELD:0;  /* the guest held back a press: not delivered */
     /* The batch stops here: keys and buttons it held are released, not left
        down for whatever input comes next. */
-    /* A release that could not all be sent is an error of its own: what
-       was not sent stays recorded and is released by the next release. */
-    if (error==ASB_WITHHELD && !asb_input_router_release(&s->router)) error=ASB_WRITE;
+    /* A release that could not all be sent is still a withheld press, said
+       apart: what was not sent stays recorded for the next release. */
+    if (error==ASB_WITHHELD && !asb_input_router_release(&s->router)) error=ASB_WITHHELD_UNRELEASED;
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

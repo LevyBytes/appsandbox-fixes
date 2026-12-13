@@ -37,7 +37,7 @@ sudo /Applications/AppSandbox.app/Contents/MacOS/AppSandbox --headless
 ```
 
 | Host | Requirements |
-|---|---|
+| --- | --- |
 | Windows | Windows 11 build 22000 or newer, the matching x64 or ARM64 AppSandbox build, administrator privileges, and the Virtual Machine Platform feature |
 | macOS | macOS 27 or newer on Apple silicon, virtualization support, and elevation through `sudo` for a direct headless launch |
 
@@ -55,7 +55,7 @@ The services listen on `127.0.0.1`. AppSandbox writes the selected endpoint and 
 per-run bearer token to `host.json`:
 
 | Host | Discovery file |
-|---|---|
+| --- | --- |
 | Windows | `%ProgramData%\AppSandbox\host.json` |
 | macOS | `~/Library/Application Support/AppSandbox/host.json` |
 
@@ -104,7 +104,7 @@ Configure an MCP client for Streamable HTTP using the discovery file's
 `/mcp` on the same listener as the HTTP API.
 
 | Tool group | Tools |
-|---|---|
+| --- | --- |
 | Discovery | `api_version`, `host_status`, `vm_list` |
 | VMs | `vm_status`, `vm_create`, `vm_edit`, `vm_start`, `vm_shutdown`, `vm_stop`, `vm_delete` |
 | Templates | `template_list`, `template_status`, `template_create`, `template_delete` |
@@ -146,7 +146,7 @@ and MCP URLs are printed in the application log and written to `host.json`.
 Choose operations and guest types using these capabilities.
 
 | Feature | Windows host | macOS host |
-|---|---|---|
+| --- | --- | --- |
 | Guest operating systems | Windows 11, Ubuntu 26.04 LTS | Windows 11, macOS 27 |
 | Templates | Windows guests | Windows and macOS guests |
 | Snapshots and branches | Supported | Unsupported |
@@ -200,7 +200,7 @@ hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName
 Both hosts derive `state` using the same order:
 
 | State | Meaning |
-|---|---|
+| --- | --- |
 | `building` | Preparing the guest disk or installation |
 | `booting` | VM start is in progress, or an installed running guest is waiting for its agent |
 | `stopped` | Powered off |
@@ -251,7 +251,7 @@ Select a ready macOS template with `templateId` or `templateName` to clone it in
 Paths refer to files and directories on the host running AppSandbox.
 
 | Key | Meaning |
-|---|---|
+| --- | --- |
 | `name` | Required guest hostname. Letters, digits, and hyphens; not all digits; no leading/trailing hyphen. Windows names are at most 15 characters; Ubuntu/macOS names at most 63. Ubuntu names must be lowercase. Names must be unique across VMs and templates. |
 | `osType` | Required. Choose a value from `capabilities.guestOs`, or `templateGuestOs` when creating a template. Use `windows11`, `ubuntu2604lts`, or `macos27` as advertised by the host. |
 | `imagePath` | Host path to a Windows or Ubuntu 26.04 LTS installer ISO, required when creating from an image. Omit for `macos27` to automatically download and cache the macOS restore image. Omit when using a template. |
@@ -281,7 +281,7 @@ The SDK sends RAM values as supplied; use an even number of megabytes.
 VM-specific methods below also accept `vm_id=...` in place of `name`.
 
 | Method | Result or effect |
-|---|---|
+| --- | --- |
 | `version()` | `{product, version, apiVersion, hostOs, capabilities}` |
 | `host()` | Host capacity, VM resource totals, `defaultDiskDirectory`, and `gpus` |
 | `list()` | VM status objects |
@@ -309,7 +309,7 @@ the `(status, body)` result.
 ## Templates, snapshots, and branches
 
 | Python method | Result or effect |
-|---|---|
+| --- | --- |
 | `templates()` | Completed templates with `id`, `name`, `osType`, `osName`, `hddGb`, `ready`, `state`, `building`, and `progress` |
 | `template(name)` / `template(template_id=...)` | Template status, including a build in progress |
 | `create_template(**cfg)` | `(status, body)`; create a template using creation settings |
@@ -341,7 +341,7 @@ branch indices must be integers within the operation's supported range.
 ## Viewers and screenshots
 
 | Python method | Result or effect |
-|---|---|
+| --- | --- |
 | `display_status(name)` | `{open, ready}` without opening a viewer |
 | `display_ready(name)` | Whether the display is ready to open |
 | `open_display(name)` | `(status, body)`; open or focus the local viewer |
@@ -393,7 +393,7 @@ Identity, vendor, and model are limited to 80 characters each; purpose is
 limited to 300. Each must be nonempty.
 
 | Python method | Result or effect |
-|---|---|
+| --- | --- |
 | `input_status(name)` | Current ownership, task state, agent details, cursor, and viewer presence |
 | `input_request_control(name, identity=..., vendor=..., model=..., purpose=...)` | `(status, body)`; begin desktop work |
 | `input_wait_for_control(name, timeout_ms=30000)` | `(status, body)`; wait for control or task completion without forcing takeover |
@@ -431,7 +431,7 @@ and `2` middle. Keys use PC set-1 scan codes; `down` defaults to true and
 `extended` defaults to false.
 
 | Action | Fields |
-|---|---|
+| --- | --- |
 | `move` | `x`, `y`, `width`, `height` |
 | `click` | `x`, `y`, `width`, `height`, optional `button`; sends a press and release |
 | `button` | `button`, `down`; sends a button press or release at the current position |
@@ -469,6 +469,10 @@ ran before the one that stopped, which is that action's index. Take
 a new screenshot, then send only the remaining actions, starting with a
 `click` or a `move` at fresh coordinates from that screenshot. When earlier
 effects cannot be told apart in a screenshot, send one action per request.
+An older Windows guest input helper also answers every mouse action
+`409 input_withheld` while the guest has extra displays; update the guest's
+input helper to send mouse input there. When the message says some held keys
+or buttons could not be released yet, they are released with the next input.
 
 ## SSH and key deployment
 
@@ -502,7 +506,7 @@ The host needs its system OpenSSH client and the AppSandbox key deployed in
 the guest. Close each session when finished.
 
 | Python method | Result |
-|---|---|
+| --- | --- |
 | `ssh_open(name, command="")` | `(status, body)` with `vmId`, `sshSessionId`, `closed: false` |
 | `ssh_read(name, ssh_session_id, timeout_ms=1000)` | `(status, body)` with IDs, `running`, `exitCode`, `stdinError`, `stdoutBase64`, `stderrBase64` |
 | `ssh_write(name, ssh_session_id, data="", close_stdin=False)` | `(status, body)` with IDs, `queuedBytes`, and `stdinClosing` |
@@ -584,7 +588,7 @@ place of `/vm-ids/{vm_id}`. Template resources accept `/templates/{name}` in
 place of `/template-ids/{template_id}`.
 
 | Method | Path | Operation |
-|---|---|---|
+| --- | --- | --- |
 | GET | `/version`, `/host`, `/operations` | Version/capabilities, host capacity, operation catalogue |
 | GET | `/vms` | List VMs |
 | POST | `/vms` | Create VM |
@@ -624,7 +628,7 @@ Errors use this shape:
 ```
 
 | Status | Meaning |
-|---|---|
+| --- | --- |
 | `200` | Successful query or synchronous operation |
 | `202` | Lifecycle operation accepted asynchronously |
 | `400` | Invalid arguments, JSON, field types, indices, or request size |
@@ -681,7 +685,7 @@ A protected VM keeps its setting, like its seven identity values.
 Runnable Python scripts are in [`examples/`](examples/):
 
 | Script | Purpose |
-|---|---|
+| --- | --- |
 | `list_vms.py` | Read host information, VMs, and templates |
 | `start_vm.py` | Start a VM and wait for it to be online |
 | `stop_vm.py` | Graceful or forced VM shutdown |

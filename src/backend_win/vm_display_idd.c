@@ -379,6 +379,7 @@ struct VmDisplayIdd {
     volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
     volatile LONG  closed_before;         /* display 1: such closes made before the pending count request */
+    volatile LONG  extras_seen;           /* display 1: the guest had an extra display at its last STATE; kept across disconnects */
     volatile LONG  displays_state;        /* IDD_DISPLAYS_UNKNOWN, _OK or _UNSUPPORTED */
     volatile LONG  requested_count;       /* count asked for by the VM list, not yet applied; 0 = none */
     SRWLOCK        request_lock;          /* orders requested_count's hand over with the close-time save */
@@ -626,18 +627,19 @@ static void idd_log(VmDisplayIdd *d, const wchar_t *fmt, ...)
 
 /* ---- Send input packet to guest ---- */
 
-static BOOL send_input_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT32 p2,UINT32 p3)
+/* Sends one packet; 0 when the guest's helper gets it. */
+static DWORD send_input_error_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT32 p2,UINT32 p3)
 {
-    if (!d->input) return FALSE;
+    if (!d->input) return ERROR_NOT_READY;
     if (type==ASB_INPUT_USER_GRANT || type==ASB_INPUT_USER_REVOKE || type==ASB_INPUT_USER_CANCEL)
-        return !asb_input_control(d->input,type,p1);
+        return asb_input_control(d->input,type,p1);
     BOOL mouse=type==INPUT_MOUSE_MOVE || type==INPUT_MOUSE_BUTTON || type==INPUT_MOUSE_WHEEL || type==INPUT_MOUSE_RELATIVE;
     /* With more than one display, mouse input goes only to a guest that can
        place the pointer on a display (mouse version 3); otherwise a click
        would land wherever the pointer is, on another display. */
     if (mouse && d->mouse_version<INPUT_MOUSE_DISPLAY_VERSION &&
-        (d->display_index || (InterlockedCompareExchange(&d->plugged_mask,0,0) & ~1L)))
-        return FALSE;
+        (d->display_index || InterlockedCompareExchange(&d->extras_seen,0,0)))
+        return ERROR_NOT_SUPPORTED;
     InputPacket packet={INPUT_MAGIC,type,p1,p2,p3};
     /* Mouse input goes only on the connection the window engaged on, while
        control has not changed hands since: otherwise the guest knows no
@@ -647,6 +649,14 @@ static BOOL send_input_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT32 p2,UI
         asb_input_send(d->input,FALSE,0,&packet);
     if (mouse && error==ERROR_NOT_READY && d->engaged && d->hwnd)
         PostMessageW(d->hwnd,WM_IDD_RELEASE_MOUSE,0,0);
+    return error;
+}
+
+/* As above; a packet the router holds back while the agent has control
+   counts as handled. */
+static BOOL send_input_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT32 p2,UINT32 p3)
+{
+    DWORD error=send_input_error_locked(d,type,p1,p2,p3);
     return !error || error==ERROR_ACCESS_DENIED;
 }
 
@@ -1167,7 +1177,9 @@ static BOOL send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size)
        knows which display it is on (mouse version 3). */
     if (!d->display_index || d->mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) {
         window_to_vm_coords(d->render_hwnd, x, y, width, height, normalized, &vx, &vy);
-        sent = send_input_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ?
+        /* Sent only when the helper gets it: a position the router holds
+           back during a hand over does not count. */
+        sent = !send_input_error_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ?
             INPUT_MOUSE_NORMALIZED | (d->display_index << INPUT_MOUSE_DISPLAY_SHIFT) : 0);
     }
     ReleaseSRWLockExclusive(&d->input_lock);
@@ -1412,6 +1424,8 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
     asb_input_viewer(input,TRUE);
     AcquireSRWLockExclusive(&d->input_lock);
     d->input=input;
+    if (!d->display_index && InterlockedCompareExchange(&d->extras_seen,0,0))
+        asb_input_set_several_displays(input,TRUE);
     ReleaseSRWLockExclusive(&d->input_lock);
     while (!d->stop) {
         AsbInputStatus status;
@@ -3662,8 +3676,10 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
                 UINT width = LOWORD(size), height = HIWORD(size);
                 UINT refresh = d->shared_refresh && d->shared_refresh_rate ? d->shared_refresh_rate : 60;
-                BOOL mode = width >= DISPLAY_MIN_WIDTH && width <= DISPLAY_MAX_WIDTH &&
-                            height >= DISPLAY_MIN_HEIGHT && height <= DISPLAY_MAX_HEIGHT;
+                /* Display 1's mode is one the guest's driver already uses
+                   (its own list may go below the window bounds); the driver
+                   checks the size again. */
+                BOOL mode = width && height && width <= DISPLAY_MAX_WIDTH && height <= DISPLAY_MAX_HEIGHT;
                 if (refresh < DISPLAY_MIN_REFRESH) refresh = DISPLAY_MIN_REFRESH;
                 if (refresh > DISPLAY_MAX_REFRESH) refresh = DISPLAY_MAX_REFRESH;
                 for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i) {
@@ -3703,6 +3719,13 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 idd_set_displays_state(d, helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION ?
                                        IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
+                /* Kept until a STATE shows none: a disconnect does not mean
+                   the guest has removed its extra displays. */
+                if (InterlockedExchange(&d->extras_seen, (plugged & ~1L) != 0) != ((plugged & ~1L) != 0)) {
+                    AcquireSRWLockShared(&d->input_lock);
+                    if (d->input) asb_input_set_several_displays(d->input, (plugged & ~1L) != 0);
+                    ReleaseSRWLockShared(&d->input_lock);
+                }
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
                     PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);

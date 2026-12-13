@@ -32,6 +32,9 @@ ASB_API DWORD asb_input_send(AsbInputSession *session,BOOL agent,UINT32 generati
    connection and control has not changed hands since `generation`;
    ERROR_NOT_READY otherwise. */
 ASB_API DWORD asb_input_send_on(AsbInputSession *session,SOCKET connection,UINT32 generation,const InputPacket *packet);
+/* Display 1's window: whether the guest has had more than one display, which
+   holds back an agent's mouse input to an older helper. */
+ASB_API void asb_input_set_several_displays(AsbInputSession *session,BOOL several);
 ASB_API BOOL asb_input_take_reply(AsbInputSession *session,UINT32 type,UINT32 id,InputPacket *packet);
 ASB_API DWORD asb_input_barrier(AsbInputSession *session,UINT32 generation,DWORD timeout);
 ASB_API DWORD asb_input_begin_batch(AsbInputSession *session);

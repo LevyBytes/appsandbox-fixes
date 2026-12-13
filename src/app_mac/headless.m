@@ -895,7 +895,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         error=status.flags&ASB_STATUS_AGENT_CANCELLED?ASB_CANCELLED:
             !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,status.generation,&stopped_at);
         /* Which actions ran: those before the one that stopped the batch. */
-        if (error==ASB_WITHHELD && stopped_at>=0) *result=@{@"handledActions":@(stopped_at)};
+        if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && stopped_at>=0) *result=@{@"handledActions":@(stopped_at)};
     } else if (!strcmp(operation,"wait_control")) {
         uint64_t deadline=asb_mac_milliseconds()+(body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:30000);
         do {
@@ -990,7 +990,7 @@ static void *service_thread(void *context)
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
             if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
-            else if (error==ASB_WITHHELD && [result isKindOfClass:NSDictionary.class] && result[@"handledActions"]) {
+            else if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && [result isKindOfClass:NSDictionary.class] && result[@"handledActions"]) {
                 AsbApiOperationError response=asb_api_operation_error(error,1);
                 send_json(call->client->fd,response.status,"Operation Failed",json_str(@{@"handledActions":result[@"handledActions"],
                     @"error":@{@"code":@(response.code),@"message":@(response.message)}}));

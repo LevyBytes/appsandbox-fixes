@@ -1081,7 +1081,7 @@ done:
     for (int i=0;i<count;++i) free(actions[i].text);
     free(tokens);
     if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4)); }
-    if (error==ASB_WITHHELD && stopped_at>=0 && result->json) {
+    if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && stopped_at>=0 && result->json) {
         /* Which actions ran: those before the one that stopped the batch. */
         size_t size=strlen(result->json)+40;
         char *withheld=malloc(size);
