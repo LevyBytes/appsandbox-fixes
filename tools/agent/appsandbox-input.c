@@ -223,16 +223,25 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
             LONG y = rect.top + (LONG)((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
             if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) {
                 map->pointer_unplaced = TRUE;
+                map->target = display + 1;
+                map->moved_relative = FALSE;
                 return FALSE;
             }
             inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
             inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
             inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
             target = display + 1;
-        } else if (display) {
+        } else if (display || (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION &&
+                               GetSystemMetrics(SM_CMONITORS) > 1)) {
             /* That display is not on the desktop: the pointer stays where
-               it is, so the clicks meant for it are held back. */
+               it is, so the clicks meant for it are held back. Display 1
+               falls back to the primary screen only when that is the one
+               monitor, since another monitor can be primary. The display
+               asked for stays the target, so a press after relative
+               movement is still checked against it. */
             map->pointer_unplaced = TRUE;
+            map->target = display + 1;
+            map->moved_relative = FALSE;
             return FALSE;
         } else {
             inp.mi.dx = (LONG)pkt->param1;
@@ -254,8 +263,8 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
     if (result == 0)
         input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
     map->pointer_unplaced = result == 0;
-    map->target = result ? target : 0;
-    if (result) map->moved_relative = FALSE;
+    map->target = target;
+    map->moved_relative = FALSE;
     return result != 0;
 }
 

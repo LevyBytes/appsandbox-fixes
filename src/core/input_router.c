@@ -14,19 +14,29 @@ static int emit(AsbInputRouter *r,uint32_t type,uint32_t a,uint32_t b,uint32_t c
 
 static int release(AsbInputRouter *r)
 {
+    /* A record is cleared only once its release was sent, so a later
+       release tries an unsent one again. */
     int ok=1;
     for (uint32_t e=0;e<2;++e) for (uint32_t k=0;k<256;++k)
-        if (r->scan[e][k]) ok=emit(r,INPUT_KEY_PHYSICAL,0,k,e|INPUT_KEY_UP) && ok;
+        if (r->scan[e][k]) {
+            if (emit(r,INPUT_KEY_PHYSICAL,0,k,e|INPUT_KEY_UP)) r->scan[e][k]=0;
+            else ok=0;
+        }
     for (uint32_t e=0;e<2;++e) for (uint32_t k=0;k<256;++k)
-        if (r->vk[e][k]) ok=emit(r,INPUT_KEY_PHYSICAL,k,0,e|INPUT_KEY_UP) && ok;
+        if (r->vk[e][k]) {
+            if (emit(r,INPUT_KEY_PHYSICAL,k,0,e|INPUT_KEY_UP)) r->vk[e][k]=0;
+            else ok=0;
+        }
     for (uint32_t k=0;k<256;++k)
-        if (r->legacy[k]) ok=emit(r,INPUT_KEY,k,0,INPUT_KEY_UP) && ok;
+        if (r->legacy[k]) {
+            if (emit(r,INPUT_KEY,k,0,INPUT_KEY_UP)) r->legacy[k]=0;
+            else ok=0;
+        }
     for (uint32_t b=0;b<3;++b)
-        if (r->buttons&(1u<<b)) ok=emit(r,INPUT_MOUSE_BUTTON,b,0,0) && ok;
-    memset(r->scan,0,sizeof(r->scan));
-    memset(r->vk,0,sizeof(r->vk));
-    memset(r->legacy,0,sizeof(r->legacy));
-    r->buttons=0;
+        if (r->buttons&(1u<<b)) {
+            if (emit(r,INPUT_MOUSE_BUTTON,b,0,0)) r->buttons&=~(1u<<b);
+            else ok=0;
+        }
     return ok;
 }
 

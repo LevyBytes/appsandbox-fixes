@@ -2644,8 +2644,10 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
     if (packet->type == DISPLAY_CONTROL_UNPLUG) {
         VddLog("Control: unplug display %u", index);
         if (!present) {
-            /* Not there: this also ends a plug still being retried. */
-            InterlockedExchange(&display->plugged, 0);
+            /* Not there: this also ends a plug still being retried. The
+               display work still runs (after any run under way), so a
+               monitor a plug in progress attaches is removed again. */
+            VddRequestPlug(display, FALSE);
             VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
             return;
         }

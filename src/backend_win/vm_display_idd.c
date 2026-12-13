@@ -1380,13 +1380,14 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         AsbInputStatus status;
         asb_input_status(input,&status);
         AcquireSRWLockExclusive(&d->input_lock);
-        BOOL changed=d->input_socket!=status.connection || d->keyboard_version!=(int)status.keyboard_version;
+        BOOL reconnected=d->input_socket!=status.connection;
+        BOOL changed=reconnected || d->keyboard_version!=(int)status.keyboard_version;
         if (changed) ZeroMemory(d->held_down,sizeof(d->held_down));
         d->input_socket=status.connection;
         d->keyboard_version=status.keyboard_version?status.keyboard_version:1;
         d->mouse_version=status.mouse_version;
         ReleaseSRWLockExclusive(&d->input_lock);
-        if (changed) PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
+        if (changed) PostMessageW(d->hwnd,WM_IDD_INPUT_READY,(WPARAM)reconnected,0);
         Sleep(100);
     }
     AcquireSRWLockExclusive(&d->input_lock);
@@ -3796,6 +3797,13 @@ static void idd_save_requested_count(VmDisplayIdd *d)
     AcquireSRWLockExclusive(&d->request_lock);
     d->request_closed = TRUE;
     count = InterlockedExchange(&d->requested_count, 0);
+    if (!count) {
+        /* Windows the user closed whose notification display 1 did not
+           handle before closing: their displays are still removed. */
+        LONG closed = InterlockedExchange(&d->user_closed, 0) & ~1L;
+        if (closed)
+            count = (LONG)idd_mask_count((InterlockedCompareExchange(&d->wanted_mask, 0, 0) | 1) & ~closed);
+    }
     vm = count ? asb_find_vm_by_id(d->vm_id) : NULL;
     if (vm && FAILED(asb_vm_set_display_count((AsbVm)vm, (int)count)))
         ui_log(L"IDD: \"%s\": could not save the display count.", d->vm_name);
@@ -4575,6 +4583,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_IDD_INPUT_READY:
         if (d && !d->stop) {
+            /* A new input connection knows no position for this window: it
+               is engaged again by a click, which sends one. */
+            if (wp) idd_disengage(d);
             idd_cancel_mouse_sync(d);
             idd_update_kbd_hook(d);
             idd_update_relative_mouse(d);

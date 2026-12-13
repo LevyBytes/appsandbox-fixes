@@ -244,7 +244,8 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
     if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:
         s->barrier_done!=id?ASB_TIMEOUT:s->barrier_withheld?ASB_WITHHELD:0;
     /* A press the guest held back stops the batch: release what it held. */
-    if (error==ASB_WITHHELD) asb_input_router_release(&s->router);
+    /* What could not be released stays recorded for the next release. */
+    if (error==ASB_WITHHELD && !asb_input_router_release(&s->router)) error=ASB_WRITE;
     pthread_mutex_unlock(&s->lock);return error;
 }
 

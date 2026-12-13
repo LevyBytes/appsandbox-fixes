@@ -318,7 +318,9 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
         s->barrier_withheld?ASB_WITHHELD:0;  /* the guest held back a press: not delivered */
     /* The batch stops here: keys and buttons it held are released, not left
        down for whatever input comes next. */
-    if (error==ASB_WITHHELD) asb_input_router_release(&s->router);
+    /* A release that could not all be sent is an error of its own: what
+       was not sent stays recorded and is released by the next release. */
+    if (error==ASB_WITHHELD && !asb_input_router_release(&s->router)) error=ASB_WRITE;
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }
