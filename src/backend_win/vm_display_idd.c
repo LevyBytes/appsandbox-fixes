@@ -1175,10 +1175,13 @@ static BOOL send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size)
     BOOL sent = FALSE;
     if (!width || !height) return FALSE;
     AcquireSRWLockExclusive(&d->input_lock);
-    BOOL normalized = d->mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION;
+    /* Encoded for the connection the window engaged on, which is the only
+       one the move can go to. */
+    UINT version = d->engaged_mouse;
+    BOOL normalized = version >= INPUT_MOUSE_NORMALIZED_VERSION;
     /* Another display's position means something only to a guest that
        knows which display it is on (mouse version 3). */
-    if (!d->display_index || d->mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) {
+    if (!d->display_index || version >= INPUT_MOUSE_DISPLAY_VERSION) {
         window_to_vm_coords(d->render_hwnd, x, y, width, height, normalized, &vx, &vy);
         /* Sent only when the helper gets it: a position the router holds
            back during a hand over does not count. */
@@ -1216,8 +1219,12 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
     idd_update_kbd_hook(d);
     idd_update_relative_mouse(d);
     /* With more than one display the guest's pointer may be on another one,
-       so even in relative mode the position names this window's display. */
-    BOOL several = d->display_index || InterlockedCompareExchange(&d->extras_seen, 0, 0) ||
+       so even in relative mode the position names this window's display. A
+       helper that places by display (mouse version 3) always gets it: an
+       extra display may be attaching unseen, or arrive while the window is
+       engaged, and the guest then holds back a press off this display. */
+    BOOL several = d->display_index || d->engaged_mouse >= INPUT_MOUSE_DISPLAY_VERSION ||
+                   InterlockedCompareExchange(&d->extras_seen, 0, 0) ||
                    (InterlockedCompareExchange(&d->plugged_mask, 0, 0) & ~1L) != 0;
     if ((!d->relative_mouse || several) && !d->mouse_sync_pending &&
         !send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp),
@@ -3608,6 +3615,17 @@ static BOOL idd_control_send(SOCKET s, UINT type, UINT index, UINT width, UINT h
     return TRUE;
 }
 
+/* Display 1: whether the guest has, or may be getting, an extra display;
+   kept across disconnects and given to the VM's input session. */
+static void idd_set_extras(VmDisplayIdd *d, BOOL extras)
+{
+    AcquireSRWLockExclusive(&d->input_lock);
+    InterlockedExchange(&d->extras_seen, extras ? 1 : 0);
+    d->extras_known = TRUE;
+    if (d->input) asb_input_set_several_displays(d->input, extras);
+    ReleaseSRWLockExclusive(&d->input_lock);
+}
+
 static void idd_set_displays_state(VmDisplayIdd *d, LONG state)
 {
     if (InterlockedExchange(&d->displays_state, state) != state) asb_events_changed();
@@ -3624,6 +3642,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         DisplayControlPacket packet;
         int have = 0;
         LONG pending = 0;
+        LONG plugs_out = 0;  /* PLUGs sent and not yet answered */
         ULONGLONG sent_at = 0, hello_at;
         BOOL ok, answered = FALSE;
         LONG helper = 0;
@@ -3700,6 +3719,13 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                         ((intent & bit) || helper < INPUT_MOUSE_DISPLAY_VERSION || !mode ? 0 : DISPLAY_CONTROL_PLUG) :
                         (((intent | plugged) & bit) ? DISPLAY_CONTROL_UNPLUG : 0);
                     if (type && !(pending & bit)) {
+                        /* From here the display may appear before a STATE
+                           shows it: input is held to a helper that places
+                           by display. */
+                        if (type == DISPLAY_CONTROL_PLUG) {
+                            plugs_out |= bit;
+                            idd_set_extras(d, TRUE);
+                        }
                         ok = idd_control_send(s, type, i, width, height, refresh);
                         pending |= bit;
                         sent_at = GetTickCount64();
@@ -3727,19 +3753,17 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 idd_set_displays_state(d, helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION ?
                                        IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
-                /* Kept until a STATE shows none: a disconnect does not mean
-                   the guest has removed its extra displays. */
-                AcquireSRWLockExclusive(&d->input_lock);
-                InterlockedExchange(&d->extras_seen, (plugged & ~1L) != 0);
-                d->extras_known = TRUE;
-                if (d->input) asb_input_set_several_displays(d->input, (plugged & ~1L) != 0);
-                ReleaseSRWLockExclusive(&d->input_lock);
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
+                /* Kept until a STATE shows none present, none the guest is
+                   asked to have and no PLUG unanswered: a disconnect does
+                   not mean the guest has removed its extra displays. */
+                idd_set_extras(d, ((plugged | InterlockedCompareExchange(&d->intent_mask, 0, 0) | plugs_out) & ~1L) != 0);
                 if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
                     PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
             } else if (packet.type == DISPLAY_CONTROL_RESULT && packet.index < ASB_DISPLAY_MAX) {
                 LONG bit = (LONG)(1u << packet.index);
                 pending &= ~bit;
+                plugs_out &= ~bit;
                 if ((LONG)packet.status < 0) {
                     /* The guest keeps retrying a refused plug itself when
                        its STATE still asks for the display; a plug it did
