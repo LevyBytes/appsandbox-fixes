@@ -90,7 +90,9 @@ typedef struct {
 /* Display control (Add Display): host <-> guest display driver on channel
  * ASB_CH_DISPLAY_CONTROL. The host sends HELLO on connecting; the driver
  * answers STATE (index = number of displays it supports, status = bit mask of
- * the display indexes that are plugged in). PLUG asks for display `index`
+ * the display indexes that are plugged in, width = bit mask of the display
+ * indexes it is asked to have, which differs from status while a plug or a
+ * removal is still being retried). PLUG asks for display `index`
  * (1 or more; display 0 is always there) at width x height @ refresh; UNPLUG
  * takes it away. The driver answers each with RESULT (status 0 or an NTSTATUS)
  * and then a fresh STATE. The open connection is the host's presence: when it

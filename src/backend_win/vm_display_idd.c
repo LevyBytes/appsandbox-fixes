@@ -373,9 +373,12 @@ struct VmDisplayIdd {
     SOCKET         control_socket;        /* under frame_cs */
     volatile LONG  wanted_mask;           /* displays the host wants; bit 0 always */
     volatile LONG  plugged_mask;          /* displays the guest has, from its STATE */
+    volatile LONG  intent_mask;           /* displays the guest is asked to have, from its STATE */
     volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
     volatile LONG  displays_state;        /* IDD_DISPLAYS_UNKNOWN, _OK or _UNSUPPORTED */
     volatile LONG  requested_count;       /* count asked for by the VM list, not yet applied; 0 = none */
+    SRWLOCK        request_lock;          /* orders requested_count's hand over with the close-time save */
+    BOOL           request_closed;        /* display 1 takes no more counts; the VM list saves them */
     BOOL           placement_hold;        /* a saved place was restored: the first guest size does not resize */
     ULONGLONG      extra_retry_at[ASB_DISPLAY_MAX]; /* display 1: no new window for that display before this tick */
     DWORD          extra_backoff[ASB_DISPLAY_MAX];  /* display 1: the next wait after a failed open, in ms */
@@ -3545,7 +3548,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         SOCKET s;
         DisplayControlPacket packet;
         int have = 0;
-        LONG pending = 0, failed = 0;
+        LONG pending = 0;
         ULONGLONG sent_at = 0;
         BOOL ok;
         GUID svc;
@@ -3575,16 +3578,23 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
             struct timeval timeout = {0, 200000};
             int n;
             /* A request the guest did not answer (it may have been busy)
-               is sent again; one it refused waits for a new wanted set. */
-            if (InterlockedExchange(&d->control_dirty, 0)) pending = failed = 0;
+               is sent again. */
+            if (InterlockedExchange(&d->control_dirty, 0)) pending = 0;
             else if (pending && GetTickCount64() - sent_at >= 5000) pending = 0;
             {
+                /* Compared with what the guest is asked to have, not only
+                   what it shows: a plug it is still retrying is cancelled,
+                   and a display it is still trying to remove is asked for
+                   again. A display not wanted but present is unplugged. */
                 LONG wanted = InterlockedCompareExchange(&d->wanted_mask, 0, 0);
                 LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0);
+                LONG intent = InterlockedCompareExchange(&d->intent_mask, 0, 0);
                 for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i) {
                     LONG bit = (LONG)(1u << i);
-                    if (((wanted ^ plugged) & bit) && !((pending | failed) & bit)) {
-                        ok = idd_control_send(s, (wanted & bit) ? DISPLAY_CONTROL_PLUG : DISPLAY_CONTROL_UNPLUG, i);
+                    UINT type = (wanted & bit) ? ((intent & bit) ? 0 : DISPLAY_CONTROL_PLUG)
+                                               : (((intent | plugged) & bit) ? DISPLAY_CONTROL_UNPLUG : 0);
+                    if (type && !(pending & bit)) {
+                        ok = idd_control_send(s, type, i);
                         pending |= bit;
                         sent_at = GetTickCount64();
                     }
@@ -3608,17 +3618,18 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 /* The guest's driver answered: it can add displays. */
                 idd_set_displays_state(d, IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
+                InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
                     PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
             } else if (packet.type == DISPLAY_CONTROL_RESULT && packet.index < ASB_DISPLAY_MAX) {
                 LONG bit = (LONG)(1u << packet.index);
                 pending &= ~bit;
                 if ((LONG)packet.status < 0) {
-                    /* A refused plug waits for a new wanted set (the guest
-                       retries it itself); a refused unplug is sent again. */
+                    /* The guest keeps retrying a refused plug itself (its
+                       STATE still asks for the display); a refused unplug
+                       is sent again after the wait. */
                     BOOL plug = (InterlockedCompareExchange(&d->wanted_mask, 0, 0) & bit) != 0;
-                    if (plug) failed |= bit;
-                    else {
+                    if (!plug) {
                         pending |= bit;
                         sent_at = GetTickCount64();
                     }
@@ -3630,7 +3641,8 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         /* Display 1 is closing: unplug the extras now rather than leave the
            guest to drop them when the connection has been gone a while. */
         if (ok && d->stop) {
-            LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0);
+            LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0) |
+                           InterlockedCompareExchange(&d->intent_mask, 0, 0);
             for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i)
                 if (plugged & (LONG)(1u << i)) ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, i);
         }
@@ -3640,6 +3652,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         closesocket(s);
         /* Not known again until the guest answers once more. */
         idd_set_displays_state(d, IDD_DISPLAYS_UNKNOWN);
+        InterlockedExchange(&d->intent_mask, 1);
         if (InterlockedExchange(&d->plugged_mask, 1) != 1)
             PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
         for (int wait = 0; wait < 1000 && !d->stop; wait += 500) Sleep(500);
@@ -3657,6 +3670,8 @@ static UINT idd_mask_count(LONG mask)
 
 /* Display 1's window thread: opens a window for each display that is wanted
    and plugged in, and closes the others. */
+static void idd_extra_failed(VmDisplayIdd *d, UINT index);
+
 static void idd_reconcile_extras(VmDisplayIdd *d)
 {
     LONG shown = InterlockedCompareExchange(&d->wanted_mask, 0, 0) &
@@ -3666,8 +3681,11 @@ static void idd_reconcile_extras(VmDisplayIdd *d)
         BOOL show = !d->stop && (shown & (LONG)(1u << i)) != 0;
         if (show && !d->extra[i]) {
             VmInstance *vm = asb_find_vm_by_id(d->vm_id);
-            if (vm && vm->running && now >= d->extra_retry_at[i])
+            if (vm && vm->running && now >= d->extra_retry_at[i]) {
                 d->extra[i] = idd_create(vm, d->hInstance, NULL, d, i);
+                if (d->extra[i]) d->extra_retry_at[i] = 0;
+                else idd_extra_failed(d, i);  /* not even created: wait and try again */
+            }
         } else if (!show) {
             d->extra_retry_at[i] = 0;
             d->extra_backoff[i] = 0;
@@ -3700,7 +3718,8 @@ static void idd_retry_extras(VmDisplayIdd *d)
     ULONGLONG now = GetTickCount64();
     for (UINT i = 1; i < ASB_DISPLAY_MAX; ++i) {
         if (!d->extra[i] && d->extra_retry_at[i] && now >= d->extra_retry_at[i]) {
-            d->extra_retry_at[i] = 0;
+            /* The deadline is cleared by a successful open, or when the
+               display is no longer wanted. */
             idd_reconcile_extras(d);
             return;
         }
@@ -3744,10 +3763,17 @@ static void idd_apply_requested_count(VmDisplayIdd *d)
    opened, or it closed first) is still saved. */
 static void idd_save_requested_count(VmDisplayIdd *d)
 {
-    LONG count = InterlockedExchange(&d->requested_count, 0);
-    VmInstance *vm = count ? asb_find_vm_by_id(d->vm_id) : NULL;
+    LONG count;
+    VmInstance *vm;
+    /* From here vm_display_idd_set_display_count refuses, and the VM list
+       saves later counts itself, after this save (it waits on the lock). */
+    AcquireSRWLockExclusive(&d->request_lock);
+    d->request_closed = TRUE;
+    count = InterlockedExchange(&d->requested_count, 0);
+    vm = count ? asb_find_vm_by_id(d->vm_id) : NULL;
     if (vm && FAILED(asb_vm_set_display_count((AsbVm)vm, (int)count)))
         ui_log(L"IDD: \"%s\": could not save the display count.", d->vm_name);
+    ReleaseSRWLockExclusive(&d->request_lock);
 }
 
 static DWORD WINAPI idd_window_thread_proc(LPVOID param)
@@ -3801,7 +3827,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         ui_log(L"IDD: CreateWindowEx failed (0x%08X)", GetLastError());
         if (!d->display_index) idd_save_requested_count(d);
         else if (d->owner && d->owner->hwnd)
-            PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, 0);
+            PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, (LPARAM)d->token);
         d->open = FALSE;
         if (SUCCEEDED(apartment)) CoUninitialize();
         return 1;
@@ -3924,6 +3950,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     d->recv_thread = CreateThread(NULL, 0, idd_recv_thread_proc, d, 0, NULL);
     if (!d->recv_thread) {
         ui_log(L"IDD: Failed to create recv thread.");
+        if (!d->display_index) idd_save_requested_count(d);
         d->stop = TRUE;
         if (d->shared_wake) SetEvent(d->shared_wake);
         if (d->shared_thread) {
@@ -3941,7 +3968,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         DestroyWindow(d->hwnd);
         d->hwnd = NULL;
         if (d->display_index && d->owner && d->owner->hwnd)
-            PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, 0);
+            PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, (LPARAM)d->token);
         d->open = FALSE;
         if (SUCCEEDED(apartment)) CoUninitialize();
         return 1;
@@ -4280,7 +4307,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             /* Closing another display's window unplugs that display. */
             if (user_initiated && d->owner && d->owner->hwnd)
-                PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_CLOSED, (WPARAM)d->display_index, 0);
+                PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_CLOSED, (WPARAM)d->display_index, (LPARAM)d->token);
 
             /* Notify main UI only if user closed the window */
             if (user_initiated && d->main_hwnd && d->vm_id)
@@ -4441,7 +4468,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_IDD_EXTRA_FAILED:
-        if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX)
+        /* Only from the window now in that display's slot (its token): a
+           late message from a window already replaced is ignored. */
+        if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX &&
+            d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp)
             idd_extra_failed(d, (UINT)wp);
         return 0;
 
@@ -4452,12 +4482,11 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_IDD_EXTRA_CLOSED:
         /* The user closed that display's window: unplug it. If the new count
            cannot be saved, the display stays wanted and its window reopens. */
-        if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX) {
-            if (d->extra[wp]) {
-                VmDisplayIdd *extra = d->extra[wp];
-                d->extra[wp] = NULL;
-                vm_display_idd_destroy(extra);
-            }
+        if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX &&
+            d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp) {
+            VmDisplayIdd *extra = d->extra[wp];
+            d->extra[wp] = NULL;
+            vm_display_idd_destroy(extra);
             idd_commit_wanted(d, InterlockedCompareExchange(&d->wanted_mask, 0, 0) & ~(LONG)(1u << wp));
         }
         return 0;
@@ -4789,6 +4818,7 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->open         = TRUE;
     d->stop         = FALSE;
     InitializeSRWLock(&d->input_lock);
+    InitializeSRWLock(&d->request_lock);
     d->keyboard_version   = 1;
     d->input_socket       = INVALID_SOCKET;
     d->audio_socket       = INVALID_SOCKET;
@@ -4803,6 +4833,7 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->owner              = owner;
     d->control_socket     = INVALID_SOCKET;
     d->plugged_mask       = 1;
+    d->intent_mask        = 1;
     {
         int count = asb_vm_display_count((AsbVm)vm);
         d->wanted_mask = index ? 0 : (LONG)((1u << count) - 1u);
@@ -4907,15 +4938,21 @@ const wchar_t *vm_display_idd_displays_state(VmDisplayIdd *display)
 BOOL vm_display_idd_set_display_count(VmDisplayIdd *display, int count)
 {
     HWND hwnd;
-    if (!display || display->display_index || !vm_display_idd_is_active(display) ||
-        count < 1 || count > ASB_DISPLAY_MAX)
+    if (!display || display->display_index || count < 1 || count > ASB_DISPLAY_MAX)
         return FALSE;
     /* Kept until display 1's window thread applies it: at once when the
        window is running, when the window starts otherwise, and saved without
-       applying if the window closes first. */
+       applying if the window closes first. Once display 1 has made its last
+       save (request_closed), the count is refused and the caller saves it. */
+    AcquireSRWLockExclusive(&display->request_lock);
+    if (display->request_closed || display->stop) {
+        ReleaseSRWLockExclusive(&display->request_lock);
+        return FALSE;
+    }
     InterlockedExchange(&display->requested_count, count);
     hwnd = *(HWND volatile *)&display->hwnd;
     if (hwnd) PostMessageW(hwnd, WM_IDD_SET_DISPLAYS, 0, 0);
+    ReleaseSRWLockExclusive(&display->request_lock);
     return TRUE;
 }
 

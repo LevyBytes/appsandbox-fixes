@@ -2546,6 +2546,15 @@ NTSTATUS VddMonitorSetGammaRamp(
 
 #define VDD_CONTROL_GRACE_MS 5000
 
+/* The displays the host asked for (display 0 always). */
+static UINT VddIntentMask(VDD_DEVICE_CONTEXT* device)
+{
+    UINT mask = 1;
+    for (UINT i = 1; i < VDD_MAX_DISPLAYS; ++i)
+        if (InterlockedCompareExchange(&device->display[i].plugged, 0, 0)) mask |= 1u << i;
+    return mask;
+}
+
 static UINT VddPluggedMask(VDD_DEVICE_CONTEXT* device)
 {
     UINT mask = 0;
@@ -2573,6 +2582,7 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     packet[count].type = DISPLAY_CONTROL_STATE;
     packet[count].index = VDD_MAX_DISPLAYS;
     packet[count].status = VddPluggedMask(device);
+    packet[count].width = VddIntentMask(device);
     ++count;
     for (int i = 0; i < count; ++i) {
         packet[i].magic = DISPLAY_CONTROL_MAGIC;
@@ -2623,7 +2633,9 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
     BOOL present = (VddPluggedMask(device) & (1u << index)) != 0;
     if (packet->type == DISPLAY_CONTROL_UNPLUG) {
         VddLog("Control: unplug display %u", index);
-        if (!present && !InterlockedCompareExchange(&display->plugged, 0, 0)) {
+        if (!present) {
+            /* Not there: this also ends a plug still being retried. */
+            InterlockedExchange(&display->plugged, 0);
             VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
             return;
         }
@@ -2639,6 +2651,9 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
     }
     VddLog("Control: plug display %u at %ux%u@%u", index, packet->width, packet->height, refresh);
     if (present) {
+        /* Already there (perhaps a removal still being retried): keep it,
+           which ends that removal. */
+        InterlockedExchange(&display->plugged, 1);
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
         return;
     }

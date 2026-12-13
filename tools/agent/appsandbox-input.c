@@ -36,6 +36,7 @@ typedef struct {
     RECT desktop;           /* the virtual desktop when the table was read */
     int monitors;           /* and its number of monitors */
     BOOL pointer_unplaced;  /* the last position could not be placed: clicks are held back */
+    InputPacket last_move;  /* that position, tried again before a click */
 } DisplayMap;
 
 static void desktop_layout(RECT *desktop, int *monitors)
@@ -177,6 +178,76 @@ static void switch_to_input_desktop(void)
 
 /* ---- Input injection ---- */
 
+/* Moves the pointer to an absolute position. Returns TRUE when it was placed;
+   FALSE leaves clicks held back (pointer_unplaced) until a position is. */
+static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *map)
+{
+    INPUT inp;
+    UINT result;
+    UINT display = pkt->param3 >> INPUT_MOUSE_DISPLAY_SHIFT;
+    RECT rect;
+    ZeroMemory(&inp, sizeof(inp));
+    inp.type = INPUT_MOUSE;
+    if ((pkt->param3 & 0xFFu) == INPUT_MOUSE_NORMALIZED &&
+        mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION &&
+        (!display || mouse_version >= INPUT_MOUSE_DISPLAY_VERSION)) {
+        if (pkt->param1 > INPUT_MOUSE_ABSOLUTE_MAX ||
+            pkt->param2 > INPUT_MOUSE_ABSOLUTE_MAX) return FALSE;
+        map->last_move = *pkt;
+        if (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION && display_rect(map, display, &rect)) {
+            /* Place the point on its display, then normalize it to the
+               whole virtual desktop. */
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            LONG x = rect.left + (LONG)((UINT64)pkt->param1 * (UINT32)(rect.right - rect.left - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
+            LONG y = rect.top + (LONG)((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
+            if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) {
+                map->pointer_unplaced = TRUE;
+                return FALSE;
+            }
+            inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
+            inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
+            inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
+        } else if (display) {
+            /* That display is not on the desktop: the pointer stays where
+               it is, so the clicks meant for it are held back. */
+            map->pointer_unplaced = TRUE;
+            return FALSE;
+        } else {
+            inp.mi.dx = (LONG)pkt->param1;
+            inp.mi.dy = (LONG)pkt->param2;
+        }
+    } else if (pkt->param3 == 0) {
+        int screen_w = GetSystemMetrics(SM_CXSCREEN);
+        int screen_h = GetSystemMetrics(SM_CYSCREEN);
+        if (screen_w <= 1) screen_w = 1920;
+        if (screen_h <= 1) screen_h = 1080;
+        inp.mi.dx = (LONG)((UINT64)pkt->param1 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_w - 1));
+        inp.mi.dy = (LONG)((UINT64)pkt->param2 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_h - 1));
+    } else {
+        return FALSE;
+    }
+    inp.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    result = SendInput(1, &inp, sizeof(INPUT));
+    if (result == 0)
+        input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
+    map->pointer_unplaced = result == 0;
+    return result != 0;
+}
+
+/* Before a press or the wheel: when the last position could not be placed
+   (its display was missing), try it again; TRUE once the pointer is placed. */
+static BOOL pointer_placed(UINT mouse_version, DisplayMap *map)
+{
+    InputPacket retry;
+    if (!map->pointer_unplaced) return TRUE;
+    if (map->last_move.magic != INPUT_MAGIC) return FALSE;
+    retry = map->last_move;
+    return inject_move(&retry, mouse_version, map);
+}
+
 static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap *map)
 {
     INPUT inp;
@@ -185,57 +256,9 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
     switch_to_input_desktop();
 
     switch (pkt->type) {
-    case INPUT_MOUSE_MOVE: {
-        inp.type = INPUT_MOUSE;
-        UINT display = pkt->param3 >> INPUT_MOUSE_DISPLAY_SHIFT;
-        RECT rect;
-        if ((pkt->param3 & 0xFFu) == INPUT_MOUSE_NORMALIZED &&
-            mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION &&
-            (!display || mouse_version >= INPUT_MOUSE_DISPLAY_VERSION)) {
-            if (pkt->param1 > INPUT_MOUSE_ABSOLUTE_MAX ||
-                pkt->param2 > INPUT_MOUSE_ABSOLUTE_MAX) return;
-            if (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION && display_rect(map, display, &rect)) {
-                /* Place the point on its display, then normalize it to the
-                   whole virtual desktop. */
-                int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                LONG x = rect.left + (LONG)((UINT64)pkt->param1 * (UINT32)(rect.right - rect.left - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
-                LONG y = rect.top + (LONG)((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
-                if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) {
-                    map->pointer_unplaced = TRUE;
-                    return;
-                }
-                inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
-                inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
-                inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
-            } else if (display) {
-                /* That display is not on the desktop: the pointer stays where
-                   it is, so the clicks meant for it are held back. */
-                map->pointer_unplaced = TRUE;
-                return;
-            } else {
-                inp.mi.dx = (LONG)pkt->param1;
-                inp.mi.dy = (LONG)pkt->param2;
-            }
-        } else if (pkt->param3 == 0) {
-            int screen_w = GetSystemMetrics(SM_CXSCREEN);
-            int screen_h = GetSystemMetrics(SM_CYSCREEN);
-            if (screen_w <= 1) screen_w = 1920;
-            if (screen_h <= 1) screen_h = 1080;
-            inp.mi.dx = (LONG)((UINT64)pkt->param1 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_w - 1));
-            inp.mi.dy = (LONG)((UINT64)pkt->param2 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_h - 1));
-        } else {
-            return;
-        }
-        inp.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-        result = SendInput(1, &inp, sizeof(INPUT));
-        if (result == 0)
-            input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
-        map->pointer_unplaced = result == 0;
+    case INPUT_MOUSE_MOVE:
+        inject_move(pkt, mouse_version, map);
         break;
-    }
     case INPUT_MOUSE_BUTTON: {
         inp.type = INPUT_MOUSE;
         switch (pkt->param1) {
@@ -253,7 +276,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         }
         /* A press waits for a placed pointer; a release always goes, so no
            button is left held. */
-        if (pkt->param2 && map->pointer_unplaced) return;
+        if (pkt->param2 && !pointer_placed(mouse_version, map)) return;
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0)
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
@@ -262,7 +285,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
     }
     case INPUT_MOUSE_WHEEL: {
         inp.type = INPUT_MOUSE;
-        if (map->pointer_unplaced) return;
+        if (!pointer_placed(mouse_version, map)) return;
         inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
         inp.mi.mouseData = (DWORD)(INT32)pkt->param1;
         result = SendInput(1, &inp, sizeof(INPUT));
