@@ -277,6 +277,15 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
     return error;
 }
 
+ASB_API DWORD asb_input_send_on(AsbInputSession *s,SOCKET connection,const InputPacket *p)
+{
+    if (!s) return ERROR_INVALID_HANDLE;
+    AcquireSRWLockExclusive(&s->lock);
+    DWORD error=s->retired || s->connection!=connection?ERROR_NOT_READY:asb_input_router_send(&s->router,FALSE,0,p);
+    ReleaseSRWLockExclusive(&s->lock);
+    return error;
+}
+
 /* Takes the queued reply of this type whose param3 is `id`, leaving the
    others: each of a VM's display windows waits for its own replies. */
 ASB_API BOOL asb_input_take_reply(AsbInputSession *s,UINT32 type,UINT32 id,InputPacket *p)

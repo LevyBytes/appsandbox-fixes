@@ -1332,7 +1332,7 @@ function makeDisplayCell(vm, bld) {
     shown.className = 'display-count';
     shown.textContent = count;
     td.title = unsupported
-        ? 'This VM\'s display driver cannot add displays. Update the VM\'s driver and helpers, then restart the VM.'
+        ? 'This VM\'s display driver or input helper cannot add displays. Update the VM\'s driver and helpers, then restart the VM.'
         : max > 1 ? 'Displays this VM shows (up to ' + max + ')' : 'This VM shows one display';
     bld = bld || unsupported;
     td.appendChild(button('remove-display', 'Remove Display', '\u2212', !bld && count > 1, count - 1,

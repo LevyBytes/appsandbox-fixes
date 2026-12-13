@@ -302,6 +302,7 @@ struct VmDisplayIdd {
 
     /* Input forwarding */
     volatile SOCKET input_socket;   /* input socket for keyboard/mouse forwarding */
+    SOCKET          engaged_socket; /* under input_lock: the input connection this window engaged on */
     SRWLOCK        input_lock;
     volatile LONG  keyboard_version;
     volatile LONG  mouse_version;
@@ -635,7 +636,11 @@ static BOOL send_input_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT32 p2,UI
         (type==INPUT_MOUSE_MOVE || type==INPUT_MOUSE_BUTTON || type==INPUT_MOUSE_WHEEL || type==INPUT_MOUSE_RELATIVE))
         return FALSE;
     InputPacket packet={INPUT_MAGIC,type,p1,p2,p3};
-    DWORD error=asb_input_send(d->input,FALSE,0,&packet);
+    /* Mouse input goes only on the connection the window engaged on: a
+       replacement knows no position for it until the window is engaged
+       again, so a press is dropped rather than sent there. */
+    DWORD error=type==INPUT_MOUSE_MOVE || type==INPUT_MOUSE_BUTTON || type==INPUT_MOUSE_WHEEL || type==INPUT_MOUSE_RELATIVE ?
+        asb_input_send_on(d->input,d->engaged_socket,&packet) : asb_input_send(d->input,FALSE,0,&packet);
     return !error || error==ERROR_ACCESS_DENIED;
 }
 
@@ -1172,6 +1177,9 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
     /* Before the first frame no position can be sent, so the click would
        land wherever the guest's pointer is. */
     if (!InterlockedCompareExchange(&d->rendered_size, 0, 0)) return FALSE;
+    AcquireSRWLockExclusive(&d->input_lock);
+    d->engaged_socket = d->input_socket;
+    ReleaseSRWLockExclusive(&d->input_lock);
     d->engaged = TRUE;
     idd_update_kbd_hook(d);
     idd_update_relative_mouse(d);
@@ -3567,6 +3575,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         LONG pending = 0;
         ULONGLONG sent_at = 0, hello_at;
         BOOL ok, answered = FALSE;
+        LONG helper = 0;
         GUID svc;
         hcs_service_guid(d->os_type, ASB_CH_DISPLAY_CONTROL, &svc);
         s = connect_to_hv_service(&d->runtime_id, &svc, 3000);
@@ -3600,6 +3609,17 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                is sent again. */
             if (InterlockedExchange(&d->control_dirty, 0)) pending = 0;
             else if (pending && GetTickCount64() - sent_at >= 5000) pending = 0;
+            /* Extra displays need an input helper that places the pointer
+               by display (mouse version 3): with an older one, display 1's
+               clicks could reach another monitor made primary. Plugs wait
+               until a helper is connected, and an older one marks the
+               displays unsupported. */
+            AcquireSRWLockShared(&d->input_lock);
+            helper = d->mouse_version;
+            ReleaseSRWLockShared(&d->input_lock);
+            if (answered)
+                idd_set_displays_state(d, helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION ?
+                                       IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
             {
                 /* Compared with what the guest is asked to have, not only
                    what it shows: a plug it is still retrying is cancelled,
@@ -3610,7 +3630,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 LONG intent = InterlockedCompareExchange(&d->intent_mask, 0, 0);
                 for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i) {
                     LONG bit = (LONG)(1u << i);
-                    UINT type = (wanted & bit) ? ((intent & bit) ? 0 : DISPLAY_CONTROL_PLUG)
+                    UINT type = (wanted & bit) ? ((intent & bit) || helper < INPUT_MOUSE_DISPLAY_VERSION ? 0 : DISPLAY_CONTROL_PLUG)
                                                : (((intent | plugged) & bit) ? DISPLAY_CONTROL_UNPLUG : 0);
                     if (type && !(pending & bit)) {
                         ok = idd_control_send(s, type, i);
@@ -3637,7 +3657,8 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 /* The guest's driver answered: it can add displays. */
                 answered = TRUE;
                 failures = 0;
-                idd_set_displays_state(d, IDD_DISPLAYS_OK);
+                idd_set_displays_state(d, helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION ?
+                                       IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
@@ -3790,19 +3811,28 @@ static void idd_apply_requested_count(VmDisplayIdd *d)
    opened, or it closed first) is still saved. */
 static void idd_save_requested_count(VmDisplayIdd *d)
 {
-    LONG count;
+    LONG count, closed, wanted;
     VmInstance *vm;
     /* From here vm_display_idd_set_display_count refuses, and the VM list
        saves later counts itself, after this save (it waits on the lock). */
     AcquireSRWLockExclusive(&d->request_lock);
     d->request_closed = TRUE;
     count = InterlockedExchange(&d->requested_count, 0);
-    if (!count) {
-        /* Windows the user closed whose notification display 1 did not
-           handle before closing: their displays are still removed. */
-        LONG closed = InterlockedExchange(&d->user_closed, 0) & ~1L;
-        if (closed)
-            count = (LONG)idd_mask_count((InterlockedCompareExchange(&d->wanted_mask, 0, 0) | 1) & ~closed);
+    /* Windows the user closed whose notification display 1 did not handle
+       before closing: their displays stay removed, from a pending count as
+       well. Called once the extra windows are gone, so none is missed. */
+    closed = InterlockedExchange(&d->user_closed, 0) & ~1L;
+    if (closed) {
+        wanted = InterlockedCompareExchange(&d->wanted_mask, 0, 0) | 1;
+        if (count) {
+            /* The pending count, chosen as idd_apply_requested_count does. */
+            if (count > ASB_DISPLAY_MAX) count = ASB_DISPLAY_MAX;
+            for (UINT i = 1; i < ASB_DISPLAY_MAX && idd_mask_count(wanted) < (UINT)count; ++i)
+                wanted |= (LONG)(1u << i);
+            for (UINT i = ASB_DISPLAY_MAX - 1; i > 0 && idd_mask_count(wanted) > (UINT)count; --i)
+                wanted &= ~(LONG)(1u << i);
+        }
+        count = (LONG)idd_mask_count(wanted & ~closed);
     }
     vm = count ? asb_find_vm_by_id(d->vm_id) : NULL;
     if (vm && FAILED(asb_vm_set_display_count((AsbVm)vm, (int)count)))
@@ -4298,7 +4328,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             /* Display 1 closes the VM's other display windows. The guest
                unplugs their monitors once the control connection is gone. */
             if (!d->display_index) {
-                idd_save_requested_count(d);
                 /* The control thread sees stop within 200 ms, sends UNPLUG
                    for the extras and ends. */
                 if (d->control_thread) {
@@ -4307,6 +4336,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     d->control_thread = NULL;
                 }
                 idd_reconcile_extras(d);
+                /* The last save comes after the extra windows are gone, so
+                   every close the user made is in it. */
+                idd_save_requested_count(d);
             }
 
             /* Destroy clipboard module */

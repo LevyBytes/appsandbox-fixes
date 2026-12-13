@@ -123,6 +123,7 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *
         else if (a->type==INPUT_MOUSE_BUTTON) error=input_send(context,ops,a->type,(uint32_t)a->button,(uint32_t)a->down,0);
         else error=input_send(context,ops,a->type,(uint32_t)a->delta,0,0);
         if (!error) error=ops->barrier(context);
+        if (error && ops->stopped_at) *ops->stopped_at=i;
     }
     return error;
 }

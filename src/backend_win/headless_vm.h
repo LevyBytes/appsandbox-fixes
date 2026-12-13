@@ -28,6 +28,9 @@ ASB_API void asb_input_status(AsbInputSession *session,AsbInputStatus *status);
 ASB_API DWORD asb_input_claim(AsbInputSession *session,const AsbInputStatus *context);
 ASB_API DWORD asb_input_control(AsbInputSession *session,UINT32 command,UINT32 work_id);
 ASB_API DWORD asb_input_send(AsbInputSession *session,BOOL agent,UINT32 generation,const InputPacket *packet);
+/* A viewer's send that goes only while `connection` is still the session's
+   connection; ERROR_NOT_READY once it was replaced. */
+ASB_API DWORD asb_input_send_on(AsbInputSession *session,SOCKET connection,const InputPacket *packet);
 ASB_API BOOL asb_input_take_reply(AsbInputSession *session,UINT32 type,UINT32 id,InputPacket *packet);
 ASB_API DWORD asb_input_barrier(AsbInputSession *session,UINT32 generation,DWORD timeout);
 ASB_API DWORD asb_input_begin_batch(AsbInputSession *session);
