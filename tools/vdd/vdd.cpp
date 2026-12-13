@@ -2581,14 +2581,16 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     }
     packet[count].type = DISPLAY_CONTROL_STATE;
     packet[count].index = VDD_MAX_DISPLAYS;
-    packet[count].status = VddPluggedMask(device);
-    packet[count].width = VddIntentMask(device);
     ++count;
     for (int i = 0; i < count; ++i) {
         packet[i].magic = DISPLAY_CONTROL_MAGIC;
         packet[i].version = DISPLAY_CONTROL_VERSION;
     }
+    /* Sampled under the send lock, so STATE packets go out in the order
+       they were taken. */
     AcquireSRWLockExclusive(&device->controlSendLock);
+    packet[count - 1].status = VddPluggedMask(device);
+    packet[count - 1].width = VddIntentMask(device);
     if (device->hControlConn &&
         VddSendAll(device->hControlConn, (const char*)packet, count * (int)sizeof(packet[0])) != 0)
         VddLog("Control: send failed");
@@ -2650,16 +2652,17 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         return;
     }
     VddLog("Control: plug display %u at %ux%u@%u", index, packet->width, packet->height, refresh);
-    if (present) {
-        /* Already there (perhaps a removal still being retried): keep it,
-           which ends that removal. */
-        InterlockedExchange(&display->plugged, 1);
-        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
-        return;
-    }
     display->plugWidth = packet->width;
     display->plugHeight = packet->height;
     display->plugRefresh = refresh;
+    if (present) {
+        /* Already there (perhaps a removal still being retried): keep it,
+           which ends that removal. The display work still runs, so a
+           departure already under way is followed by a new plug. */
+        VddRequestPlug(display, TRUE);
+        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
+        return;
+    }
     VddRequestPlug(display, TRUE);
 }
 

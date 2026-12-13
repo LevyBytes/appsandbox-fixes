@@ -1171,7 +1171,11 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
     d->engaged = TRUE;
     idd_update_kbd_hook(d);
     idd_update_relative_mouse(d);
-    if (!d->relative_mouse && !d->mouse_sync_pending)
+    /* With more than one display the guest's pointer may be on another one,
+       so even in relative mode the position names this window's display. */
+    BOOL several = d->display_index ||
+                   (InterlockedCompareExchange(&d->plugged_mask, 0, 0) & ~1L) != 0;
+    if ((!d->relative_mouse || several) && !d->mouse_sync_pending)
         send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp),
                         (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0));
     PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
@@ -4945,7 +4949,7 @@ BOOL vm_display_idd_set_display_count(VmDisplayIdd *display, int count)
        applying if the window closes first. Once display 1 has made its last
        save (request_closed), the count is refused and the caller saves it. */
     AcquireSRWLockExclusive(&display->request_lock);
-    if (display->request_closed || display->stop) {
+    if (display->request_closed) {
         ReleaseSRWLockExclusive(&display->request_lock);
         return FALSE;
     }

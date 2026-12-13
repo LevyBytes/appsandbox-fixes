@@ -1285,16 +1285,18 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
             wcscat_s(service_table, ARRAYSIZE(service_table), entry);
         }
         /* Add Display: the display control channel and the extra displays'
-           frame channels, for Windows guests (the guest's display driver
-           listens on them). */
+           frame channels, for Windows guests. The guest's display driver
+           listens on them and only App Sandbox, which runs as administrator,
+           connects from the host, so host access is limited to SYSTEM and
+           Administrators and no host wildcard bind is accepted. */
         for (port = ASB_CH_DISPLAY_CONTROL; windows_guest && port <= ASB_CH_DISPLAY_LAST; port++) {
             if (port == ASB_CH_DISPLAY_CONTROL + 1) continue;  /* index 0 uses ASB_CH_DISPLAY */
             hcs_service_guid_str(config->os_type, port, guid_str, 64);
             swprintf_s(entry, 256,
                 L",\"%s\":{"
-                    L"\"BindSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
-                    L"\"ConnectSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
-                    L"\"AllowWildcardBinds\":true"
+                    L"\"BindSecurityDescriptor\":\"D:P(A;;FA;;;SY)(A;;FA;;;BA)\","
+                    L"\"ConnectSecurityDescriptor\":\"D:P(A;;FA;;;SY)(A;;FA;;;BA)\","
+                    L"\"AllowWildcardBinds\":false"
                 L"}",
                 guid_str);
             wcscat_s(service_table, ARRAYSIZE(service_table), entry);

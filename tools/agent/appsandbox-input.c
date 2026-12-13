@@ -31,12 +31,14 @@
 
 typedef struct {
     RECT rect[ASB_DISPLAY_MAX];
+    WCHAR device[ASB_DISPLAY_MAX][CCHDEVICENAME];  /* each display's GDI name */
     BYTE found[ASB_DISPLAY_MAX];
     ULONGLONG read_at;
     RECT desktop;           /* the virtual desktop when the table was read */
     int monitors;           /* and its number of monitors */
     BOOL pointer_unplaced;  /* the last position could not be placed: clicks are held back */
     InputPacket last_move;  /* that position, tried again before a click */
+    UINT target;            /* 1 + the display of the last placed position, 0 for none */
 } DisplayMap;
 
 static void desktop_layout(RECT *desktop, int *monitors)
@@ -71,9 +73,15 @@ static void display_map_read(DisplayMap *map)
     if (status == ERROR_SUCCESS) {
         for (UINT32 i = 0; i < path_count; ++i) {
             DISPLAYCONFIG_TARGET_DEVICE_NAME name;
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME source;
             UINT32 source_mode = paths[i].sourceInfo.modeInfoIdx;
             UINT index;
             ZeroMemory(&name, sizeof(name));
+            ZeroMemory(&source, sizeof(source));
+            source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = sizeof(source);
+            source.header.adapterId = paths[i].sourceInfo.adapterId;
+            source.header.id = paths[i].sourceInfo.id;
             name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
             name.header.size = sizeof(name);
             name.header.adapterId = paths[i].targetInfo.adapterId;
@@ -84,9 +92,11 @@ static void display_map_read(DisplayMap *map)
                  name.edidManufactureId != 0x0662u) ||
                 !name.edidProductCodeId || name.edidProductCodeId > ASB_DISPLAY_MAX ||
                 source_mode == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || source_mode >= mode_count ||
-                modes[source_mode].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                modes[source_mode].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+                DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS)
                 continue;
             index = name.edidProductCodeId - 1u;
+            wcscpy_s(map->device[index], CCHDEVICENAME, source.viewGdiDeviceName);
             map->rect[index].left = modes[source_mode].sourceMode.position.x;
             map->rect[index].top = modes[source_mode].sourceMode.position.y;
             map->rect[index].right = map->rect[index].left + (LONG)modes[source_mode].sourceMode.width;
@@ -112,12 +122,17 @@ static BOOL display_rect(DisplayMap *map, UINT index, RECT *rect)
             !EqualRect(&desktop, &map->desktop) || monitors != map->monitors;
     if (!stale && map->found[index]) {
         /* A rearrangement can keep the desktop's bounds: the cached
-           rectangle must still be exactly a monitor's. */
-        MONITORINFO info = { sizeof(info) };
+           rectangle must still be exactly a monitor's, and that monitor
+           must still be this display (two displays of one size can swap). */
+        MONITORINFOEXW info;
         POINT center = { (map->rect[index].left + map->rect[index].right) / 2,
                          (map->rect[index].top + map->rect[index].bottom) / 2 };
         HMONITOR monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
-        stale = !monitor || !GetMonitorInfoW(monitor, &info) || !EqualRect(&info.rcMonitor, &map->rect[index]);
+        ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        stale = !monitor || !GetMonitorInfoW(monitor, (MONITORINFO *)&info) ||
+                !EqualRect(&info.rcMonitor, &map->rect[index]) ||
+                wcscmp(info.szDevice, map->device[index]) != 0;
     }
     if (stale) display_map_read(map);
     if (!map->found[index]) return FALSE;
@@ -185,6 +200,7 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
     INPUT inp;
     UINT result;
     UINT display = pkt->param3 >> INPUT_MOUSE_DISPLAY_SHIFT;
+    UINT target = 0;
     RECT rect;
     ZeroMemory(&inp, sizeof(inp));
     inp.type = INPUT_MOUSE;
@@ -210,6 +226,7 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
             inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
             inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
             inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
+            target = display + 1;
         } else if (display) {
             /* That display is not on the desktop: the pointer stays where
                it is, so the clicks meant for it are held back. */
@@ -222,6 +239,7 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
     } else if (pkt->param3 == 0) {
         int screen_w = GetSystemMetrics(SM_CXSCREEN);
         int screen_h = GetSystemMetrics(SM_CYSCREEN);
+        map->last_move = *pkt;
         if (screen_w <= 1) screen_w = 1920;
         if (screen_h <= 1) screen_h = 1080;
         inp.mi.dx = (LONG)((UINT64)pkt->param1 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_w - 1));
@@ -234,18 +252,31 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
     if (result == 0)
         input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
     map->pointer_unplaced = result == 0;
+    map->target = result ? target : 0;
     return result != 0;
 }
 
+/* TRUE when the pointer is on the display the last position was placed on,
+   or when that position named no display. */
+static BOOL pointer_on_target(DisplayMap *map)
+{
+    RECT rect;
+    POINT point;
+    if (!map->target) return TRUE;
+    return display_rect(map, map->target - 1, &rect) &&
+           GetPhysicalCursorPos(&point) && PtInRect(&rect, point);
+}
+
 /* Before a press or the wheel: when the last position could not be placed
-   (its display was missing), try it again; TRUE once the pointer is placed. */
+   (its display was missing), or the pointer is no longer on that position's
+   display, try it again; TRUE once the pointer is placed there. */
 static BOOL pointer_placed(UINT mouse_version, DisplayMap *map)
 {
     InputPacket retry;
-    if (!map->pointer_unplaced) return TRUE;
+    if (!map->pointer_unplaced && pointer_on_target(map)) return TRUE;
     if (map->last_move.magic != INPUT_MAGIC) return FALSE;
     retry = map->last_move;
-    return inject_move(&retry, mouse_version, map);
+    return inject_move(&retry, mouse_version, map) && pointer_on_target(map);
 }
 
 static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap *map)
@@ -482,6 +513,11 @@ static void handle_conn(AsbConn *c)
         if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
+            /* A query starts a new sender (a viewer or automation): a
+               position the last one could not place is not held for it. */
+            displays.pointer_unplaced = FALSE;
+            displays.target = 0;
+            ZeroMemory(&displays.last_move, sizeof(displays.last_move));
             if (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION)
                 reply.param1 = INPUT_MOUSE_DISPLAY_VERSION;
             else if (pkt.param1 >= INPUT_MOUSE_NORMALIZED_VERSION)
@@ -492,8 +528,13 @@ static void handle_conn(AsbConn *c)
                 break;
             mouse_version = reply.param1;
         } else if (pkt.type == INPUT_MOUSE_RELATIVE) {
-            if (mouse_version >= INPUT_MOUSE_VERSION && pkt.param3 == 0)
+            if (mouse_version >= INPUT_MOUSE_VERSION && pkt.param3 == 0) {
+                /* The guest moves its pointer from here on: no position is
+                   held for the next press. */
+                displays.pointer_unplaced = FALSE;
+                displays.target = 0;
                 inject_relative_mouse(&pkt);
+            }
         } else if (pkt.type == INPUT_MOUSE_POSITION_QUERY) {
             POINT point;
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_POSITION_REPLY,
