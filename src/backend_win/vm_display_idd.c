@@ -41,6 +41,7 @@
 #include "../core/protocol.h"
 #include "../core/api_json.h"
 #include "../../tools/transport/asb_automation.h"
+#include "../../tools/transport/asb_transport.h"
 #include "vm_clipboard.h"
 #include "vm_agent.h"
 #include "hcs_vm.h"
@@ -134,6 +135,10 @@ typedef struct AudioFrameHeader {
 #define WM_IDD_CLIPBOARD_READY  (WM_USER + 106)
 #define WM_IDD_FULLSCREEN       (WM_USER + 107)
 #define WM_IDD_VIEWER_OPTIONS   (WM_USER + 108)
+#define WM_IDD_RELEASE_MOUSE    (WM_USER + 111) /* Alt+Tab pressed while engaged */
+#define WM_IDD_DISPLAYS_CHANGED (WM_USER + 112) /* display 1: guest plugged state changed */
+#define WM_IDD_SET_DISPLAYS     (WM_USER + 113) /* display 1: wp = wanted display count */
+#define WM_IDD_EXTRA_CLOSED     (WM_USER + 114) /* display 1: wp = index of a window the user closed */
 
 /* Timer for Present cadence when no frames arrive */
 #define IDT_PRESENT     2001
@@ -316,6 +321,11 @@ struct VmDisplayIdd {
     LONG           agent_waiting, agent_finished;
     BOOL           mouse_in;        /* TRUE while cursor is inside the render area */
     BOOL           tracking;        /* TrackMouseEvent active */
+    /* Engaged: a click on the picture puts the window in use. Only an engaged
+       window sends mouse input, holds the pointer inside the picture and sends
+       every key but Alt+Tab to the guest. Losing activation (Alt+Tab) ends it;
+       becoming active again does not start it, a click on the picture does. */
+    BOOL           engaged;
 
     /* Keyboard hotkey handling */
     wchar_t        vhdx_path[MAX_PATH]; /* copy of vm->vhdx_path for settings file */
@@ -350,7 +360,25 @@ struct VmDisplayIdd {
     /* Threads */
     HANDLE         recv_thread;
     HANDLE         window_thread;
+
+    /* Add Display. Display 1 (index 0) owns the VM's other display windows
+       and the display control connection (ASB_CH_DISPLAY_CONTROL); the
+       others only show frames and send input. extra[] is used only on
+       display 1's window thread. */
+    UINT           display_index;
+    VmDisplayIdd  *owner;
+    VmDisplayIdd  *extra[ASB_DISPLAY_MAX];
+    HANDLE         control_thread;
+    SOCKET         control_socket;        /* under frame_cs */
+    volatile LONG  wanted_mask;           /* displays the host wants; bit 0 always */
+    volatile LONG  plugged_mask;          /* displays the guest has, from its STATE */
+    volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
+    volatile LONG  displays_state;        /* IDD_DISPLAYS_UNKNOWN, _OK or _UNSUPPORTED */
 };
+
+#define IDD_DISPLAYS_UNKNOWN     0
+#define IDD_DISPLAYS_OK          1
+#define IDD_DISPLAYS_UNSUPPORTED 2
 
 /* ---- Forward declarations ---- */
 
@@ -363,10 +391,15 @@ static void d3d_recover(VmDisplayIdd *d);
 static void d3d_refresh_gpu(VmDisplayIdd *d);
 static void idd_request_render(VmDisplayIdd *d, BOOL resize);
 static void idd_update_relative_mouse(VmDisplayIdd *d);
+static void idd_flush_mouse_buttons(VmDisplayIdd *d);
+static void idd_update_kbd_hook(VmDisplayIdd *d);
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply);
 static void idd_poll_mouse_position(VmDisplayIdd *d);
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s);
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow);
+static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd,
+                                VmDisplayIdd *owner, UINT index);
+static void idd_placement_save(VmDisplayIdd *d);
 
 /* ---- Window class ---- */
 
@@ -617,61 +650,75 @@ static void idd_cancel_mouse_sync(VmDisplayIdd *d)
                   d->guest_cursor ? d->guest_cursor : LoadCursorW(NULL, IDC_ARROW));
 }
 
+/* TRUE while the window may be (or stay) engaged: it is the active foreground
+   window, shown, connected, outside its menu, and the agent does not hold the
+   guest's input. */
+static BOOL idd_engage_allowed(VmDisplayIdd *d)
+{
+    return !d->stop && d->frame_connected && d->input_focused &&
+           !d->input_menu_active && d->agent_control != ASB_CONTROL_AGENT &&
+           GetForegroundWindow() == d->hwnd && !IsIconic(d->hwnd);
+}
+
+/* Holds the pointer inside the picture while the window is engaged (raw input
+   registered, ClipCursor set), and inside that hold switches between the two
+   mouse modes: absolute positions while the guest shows its cursor, relative
+   raw movement while a guest program hides it. Ends the engaged state when the
+   window may no longer be engaged, which frees the pointer. */
 static void idd_update_relative_mouse(VmDisplayIdd *d)
 {
     POINT pt = {0};
-    BOOL active = !d->stop && d->frame_connected && d->agent_control!=ASB_CONTROL_AGENT &&
-                   d->mouse_version >= INPUT_MOUSE_VERSION &&
-                   d->input_socket != INVALID_SOCKET && d->input_focused &&
-                   !d->input_menu_active && !d->input_sizing &&
-                   GetForegroundWindow() == d->hwnd && !IsIconic(d->hwnd) &&
-                   GetCursorPos(&pt) && WindowFromPoint(pt) == d->render_hwnd;
-    BOOL capture = active && !d->cursor_visible;
-    BOOL sync_absolute = FALSE;
+    BOOL hold, active, capture, sync_absolute = FALSE;
+    if (d->engaged && !idd_engage_allowed(d)) {
+        d->engaged = FALSE;
+        idd_flush_mouse_buttons(d);
+        idd_update_kbd_hook(d);
+        PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
+    }
+    hold = d->engaged && !d->input_sizing;
+    active = hold && d->mouse_version >= INPUT_MOUSE_VERSION &&
+             d->input_socket != INVALID_SOCKET &&
+             GetCursorPos(&pt) && WindowFromPoint(pt) == d->render_hwnd;
+    capture = active && !d->cursor_visible;
     if (!active || capture) idd_cancel_mouse_sync(d);
     AcquireSRWLockExclusive(&g_mouse_capture_lock);
-    if (capture == d->relative_mouse &&
-        (!capture || g_mouse_capture_hwnd == d->hwnd)) {
-        ReleaseSRWLockExclusive(&g_mouse_capture_lock);
-        return;
-    }
-    if (capture) {
-        RAWINPUTDEVICE mouse = { 0x01, 0x02, 0, d->hwnd };
-        d->relative_mouse = FALSE;
-        if (RegisterRawInputDevices(&mouse, 1, sizeof(mouse))) {
-            if (idd_clip_mouse(d)) {
+    if (hold) {
+        if (g_mouse_capture_hwnd != d->hwnd) {
+            RAWINPUTDEVICE mouse = { 0x01, 0x02, 0, d->hwnd };
+            if (RegisterRawInputDevices(&mouse, 1, sizeof(mouse)))
                 g_mouse_capture_hwnd = d->hwnd;
-                d->relative_mouse = TRUE;
-                d->mouse_in = TRUE;
-                d->raw_absolute_valid = FALSE;
-                SetCursor(NULL);
-            } else {
-                mouse.dwFlags = RIDEV_REMOVE;
-                mouse.hwndTarget = NULL;
-                RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
-            }
         }
-    } else {
-        if (g_mouse_capture_hwnd == d->hwnd) {
-            sync_absolute = d->relative_mouse && active && d->cursor_visible;
-            RAWINPUTDEVICE mouse = { 0x01, 0x02, RIDEV_REMOVE, NULL };
-            RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
-            ClipCursor(NULL);
-            g_mouse_capture_hwnd = NULL;
+        idd_clip_mouse(d);
+    } else if (g_mouse_capture_hwnd == d->hwnd) {
+        RAWINPUTDEVICE mouse = { 0x01, 0x02, RIDEV_REMOVE, NULL };
+        RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+        ClipCursor(NULL);
+        g_mouse_capture_hwnd = NULL;
+    }
+    capture = capture && g_mouse_capture_hwnd == d->hwnd;
+    if (capture != d->relative_mouse) {
+        if (capture) {
+            d->mouse_in = TRUE;
+            SetCursor(NULL);
+        } else {
+            sync_absolute = active && d->cursor_visible;
         }
-        d->relative_mouse = FALSE;
+        d->relative_mouse = capture;
         d->raw_absolute_valid = FALSE;
     }
     ReleaseSRWLockExclusive(&g_mouse_capture_lock);
     if (sync_absolute && d->frame_width && d->frame_height) {
         if (d->mouse_version >= INPUT_MOUSE_VERSION) {
-            if (++d->mouse_sync_id == 0) ++d->mouse_sync_id;
+            static volatile LONG sync_ids;
+            d->mouse_sync_id = (UINT32)InterlockedIncrement(&sync_ids);
+            if (!d->mouse_sync_id) d->mouse_sync_id = (UINT32)InterlockedIncrement(&sync_ids);
             d->mouse_sync_origin = pt;
             d->mouse_sync_deadline = GetTickCount64() + 250;
             AcquireSRWLockExclusive(&d->input_lock);
             d->mouse_sync_socket = d->input_socket;
-            d->mouse_sync_pending = send_input_locked(d, INPUT_MOUSE_POSITION_QUERY,
-                                                      d->mouse_sync_id, 0, 0);
+            d->mouse_sync_pending = (!d->display_index || d->mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) &&
+                send_input_locked(d, INPUT_MOUSE_POSITION_QUERY, d->mouse_sync_id,
+                                  d->mouse_version >= INPUT_MOUSE_DISPLAY_VERSION ? d->display_index : 0, 0);
             ReleaseSRWLockExclusive(&d->input_lock);
             if (d->mouse_sync_pending) {
                 SetCursor(NULL);
@@ -866,9 +913,21 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
         BOOL up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
         BOOL ext = (k->flags & LLKHF_EXTENDED) != 0;
         BOOL focused = d->input_focused && GetForegroundWindow() == d->hwnd;
+        /* While engaged every key goes to the guest except Alt+Tab, which goes
+           to the host and frees the mouse. Modifiers go to both, so the host
+           sees the Alt of Alt+Tab; the guest's Alt is released here. */
+        BOOL release = focused && d->engaged && !up && k->vkCode == VK_TAB &&
+                       (k->flags & LLKHF_ALTDOWN) != 0;
+        if (release) {
+            idd_flush_held_keys(d);
+            PostMessageW(d->hwnd, WM_IDD_RELEASE_MOUSE, 0, 0);
+        }
         if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {
-            if (focused && d->transmit_hotkeys) {
+            if (release) return CallNextHookEx(NULL, code, wp, lp);
+            if (focused && (d->transmit_hotkeys || d->engaged)) {
                 idd_forward_key(d, k->vkCode, k->scanCode, ext, up);
+                if (d->engaged && idd_is_modifier(k->vkCode))
+                    return CallNextHookEx(NULL, code, wp, lp);
                 return 1;
             }
         } else {
@@ -886,7 +945,11 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
             if (!route) {
                 if (up && scan != 0xF1 && scan != 0xF2)
                     return CallNextHookEx(NULL, code, wp, lp);
-                if (d->transmit_hotkeys) {
+                if (release) {
+                    route = KEY_ROUTE_HOST;
+                } else if (d->engaged) {
+                    route = idd_is_modifier(k->vkCode) ? KEY_ROUTE_BOTH : KEY_ROUTE_GUEST;
+                } else if (d->transmit_hotkeys) {
                     route = KEY_ROUTE_GUEST;
                 } else if (idd_is_reserved_hotkey(k->vkCode, (k->flags & LLKHF_ALTDOWN) != 0) ||
                            (GetAsyncKeyState(VK_LWIN) & 0x8000) ||
@@ -937,7 +1000,7 @@ static void idd_remove_kbd_hook(VmDisplayIdd *d)
 
 static void idd_update_kbd_hook(VmDisplayIdd *d)
 {
-    if (d->transmit_hotkeys || d->keyboard_version == INPUT_KEYBOARD_VERSION)
+    if (d->transmit_hotkeys || d->engaged || d->keyboard_version == INPUT_KEYBOARD_VERSION)
         idd_install_kbd_hook(d);
     else
         idd_remove_kbd_hook(d);
@@ -1004,9 +1067,43 @@ static void send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size)
     if (!width || !height) return;
     AcquireSRWLockExclusive(&d->input_lock);
     BOOL normalized = d->mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION;
-    window_to_vm_coords(d->render_hwnd, x, y, width, height, normalized, &vx, &vy);
-    send_input_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ? INPUT_MOUSE_NORMALIZED : 0);
+    /* Another display's position means something only to a guest that
+       knows which display it is on (mouse version 3). */
+    if (!d->display_index || d->mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) {
+        window_to_vm_coords(d->render_hwnd, x, y, width, height, normalized, &vx, &vy);
+        send_input_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ?
+            INPUT_MOUSE_NORMALIZED | (d->display_index << INPUT_MOUSE_DISPLAY_SHIFT) : 0);
+    }
     ReleaseSRWLockExclusive(&d->input_lock);
+}
+
+/* A click on the picture engages the window. The pointer's position is sent
+   first, since the guest was not told where it is while the window was not
+   engaged. Returns FALSE when the window cannot be engaged; the click is then
+   not sent. */
+static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
+{
+    if (d->engaged) return TRUE;
+    if (!idd_engage_allowed(d)) return FALSE;
+    d->engaged = TRUE;
+    idd_update_kbd_hook(d);
+    idd_update_relative_mouse(d);
+    if (!d->relative_mouse && !d->mouse_sync_pending)
+        send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp),
+                        (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0));
+    PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
+    return TRUE;
+}
+
+/* Ends the engaged state: frees the pointer and releases held buttons. */
+static void idd_disengage(VmDisplayIdd *d)
+{
+    if (!d->engaged) return;
+    d->engaged = FALSE;
+    idd_flush_mouse_buttons(d);
+    idd_update_kbd_hook(d);
+    idd_update_relative_mouse(d);
+    PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
 }
 
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
@@ -1014,7 +1111,7 @@ static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
     POINT point;
     UINT frame_size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
     UINT width = LOWORD(frame_size), height = HIWORD(frame_size);
-    if (d->stop || !d->frame_connected || !d->input_focused ||
+    if (d->stop || !d->frame_connected || !d->input_focused || !d->engaged ||
         d->input_menu_active || d->input_sizing || d->relative_mouse ||
         !d->cursor_visible || !width || !height ||
         GetForegroundWindow() != d->hwnd || IsIconic(d->hwnd) ||
@@ -1053,7 +1150,7 @@ static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
 
 static void idd_poll_mouse_position(VmDisplayIdd *d)
 {
-    InputPacket position_reply={0},packet;
+    InputPacket position_reply={0};
     BOOL received=FALSE,changed=FALSE;
     ULONGLONG now=GetTickCount64();
     if (d->mouse_sync_pending) idd_update_relative_mouse(d);
@@ -1073,12 +1170,8 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     }
     if (InterlockedExchange(&d->agent_x,(LONG)status.x)!=(LONG)status.x) changed=TRUE;
     if (InterlockedExchange(&d->agent_y,(LONG)status.y)!=(LONG)status.y) changed=TRUE;
-    while (asb_input_poll(d->input,&packet)) {
-        if (packet.type==INPUT_MOUSE_POSITION_REPLY && d->mouse_sync_pending &&
-            d->input_socket==d->mouse_sync_socket && packet.param3==d->mouse_sync_id) {
-            position_reply=packet;received=TRUE;
-        }
-    }
+    if (d->mouse_sync_pending && d->input_socket==d->mouse_sync_socket)
+        received=asb_input_take_reply(d->input,INPUT_MOUSE_POSITION_REPLY,d->mouse_sync_id,&position_reply);
     if (d->pending_agent_command && d->input) {
         asb_input_control(d->input,d->pending_agent_command,d->pending_agent_work);
         d->pending_agent_command=0;
@@ -2763,7 +2856,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 
     /* Tell the agent to respawn input helper in console session */
     VmInstance *vm = asb_find_vm_by_id(d->vm_id);
-    if (!d->stop && vm && vm->agent_online) {
+    if (!d->stop && !d->display_index && vm && vm->agent_online) {
         idd_log(d, L"Sending idd_connect to agent...");
         vm_agent_send(vm, "idd_connect", NULL, 0, 5000);
     }
@@ -2782,7 +2875,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         FrameHeader hdr;
 
         /* Clipboard module (handles :0005 + :0006 internally) */
-        if (!d->clipboard) {
+        if (!d->clipboard && !d->display_index) {
             d->clipboard = vm_clipboard_create(&d->runtime_id, d->os_type,
                                                d->hwnd, clip_log_callback, d);
             if (d->clipboard) {
@@ -2793,7 +2886,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 
         /* Ensure audio recv thread is running (:0004, guest→host).
            The thread handles connecting on its own — the helper may not be up yet. */
-        if (!d->audio_recv_thread) {
+        if (!d->audio_recv_thread && !d->display_index) {
             d->audio_recv_thread = CreateThread(NULL, 0, audio_recv_thread_proc, d, 0, NULL);
             idd_log(d, L"Audio: Started recv thread (will connect when helper is available).");
         }
@@ -2801,7 +2894,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         /* Try to connect frame channel (VDD driver, GUID :0002) */
         idd_log(d, L"Connecting to frame service...");
         {
-            GUID svc; hcs_service_guid(d->os_type, 2, &svc);
+            GUID svc; hcs_service_guid(d->os_type, ASB_DISPLAY_CHANNEL(d->display_index), &svc);
             s = connect_to_hv_service(&d->runtime_id, &svc, 3000);
         }
         if (s == INVALID_SOCKET) {
@@ -2843,7 +2936,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                 ? DISPLAY_GPU_CAP_RESIZE : DISPLAY_GPU_CAP_FENCE | DISPLAY_GPU_CAP_RESIZE;
             if (query.reserved & DISPLAY_GPU_CAP_FENCE) query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
             query.reserved |= DISPLAY_GPU_CAP_REFRESH;
-            query.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
+            if (!d->display_index) query.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
             query.session = ((UINT64)GetCurrentProcessId() << 32) |
                             (UINT32)InterlockedIncrement(&gpu_session_id);
             d->shared_session = query.session;
@@ -3198,6 +3291,307 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
  * Window thread — creates window, initializes D3D11, runs message pump
  * ================================================================== */
 
+/* ==================================================================
+ * Add Display: window positions (display_windows.json beside disk.vhdx)
+ *
+ * One entry per display window, written when the window closes, read when
+ * it opens. A saved position is used only while the window's title bar would
+ * still be on a monitor, so a window never opens out of reach.
+ * ================================================================== */
+
+typedef struct {
+    BYTE  have;
+    BYTE  maximized;
+    RECT  normal;
+} IddPlacement;
+
+static SRWLOCK g_placement_lock = SRWLOCK_INIT;
+
+static void idd_placement_path(const VmDisplayIdd *d, wchar_t *out, size_t out_chars)
+{
+    wchar_t dir[MAX_PATH];
+    wchar_t *last_slash;
+    wcscpy_s(dir, MAX_PATH, d->vhdx_path);
+    last_slash = wcsrchr(dir, L'\\');
+    if (last_slash) *last_slash = L'\0';
+    swprintf_s(out, out_chars, L"%s\\display_windows.json", dir);
+}
+
+static void idd_placement_read(const VmDisplayIdd *d, IddPlacement places[ASB_DISPLAY_MAX])
+{
+    wchar_t path[MAX_PATH];
+    char text[4096];
+    FILE *f;
+    size_t length;
+    const char *p;
+    ZeroMemory(places, sizeof(IddPlacement) * ASB_DISPLAY_MAX);
+    if (!d->vhdx_path[0]) return;
+    idd_placement_path(d, path, MAX_PATH);
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f) return;
+    length = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[length] = '\0';
+    for (p = strstr(text, "{\"display\":"); p; p = strstr(p + 1, "{\"display\":")) {
+        int display, left, top, right, bottom, maximized;
+        if (sscanf_s(p, "{\"display\":%d,\"left\":%d,\"top\":%d,\"right\":%d,\"bottom\":%d,\"maximized\":%d}",
+                     &display, &left, &top, &right, &bottom, &maximized) != 6 ||
+            display < 1 || display > ASB_DISPLAY_MAX || right - left < 200 || bottom - top < 150 ||
+            right - left > 32768 || bottom - top > 32768)
+            continue;
+        places[display - 1].have = 1;
+        places[display - 1].maximized = maximized != 0;
+        SetRect(&places[display - 1].normal, left, top, right, bottom);
+    }
+}
+
+static void idd_placement_save(VmDisplayIdd *d)
+{
+    IddPlacement places[ASB_DISPLAY_MAX];
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    wchar_t path[MAX_PATH], temporary[MAX_PATH];
+    FILE *f = NULL;
+    BOOL ok;
+    if (!d->vhdx_path[0] || !d->hwnd || !IsWindow(d->hwnd)) return;
+    if (d->fullscreen) placement = d->windowed_placement;
+    else if (!GetWindowPlacement(d->hwnd, &placement)) return;
+    AcquireSRWLockExclusive(&g_placement_lock);
+    idd_placement_read(d, places);
+    places[d->display_index].have = 1;
+    places[d->display_index].maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
+        (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED));
+    places[d->display_index].normal = placement.rcNormalPosition;
+    idd_placement_path(d, path, MAX_PATH);
+    ok = swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) > 0 &&
+         _wfopen_s(&f, temporary, L"wb") == 0 && f;
+    if (ok) {
+        BOOL first = TRUE;
+        ok = fprintf(f, "{\"windows\":[") > 0;
+        for (UINT i = 0; ok && i < ASB_DISPLAY_MAX; ++i) {
+            if (!places[i].have) continue;
+            ok = fprintf(f, "%s{\"display\":%u,\"left\":%ld,\"top\":%ld,\"right\":%ld,\"bottom\":%ld,\"maximized\":%u}",
+                         first ? "" : ",", i + 1, places[i].normal.left, places[i].normal.top,
+                         places[i].normal.right, places[i].normal.bottom, (UINT)places[i].maximized) > 0;
+            first = FALSE;
+        }
+        if (ok) ok = fprintf(f, "]}\n") > 0;
+        if (fclose(f) != 0) ok = FALSE;
+        if (!ok || !MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            DeleteFileW(temporary);
+    }
+    ReleaseSRWLockExclusive(&g_placement_lock);
+}
+
+/* The saved place of this display's window, when its title bar would be on a
+   monitor's work area; normal is in workspace coordinates, as
+   SetWindowPlacement takes it. */
+static BOOL idd_placement_load(VmDisplayIdd *d, IddPlacement *place)
+{
+    IddPlacement places[ASB_DISPLAY_MAX];
+    MONITORINFO primary = { sizeof(primary) };
+    MONITORINFO target = { sizeof(target) };
+    RECT title, visible;
+    HMONITOR monitor;
+    POINT origin = { 0, 0 };
+    AcquireSRWLockShared(&g_placement_lock);
+    idd_placement_read(d, places);
+    ReleaseSRWLockShared(&g_placement_lock);
+    if (!places[d->display_index].have) return FALSE;
+    *place = places[d->display_index];
+    /* Workspace coordinates start at the primary monitor's work area. */
+    if (!GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &primary)) return FALSE;
+    title = place->normal;
+    OffsetRect(&title, primary.rcWork.left - primary.rcMonitor.left,
+               primary.rcWork.top - primary.rcMonitor.top);
+    title.bottom = title.top + GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYFRAME);
+    monitor = MonitorFromRect(&title, MONITOR_DEFAULTTONULL);
+    if (!monitor || !GetMonitorInfoW(monitor, &target) ||
+        !IntersectRect(&visible, &title, &target.rcWork) ||
+        visible.right - visible.left < 120 || visible.bottom - visible.top < 8)
+        return FALSE;
+    return TRUE;
+}
+
+/* ==================================================================
+ * Add Display: display control (display 1 only, Windows guests)
+ *
+ * Display 1 keeps a connection to the guest display driver on
+ * ASB_CH_DISPLAY_CONTROL. It sends PLUG and UNPLUG until the guest's
+ * displays match wanted_mask, and opens a window for each extra display
+ * the guest has. See DisplayControlPacket in protocol.h.
+ * ================================================================== */
+
+static BOOL idd_control_send(SOCKET s, UINT type, UINT index)
+{
+    DisplayControlPacket packet = {0};
+    const char *p = (const char *)&packet;
+    int remaining = (int)sizeof(packet);
+    packet.magic = DISPLAY_CONTROL_MAGIC;
+    packet.type = type;
+    packet.version = DISPLAY_CONTROL_VERSION;
+    packet.index = index;
+    if (type == DISPLAY_CONTROL_PLUG) {
+        packet.width = DEFAULT_WIDTH;
+        packet.height = DEFAULT_HEIGHT;
+        packet.refresh = 60;
+    }
+    while (remaining > 0) {
+        int n = send(s, p, remaining, 0);
+        if (n <= 0) return FALSE;
+        p += n;
+        remaining -= n;
+    }
+    return TRUE;
+}
+
+static void idd_set_displays_state(VmDisplayIdd *d, LONG state)
+{
+    if (InterlockedExchange(&d->displays_state, state) != state) asb_events_changed();
+}
+
+static DWORD WINAPI idd_control_thread_proc(LPVOID param)
+{
+    VmDisplayIdd *d = (VmDisplayIdd *)param;
+    WSADATA wsa;
+    UINT failures = 0;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    while (!d->stop) {
+        SOCKET s;
+        DisplayControlPacket packet;
+        int have = 0;
+        LONG pending = 0, failed = 0;
+        ULONGLONG sent_at = 0;
+        BOOL ok;
+        GUID svc;
+        hcs_service_guid(d->os_type, ASB_CH_DISPLAY_CONTROL, &svc);
+        s = connect_to_hv_service(&d->runtime_id, &svc, 3000);
+        if (s == INVALID_SOCKET) {
+            /* The display itself is up but its driver does not answer on the
+               control channel: an older driver, or a VM started by an older
+               App Sandbox (the channel is not in its service table). */
+            if (d->frame_connected && ++failures >= 3)
+                idd_set_displays_state(d, IDD_DISPLAYS_UNSUPPORTED);
+            for (int wait = 0; wait < 3000 && !d->stop; wait += 500) Sleep(500);
+            continue;
+        }
+        failures = 0;
+        EnterCriticalSection(&d->frame_cs);
+        if (d->stop) {
+            LeaveCriticalSection(&d->frame_cs);
+            closesocket(s);
+            break;
+        }
+        d->control_socket = s;
+        LeaveCriticalSection(&d->frame_cs);
+        idd_set_displays_state(d, IDD_DISPLAYS_OK);
+        ok = idd_control_send(s, DISPLAY_CONTROL_HELLO, 0);
+        while (ok && !d->stop) {
+            fd_set readable;
+            struct timeval timeout = {0, 200000};
+            int n;
+            /* A request the guest did not answer (it may have been busy)
+               is sent again; one it refused waits for a new wanted set. */
+            if (InterlockedExchange(&d->control_dirty, 0)) pending = failed = 0;
+            else if (pending && GetTickCount64() - sent_at >= 5000) pending = 0;
+            {
+                LONG wanted = InterlockedCompareExchange(&d->wanted_mask, 0, 0);
+                LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0);
+                for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i) {
+                    LONG bit = (LONG)(1u << i);
+                    if (((wanted ^ plugged) & bit) && !((pending | failed) & bit)) {
+                        ok = idd_control_send(s, (wanted & bit) ? DISPLAY_CONTROL_PLUG : DISPLAY_CONTROL_UNPLUG, i);
+                        pending |= bit;
+                        sent_at = GetTickCount64();
+                    }
+                }
+            }
+            if (!ok) break;
+            FD_ZERO(&readable);
+            FD_SET(s, &readable);
+            n = select(0, &readable, NULL, NULL, &timeout);
+            if (n == SOCKET_ERROR) break;
+            if (!n) continue;
+            n = recv(s, (char *)&packet + have, (int)sizeof(packet) - have, 0);
+            if (n <= 0) break;
+            have += n;
+            if (have < (int)sizeof(packet)) continue;
+            have = 0;
+            if (packet.magic != DISPLAY_CONTROL_MAGIC) break;
+            if (packet.version != DISPLAY_CONTROL_VERSION) continue;
+            if (packet.type == DISPLAY_CONTROL_STATE) {
+                LONG plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
+                if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
+                    PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
+            } else if (packet.type == DISPLAY_CONTROL_RESULT && packet.index < ASB_DISPLAY_MAX) {
+                pending &= ~(LONG)(1u << packet.index);
+                if ((LONG)packet.status < 0) {
+                    failed |= (LONG)(1u << packet.index);
+                    ui_log(L"IDD: \"%s\" could not plug in or unplug display %u (0x%08X).",
+                           d->vm_name, packet.index + 1, packet.status);
+                }
+            }
+        }
+        /* Display 1 is closing: unplug the extras now rather than leave the
+           guest to drop them when the connection has been gone a while. */
+        if (ok && d->stop) {
+            LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0);
+            for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i)
+                if (plugged & (LONG)(1u << i)) ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, i);
+        }
+        EnterCriticalSection(&d->frame_cs);
+        d->control_socket = INVALID_SOCKET;
+        LeaveCriticalSection(&d->frame_cs);
+        closesocket(s);
+        if (InterlockedExchange(&d->plugged_mask, 1) != 1)
+            PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
+        for (int wait = 0; wait < 1000 && !d->stop; wait += 500) Sleep(500);
+    }
+    WSACleanup();
+    return 0;
+}
+
+static UINT idd_mask_count(LONG mask)
+{
+    UINT count = 0;
+    for (UINT i = 0; i < ASB_DISPLAY_MAX; ++i) count += (mask >> i) & 1;
+    return count;
+}
+
+/* Display 1's window thread: opens a window for each display that is wanted
+   and plugged in, and closes the others. */
+static void idd_reconcile_extras(VmDisplayIdd *d)
+{
+    LONG shown = InterlockedCompareExchange(&d->wanted_mask, 0, 0) &
+                 InterlockedCompareExchange(&d->plugged_mask, 0, 0);
+    for (UINT i = 1; i < ASB_DISPLAY_MAX; ++i) {
+        BOOL show = !d->stop && (shown & (LONG)(1u << i)) != 0;
+        if (show && !d->extra[i]) {
+            VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+            if (vm && vm->running)
+                d->extra[i] = idd_create(vm, d->hInstance, NULL, d, i);
+        } else if (!show && d->extra[i]) {
+            VmDisplayIdd *extra = d->extra[i];
+            d->extra[i] = NULL;
+            vm_display_idd_destroy(extra);
+        }
+    }
+}
+
+/* Display 1's window thread: sets how many displays are wanted. Adding takes
+   the lowest free display, removing the highest one. */
+static void idd_set_wanted_count(VmDisplayIdd *d, UINT count)
+{
+    LONG wanted = InterlockedCompareExchange(&d->wanted_mask, 0, 0) | 1;
+    if (count < 1) count = 1;
+    if (count > ASB_DISPLAY_MAX) count = ASB_DISPLAY_MAX;
+    for (UINT i = 1; i < ASB_DISPLAY_MAX && idd_mask_count(wanted) < count; ++i)
+        wanted |= (LONG)(1u << i);
+    for (UINT i = ASB_DISPLAY_MAX - 1; i > 0 && idd_mask_count(wanted) > count; --i)
+        wanted &= ~(LONG)(1u << i);
+    InterlockedExchange(&d->wanted_mask, wanted);
+    InterlockedExchange(&d->control_dirty, 1);
+    idd_reconcile_extras(d);
+}
+
 static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -3207,20 +3601,42 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 
     ensure_idd_class(d->hInstance);
 
-    swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
+    if (d->display_index)
+        swprintf_s(title, 300, L"%s - Display %u", d->vm_name, d->display_index + 1);
+    else
+        swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
 
-    /* Compute outer window size so the client area is exactly 1920x1080 */
+    /* Compute outer window size so the client area is exactly 1920x1080, or
+       use the window's saved place. */
     {
         DWORD style   = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
         DWORD exstyle = 0;
         RECT wr = { 0, 0, 1920, 1080 };
+        int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+        IddPlacement place;
+        BOOL placed = idd_placement_load(d, &place);
         AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+        if (placed) {
+            MONITORINFO primary = { sizeof(primary) };
+            POINT origin = { 0, 0 };
+            wr = place.normal;
+            if (GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &primary))
+                OffsetRect(&wr, primary.rcWork.left - primary.rcMonitor.left,
+                           primary.rcWork.top - primary.rcMonitor.top);
+            x = wr.left;
+            y = wr.top;
+        }
 
         d->hwnd = CreateWindowExW(
             exstyle, IDD_DISPLAY_CLASS, title, style,
-            CW_USEDEFAULT, CW_USEDEFAULT,
-            wr.right - wr.left, wr.bottom - wr.top,
+            x, y, wr.right - wr.left, wr.bottom - wr.top,
             NULL, NULL, d->hInstance, d);
+        if (d->hwnd && placed) {
+            WINDOWPLACEMENT placement = { sizeof(placement) };
+            placement.showCmd = place.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            placement.rcNormalPosition = place.normal;
+            SetWindowPlacement(d->hwnd, &placement);
+        }
     }
 
     if (!d->hwnd) {
@@ -3241,16 +3657,21 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         HMENU sysmenu = GetSystemMenu(d->hwnd, FALSE);
         if (sysmenu) {
             AppendMenuW(sysmenu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(sysmenu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
+            /* Audio, clipboard, file transfer and the overlay (fullscreen)
+               belong to display 1. */
+            if (!d->display_index)
+                AppendMenuW(sysmenu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
             AppendMenuW(sysmenu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
-            AppendMenuW(sysmenu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
-            AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
-            AppendMenuW(sysmenu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
-            if (!_wcsicmp(d->os_type, L"Windows"))
+            if (!d->display_index) {
+                AppendMenuW(sysmenu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
+                AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
+                AppendMenuW(sysmenu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
+            }
+            if (!d->display_index && !_wcsicmp(d->os_type, L"Windows"))
                 AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
                             L"Automatically disable non AppSandbox displays");
             AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
-            if (!_wcsicmp(d->os_type, L"Windows"))
+            if (!d->display_index && !_wcsicmp(d->os_type, L"Windows"))
                 AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
             AppendMenuW(sysmenu, MF_STRING, IDM_SHOW_LOG, L"Show Log");
             CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
@@ -3281,7 +3702,10 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     {
         wchar_t log_title[300];
         HFONT font;
-        swprintf_s(log_title, 300, L"%s - IDD Log", d->vm_name);
+        if (d->display_index)
+            swprintf_s(log_title, 300, L"%s - Display %u Log", d->vm_name, d->display_index + 1);
+        else
+            swprintf_s(log_title, 300, L"%s - IDD Log", d->vm_name);
 
         /* Created hidden — shown on demand via the "Show Log" system-menu item. */
         d->log_hwnd = CreateWindowExW(
@@ -3327,7 +3751,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d->shared_disabled = TRUE;
         d->render_retry_at = GetTickCount64() + 1000;
     }
-    if (SUCCEEDED(apartment))
+    if (SUCCEEDED(apartment) && !d->display_index)
         d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS,d->vm_id);
 
     /* Start the recv thread now that the window and D3D11 are ready */
@@ -3362,6 +3786,12 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 
     /* Start a present timer for steady rendering */
     SetTimer(d->hwnd, IDT_PRESENT, PRESENT_MS, NULL);
+
+    /* Display 1 of a Windows guest plugs in the VM's other displays. */
+    if (!d->display_index && !_wcsicmp(d->os_type, L"Windows")) {
+        d->control_thread = CreateThread(NULL, 0, idd_control_thread_proc, d, 0, NULL);
+        if (!d->control_thread) ui_log(L"IDD: Failed to create display control thread.");
+    }
 
     idd_update_kbd_hook(d);
 
@@ -3554,17 +3984,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (d && (wp & 0xFFF0) == IDM_AUDIO_MUTE) {
             HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
-            wchar_t title[300];
             d->audio_muted = !d->audio_muted;
             if (sysmenu) {
                 CheckMenuItem(sysmenu, IDM_AUDIO_MUTE,
                               MF_BYCOMMAND | (d->audio_muted ? MF_CHECKED : MF_UNCHECKED));
             }
-            if (d->audio_muted)
-                swprintf_s(title, 300, L"\U0001F507 %s - IDD Display", d->vm_name);
-            else
-                swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
-            SetWindowTextW(hwnd, title);
+            SendMessageW(hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
             idd_log(d, d->audio_muted ? L"Audio muted." : L"Audio unmuted.");
             return 0;
         }
@@ -3607,6 +4032,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) {
             BOOL user_initiated = d->open;
 
+            idd_placement_save(d);
             RemoveClipboardFormatListener(hwnd);
 
             /* Remove the hotkey hook and release any keys still held in the
@@ -3635,6 +4061,19 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 idd_join_thread(d->recv_thread);
                 CloseHandle(d->recv_thread);
                 d->recv_thread = NULL;
+            }
+
+            /* Display 1 closes the VM's other display windows. The guest
+               unplugs their monitors once the control connection is gone. */
+            if (!d->display_index) {
+                /* The control thread sees stop within 200 ms, sends UNPLUG
+                   for the extras and ends. */
+                if (d->control_thread) {
+                    idd_join_thread(d->control_thread);
+                    CloseHandle(d->control_thread);
+                    d->control_thread = NULL;
+                }
+                idd_reconcile_extras(d);
             }
 
             /* Destroy clipboard module */
@@ -3672,6 +4111,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyCursor(d->guest_cursor);
                 d->guest_cursor = NULL;
             }
+
+            /* Closing another display's window unplugs that display. */
+            if (user_initiated && d->owner && d->owner->hwnd)
+                PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_CLOSED, (WPARAM)d->display_index, 0);
 
             /* Notify main UI only if user closed the window */
             if (user_initiated && d->main_hwnd && d->vm_id)
@@ -3732,7 +4175,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             agent_overlay_resize(d->agent_overlay);
             idd_request_render(d, TRUE);
             if (d->size_mode == DISPLAY_SIZE_WINDOW) idd_update_display_size(d, FALSE);
-            if (d->relative_mouse) {
+            if (d->engaged || d->relative_mouse) {
                 AcquireSRWLockExclusive(&g_mouse_capture_lock);
                 if (g_mouse_capture_hwnd == hwnd) idd_clip_mouse(d);
                 ReleaseSRWLockExclusive(&g_mouse_capture_lock);
@@ -3755,7 +4198,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) agent_overlay_resize(d->agent_overlay);
         if (d && d->size_mode == DISPLAY_SIZE_WINDOW && !d->input_sizing)
             idd_update_display_size(d, FALSE);
-        if (d && d->relative_mouse) {
+        if (d && (d->engaged || d->relative_mouse)) {
             AcquireSRWLockExclusive(&g_mouse_capture_lock);
             if (g_mouse_capture_hwnd == hwnd) idd_clip_mouse(d);
             ReleaseSRWLockExclusive(&g_mouse_capture_lock);
@@ -3798,6 +4241,20 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (d->size_update_pending && !d->input_sizing && !IsIconic(hwnd))
                 idd_update_display_size(d, FALSE);
             idd_poll_mouse_position(d);
+            if (d->engaged && !d->input_sizing) {
+                /* Windows can drop the hold (another program's ClipCursor,
+                   a display change); restore it while engaged. */
+                RECT want, have, desk;
+                desk.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                desk.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                desk.right = desk.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                desk.bottom = desk.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                if (GetClientRect(d->render_hwnd, &want) && GetClipCursor(&have)) {
+                    MapWindowPoints(d->render_hwnd, NULL, (POINT *)&want, 2);
+                    IntersectRect(&want, &want, &desk);
+                    if (!EqualRect(&want, &have)) idd_update_relative_mouse(d);
+                }
+            }
             {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
                 agent_overlay_update(d->agent_overlay, d->agent_control, d->agent_x, d->agent_y,
@@ -3813,13 +4270,35 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) idd_request_render(d, FALSE);
         return 0;
 
+    case WM_IDD_DISPLAYS_CHANGED:
+        if (d && !d->display_index) idd_reconcile_extras(d);
+        return 0;
+
+    case WM_IDD_SET_DISPLAYS:
+        if (d && !d->display_index && !d->stop) idd_set_wanted_count(d, (UINT)wp);
+        return 0;
+
+    case WM_IDD_EXTRA_CLOSED:
+        if (d && !d->display_index && wp > 0 && wp < ASB_DISPLAY_MAX) {
+            LONG wanted = InterlockedAnd(&d->wanted_mask, ~(LONG)(1u << wp)) & ~(LONG)(1u << wp);
+            VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+            InterlockedExchange(&d->control_dirty, 1);
+            idd_reconcile_extras(d);
+            if (vm && FAILED(asb_vm_set_display_count((AsbVm)vm, (int)idd_mask_count(wanted))))
+                idd_log(d, L"Could not save the display count.");
+        }
+        return 0;
+
     case WM_IDD_TITLE_CHANGED:
         if (d) {
             wchar_t title[300];
             UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-            swprintf_s(title, ARRAYSIZE(title), L"%s%s Display %ux%u",
+            wchar_t number[16] = L"";
+            if (d->display_index) swprintf_s(number, ARRAYSIZE(number), L" %u", d->display_index + 1);
+            swprintf_s(title, ARRAYSIZE(title), L"%s%s Display%s %ux%u%s",
                 d->audio_muted ? L"\U0001F507 " : L"",
-                d->vm_name, (UINT)LOWORD(size), (UINT)HIWORD(size));
+                d->vm_name, number, (UINT)LOWORD(size), (UINT)HIWORD(size),
+                d->engaged ? L" - Alt+Tab releases the mouse" : L"");
             SetWindowTextW(hwnd, title);
         }
         return 0;
@@ -3846,6 +4325,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ShowWindow(hwnd, SW_RESTORE);
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        return 0;
+
+    case WM_IDD_RELEASE_MOUSE:
+        if (d) idd_disengage(d);
         return 0;
 
     case WM_IDD_INPUT_READY:
@@ -3916,17 +4399,33 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     /* ---- Mouse tracking (events forwarded from render child) ---- */
     case WM_INPUT:
-        if (d && d->relative_mouse && d->input_focused &&
-            d->frame_connected && !d->cursor_visible &&
+        if (d && d->engaged && d->input_focused && d->frame_connected &&
             d->mouse_version >= INPUT_MOUSE_VERSION &&
-            GetForegroundWindow() == hwnd) {
+            GetForegroundWindow() == hwnd &&
+            (d->relative_mouse ? !d->cursor_visible
+                               : d->cursor_visible && !d->mouse_sync_pending)) {
             RAWINPUT raw = {0};
             UINT size = sizeof(raw);
             if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size,
                                 sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
                 raw.header.dwType == RIM_TYPEMOUSE) {
                 LONG dx = raw.data.mouse.lLastX, dy = raw.data.mouse.lLastY;
-                if (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
+                if (!d->relative_mouse) {
+                    /* The guest shows its cursor and the host pointer is held
+                       in the picture: movement pushed outward at an edge is
+                       also sent as raw movement, for games that read the
+                       mouse directly. Other movement goes as positions. */
+                    RECT rc;
+                    POINT at;
+                    if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) ||
+                        !GetCursorPos(&at) || !GetClientRect(d->render_hwnd, &rc)) {
+                        dx = dy = 0;
+                    } else {
+                        MapWindowPoints(d->render_hwnd, NULL, (POINT *)&rc, 2);
+                        if (!((dx < 0 && at.x <= rc.left) || (dx > 0 && at.x >= rc.right - 1))) dx = 0;
+                        if (!((dy < 0 && at.y <= rc.top) || (dy > 0 && at.y >= rc.bottom - 1))) dy = 0;
+                    }
+                } else if (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
                     BOOL virtual_desktop = (raw.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
                     POINT pt = {
                         MulDiv(dx, GetSystemMetrics(virtual_desktop ? SM_CXVIRTUALSCREEN : SM_CXSCREEN), 65535),
@@ -3965,7 +4464,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!d->relative_mouse && !d->cursor_visible)
                 idd_update_relative_mouse(d);
 
-            if (!d->relative_mouse && !d->mouse_sync_pending) {
+            if (d->engaged && !d->relative_mouse && !d->mouse_sync_pending) {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
                 send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
             }
@@ -3987,7 +4486,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 agent_overlay_hit_test(d->agent_overlay, point);
             if (menu)
                 SetCursor(LoadCursorW(NULL, IDC_HAND));
-            else if (d && d->agent_control == ASB_CONTROL_AGENT)
+            else if (d && (d->agent_control == ASB_CONTROL_AGENT || !d->engaged))
                 SetCursor(LoadCursorW(NULL, IDC_ARROW));
             else if (d && (!d->cursor_visible || d->mouse_sync_pending))
                 SetCursor(NULL);
@@ -3999,9 +4498,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
 
-    /* ---- Mouse button/wheel forwarding (only when cursor is in render area) ---- */
+    /* ---- Mouse button/wheel forwarding (cursor in the render area, window engaged;
+       a button press engages it) ---- */
     case WM_LBUTTONDOWN:
-        if (d && d->mouse_in) {
+        if (d && d->mouse_in && idd_engage(d, lp)) {
             if (d->render_hwnd) SetCapture(d->render_hwnd);
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_LEFT, 1, 0);
             d->mouse_buttons |= 1u << INPUT_BTN_LEFT;
@@ -4009,40 +4509,40 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_LBUTTONUP:
         ReleaseCapture();
-        if (d && (d->mouse_in || (d->mouse_buttons & (1u << INPUT_BTN_LEFT)))) {
+        if (d && ((d->engaged && d->mouse_in) || (d->mouse_buttons & (1u << INPUT_BTN_LEFT)))) {
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_LEFT, 0, 0);
             d->mouse_buttons &= ~(1u << INPUT_BTN_LEFT);
         }
         return 0;
 
     case WM_RBUTTONDOWN:
-        if (d && d->mouse_in) {
+        if (d && d->mouse_in && idd_engage(d, lp)) {
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_RIGHT, 1, 0);
             d->mouse_buttons |= 1u << INPUT_BTN_RIGHT;
         }
         return 0;
     case WM_RBUTTONUP:
-        if (d && (d->mouse_in || (d->mouse_buttons & (1u << INPUT_BTN_RIGHT)))) {
+        if (d && ((d->engaged && d->mouse_in) || (d->mouse_buttons & (1u << INPUT_BTN_RIGHT)))) {
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_RIGHT, 0, 0);
             d->mouse_buttons &= ~(1u << INPUT_BTN_RIGHT);
         }
         return 0;
 
     case WM_MBUTTONDOWN:
-        if (d && d->mouse_in) {
+        if (d && d->mouse_in && idd_engage(d, lp)) {
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_MIDDLE, 1, 0);
             d->mouse_buttons |= 1u << INPUT_BTN_MIDDLE;
         }
         return 0;
     case WM_MBUTTONUP:
-        if (d && (d->mouse_in || (d->mouse_buttons & (1u << INPUT_BTN_MIDDLE)))) {
+        if (d && ((d->engaged && d->mouse_in) || (d->mouse_buttons & (1u << INPUT_BTN_MIDDLE)))) {
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_MIDDLE, 0, 0);
             d->mouse_buttons &= ~(1u << INPUT_BTN_MIDDLE);
         }
         return 0;
 
     case WM_MOUSEWHEEL:
-        if (d && d->mouse_in) send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
+        if (d && d->mouse_in && d->engaged) send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
         return 0;
 
     /* ---- Keyboard input forwarding (gated on window activation) ----
@@ -4061,6 +4561,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         BOOL ext = (lp & (1 << 24)) != 0;
         BOOL up  = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
         if (!d) break;
+        if (d->kbd_hook && d->engaged &&
+            !(wp == VK_TAB && (GetKeyState(VK_MENU) & 0x8000)))
+            return 0;  /* Engaged: the hook routed this key; Alt+Tab is the host's. */
         if (!d->transmit_hotkeys &&
             idd_is_reserved_hotkey((DWORD)wp, (GetKeyState(VK_MENU) & 0x8000) != 0))
             break;  /* Default mode: let the host handle this hotkey. */
@@ -4084,9 +4587,17 @@ UINT_PTR vm_display_idd_token(VmDisplayIdd *display) { return display ? display-
 
 VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd)
 {
+    return idd_create(vm, hInstance, main_hwnd, NULL, 0);
+}
+
+/* Display 1 has no owner and index 0; the VM's other displays are created by
+   display 1 with their index (1 to ASB_DISPLAY_MAX - 1). */
+static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd,
+                                VmDisplayIdd *owner, UINT index)
+{
     VmDisplayIdd *d;
 
-    if (!vm) return NULL;
+    if (!vm || index >= ASB_DISPLAY_MAX || (index && !owner)) return NULL;
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -4116,6 +4627,14 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->cursor_visible     = TRUE;
     d->agent_control = d->agent_x = d->agent_y = -1;
     d->agent_finished = TRUE;
+    d->display_index      = index;
+    d->owner              = owner;
+    d->control_socket     = INVALID_SOCKET;
+    d->plugged_mask       = 1;
+    {
+        int count = asb_vm_display_count((AsbVm)vm);
+        d->wanted_mask = index ? 0 : (LONG)((1u << count) - 1u);
+    }
 
     idd_display_settings_load_or_create(d);
 
@@ -4201,6 +4720,24 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
         HeapFree(GetProcessHeap(), 0, display->frame_buf);
 
     HeapFree(GetProcessHeap(), 0, display);
+}
+
+const wchar_t *vm_display_idd_displays_state(VmDisplayIdd *display)
+{
+    if (!display || display->display_index || !vm_display_idd_is_active(display)) return L"unknown";
+    switch (InterlockedCompareExchange(&display->displays_state, 0, 0)) {
+    case IDD_DISPLAYS_OK: return L"ok";
+    case IDD_DISPLAYS_UNSUPPORTED: return L"unsupported";
+    default: return L"unknown";
+    }
+}
+
+void vm_display_idd_set_display_count(VmDisplayIdd *display, int count)
+{
+    if (!display || display->display_index || !vm_display_idd_is_open(display) ||
+        count < 1 || count > ASB_DISPLAY_MAX)
+        return;
+    PostMessageW(display->hwnd, WM_IDD_SET_DISPLAYS, (WPARAM)count, 0);
 }
 
 BOOL vm_display_idd_is_active(VmDisplayIdd *display)

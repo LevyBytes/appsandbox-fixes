@@ -10,6 +10,7 @@
 #include <aclapi.h>
 #include "../../tools/transport/asb_automation.h"
 #include "../../tools/transport/asb_files.h"
+#include "../../tools/transport/asb_transport.h"   /* ASB_CH_DISPLAY_CONTROL, ASB_CH_DISPLAY_LAST */
 
 /* ---- HCS function pointer types ---- */
 
@@ -1052,7 +1053,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t video_section[2048];
     wchar_t comports_section[512];
     wchar_t plan9_section[5120];
-    wchar_t service_table[2048];
+    wchar_t service_table[8192];
     wchar_t vmgs_path[MAX_PATH];
     wchar_t vmrs_path[MAX_PATH];
     wchar_t dir[MAX_PATH];
@@ -1281,7 +1282,22 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                     L"\"AllowWildcardBinds\":true"
                 L"}",
                 (port > 1) ? L"," : L"", guid_str);
-            wcscat_s(service_table, 2048, entry);
+            wcscat_s(service_table, ARRAYSIZE(service_table), entry);
+        }
+        /* Add Display: the display control channel and the extra displays'
+           frame channels, for Windows guests (the guest's display driver
+           listens on them). */
+        for (port = ASB_CH_DISPLAY_CONTROL; windows_guest && port <= ASB_CH_DISPLAY_LAST; port++) {
+            if (port == ASB_CH_DISPLAY_CONTROL + 1) continue;  /* index 0 uses ASB_CH_DISPLAY */
+            hcs_service_guid_str(config->os_type, port, guid_str, 64);
+            swprintf_s(entry, 256,
+                L",\"%s\":{"
+                    L"\"BindSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
+                    L"\"ConnectSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
+                    L"\"AllowWildcardBinds\":true"
+                L"}",
+                guid_str);
+            wcscat_s(service_table, ARRAYSIZE(service_table), entry);
         }
     }
 
@@ -1362,7 +1378,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
 
 HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
 {
-    wchar_t json[16384];
+    wchar_t json[32768];
     HCS_OPERATION op;
     HRESULT hr;
 
@@ -1395,7 +1411,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
     }
 
     /* Build JSON — endpoint_guid is set later by caller if networking is used */
-    if (!hcs_build_vm_json(config, NULL, json, 16384))
+    if (!hcs_build_vm_json(config, NULL, json, ARRAYSIZE(json)))
         return E_FAIL;
 
     /* Dump JSON to file for debugging */
@@ -1454,7 +1470,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
 HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpoint_guid,
                                      VmInstance *instance)
 {
-    wchar_t json[16384];
+    wchar_t json[32768];
     HCS_OPERATION op;
     HRESULT hr;
 
@@ -1486,7 +1502,7 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
             pfnGrantAccess(config->name, config->resources_iso_path);
     }
 
-    if (!hcs_build_vm_json(config, endpoint_guid, json, 16384))
+    if (!hcs_build_vm_json(config, endpoint_guid, json, ARRAYSIZE(json)))
         return E_FAIL;
 
     /* Dump JSON to file for debugging */

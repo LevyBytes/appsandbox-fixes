@@ -21,6 +21,8 @@
 #define INPUT_UNICODE          12
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
+#define INPUT_MOUSE_DISPLAY_VERSION 3
+#define INPUT_MOUSE_DISPLAY_SHIFT 8
 #define INPUT_MOUSE_NORMALIZED 1u
 #define INPUT_MOUSE_ABSOLUTE_MAX 65535u
 
@@ -42,6 +44,11 @@
  * POSITION_QUERY: param1 = request ID, param2/param3 = 0.
  * POSITION_REPLY: param1/param2 = physical guest-screen X/Y, param3 = request ID.
  * Both coordinates are INT32_MIN if the cursor position cannot be read.
+ * Mouse version 3 (DISPLAY) adds the display index (0 is display 1): a
+ * normalized MOUSE_MOVE carries it in param3 bits 8 to 15, and POSITION_QUERY
+ * carries it in param2; POSITION_REPLY is then relative to that display's
+ * top left corner. Every MOUSE_QUERY sets the version, so all of a host's
+ * queries offer the same one.
  */
 #pragma pack(push, 1)
 typedef struct {
@@ -79,6 +86,35 @@ typedef struct {
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
+
+/* Display control (Add Display): host <-> guest display driver on channel
+ * ASB_CH_DISPLAY_CONTROL. The host sends HELLO on connecting; the driver
+ * answers STATE (index = number of displays it supports, status = bit mask of
+ * the display indexes that are plugged in). PLUG asks for display `index`
+ * (1 or more; display 0 is always there) at width x height @ refresh; UNPLUG
+ * takes it away. The driver answers each with RESULT (status 0 or an NTSTATUS)
+ * and then a fresh STATE. The open connection is the host's presence: when it
+ * closes, the driver unplugs every extra display after a short grace period. */
+#define DISPLAY_CONTROL_MAGIC   0x43445341u /* ASDC */
+#define DISPLAY_CONTROL_VERSION 1u
+#define DISPLAY_CONTROL_HELLO   1u
+#define DISPLAY_CONTROL_STATE   2u
+#define DISPLAY_CONTROL_PLUG    3u
+#define DISPLAY_CONTROL_UNPLUG  4u
+#define DISPLAY_CONTROL_RESULT  5u
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint32_t type;
+    uint32_t version;
+    uint32_t index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh;
+    uint32_t status;
+} DisplayControlPacket;
+#pragma pack(pop)
 
 #pragma pack(push, 1)
 typedef struct {

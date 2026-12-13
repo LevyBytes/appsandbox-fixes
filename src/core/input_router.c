@@ -36,7 +36,7 @@ static uint32_t transfer(AsbInputRouter *r,uint32_t owner)
     r->transition=owner+1;
     if (!++r->sequence) ++r->sequence;
     r->transition_id=r->sequence|0x80000000u;
-    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,r->transition_id,0)) {
+    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,r->transition_id,0)) {
         asb_input_router_disconnect(r);
         return 29;
     }

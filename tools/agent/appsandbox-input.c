@@ -14,9 +14,86 @@
 #include "../../src/core/protocol.h"
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 
 #pragma comment(lib, "user32.lib")
+
+/* ---- Displays ----
+ * The display driver gives display N (index N - 1) the EDID manufacturer
+ * "ASB" and product code N. The input helper finds each display's place on
+ * the guest desktop from that, so a position from a display's window lands on
+ * that display. The table is read again at most once a second. */
+
+#define ASB_EDID_MANUFACTURER 0x6206u   /* "ASB", EDID bytes 8-9 */
+
+typedef struct {
+    RECT rect[ASB_DISPLAY_MAX];
+    BYTE found[ASB_DISPLAY_MAX];
+    ULONGLONG read_at;
+} DisplayMap;
+
+static void display_map_read(DisplayMap *map)
+{
+    UINT32 path_count = 0, mode_count = 0;
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    LONG status;
+
+    ZeroMemory(map->found, sizeof(map->found));
+    map->read_at = GetTickCount64();
+    do {
+        free(paths); free(modes);
+        paths = NULL; modes = NULL;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS)
+            return;
+        paths = (DISPLAYCONFIG_PATH_INFO *)calloc(path_count ? path_count : 1, sizeof(*paths));
+        modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mode_count ? mode_count : 1, sizeof(*modes));
+        if (!paths || !modes) { free(paths); free(modes); return; }
+        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
+    } while (status == ERROR_INSUFFICIENT_BUFFER);
+    if (status == ERROR_SUCCESS) {
+        for (UINT32 i = 0; i < path_count; ++i) {
+            DISPLAYCONFIG_TARGET_DEVICE_NAME name;
+            UINT32 source_mode = paths[i].sourceInfo.modeInfoIdx;
+            UINT index;
+            ZeroMemory(&name, sizeof(name));
+            name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            name.header.size = sizeof(name);
+            name.header.adapterId = paths[i].targetInfo.adapterId;
+            name.header.id = paths[i].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+                !name.flags.edidIdsValid ||
+                (name.edidManufactureId != ASB_EDID_MANUFACTURER &&
+                 name.edidManufactureId != 0x0662u) ||
+                !name.edidProductCodeId || name.edidProductCodeId > ASB_DISPLAY_MAX ||
+                source_mode == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || source_mode >= mode_count ||
+                modes[source_mode].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                continue;
+            index = name.edidProductCodeId - 1u;
+            map->rect[index].left = modes[source_mode].sourceMode.position.x;
+            map->rect[index].top = modes[source_mode].sourceMode.position.y;
+            map->rect[index].right = map->rect[index].left + (LONG)modes[source_mode].sourceMode.width;
+            map->rect[index].bottom = map->rect[index].top + (LONG)modes[source_mode].sourceMode.height;
+            map->found[index] = map->rect[index].right > map->rect[index].left &&
+                                map->rect[index].bottom > map->rect[index].top;
+        }
+    }
+    free(paths); free(modes);
+}
+
+/* The rectangle of display `index` on the guest desktop, in physical pixels.
+   FALSE when that display is not on the desktop. */
+static BOOL display_rect(DisplayMap *map, UINT index, RECT *rect)
+{
+    if (index >= ASB_DISPLAY_MAX) return FALSE;
+    if (!map->read_at || GetTickCount64() - map->read_at >= 1000 ||
+        (!map->found[index] && GetTickCount64() - map->read_at >= 100))
+        display_map_read(map);
+    if (!map->found[index]) return FALSE;
+    *rect = map->rect[index];
+    return TRUE;
+}
 
 typedef struct {
     BYTE scan[2][256];
@@ -71,7 +148,7 @@ static void switch_to_input_desktop(void)
 
 /* ---- Input injection ---- */
 
-static void inject_input(const InputPacket *pkt, UINT mouse_version)
+static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap *map)
 {
     INPUT inp;
     UINT result;
@@ -81,12 +158,32 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version)
     switch (pkt->type) {
     case INPUT_MOUSE_MOVE: {
         inp.type = INPUT_MOUSE;
-        if (pkt->param3 == INPUT_MOUSE_NORMALIZED &&
-            mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION) {
+        UINT display = pkt->param3 >> INPUT_MOUSE_DISPLAY_SHIFT;
+        RECT rect;
+        if ((pkt->param3 & 0xFFu) == INPUT_MOUSE_NORMALIZED &&
+            mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION &&
+            (!display || mouse_version >= INPUT_MOUSE_DISPLAY_VERSION)) {
             if (pkt->param1 > INPUT_MOUSE_ABSOLUTE_MAX ||
                 pkt->param2 > INPUT_MOUSE_ABSOLUTE_MAX) return;
-            inp.mi.dx = (LONG)pkt->param1;
-            inp.mi.dy = (LONG)pkt->param2;
+            if (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION && display_rect(map, display, &rect)) {
+                /* Place the point on its display, then normalize it to the
+                   whole virtual desktop. */
+                int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                LONG x = rect.left + (LONG)((UINT64)pkt->param1 * (UINT32)(rect.right - rect.left - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
+                LONG y = rect.top + (LONG)((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
+                if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) return;
+                inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
+                inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
+                inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
+            } else if (display) {
+                return;
+            } else {
+                inp.mi.dx = (LONG)pkt->param1;
+                inp.mi.dy = (LONG)pkt->param2;
+            }
         } else if (pkt->param3 == 0) {
             int screen_w = GetSystemMetrics(SM_CXSCREEN);
             int screen_h = GetSystemMetrics(SM_CYSCREEN);
@@ -97,7 +194,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version)
         } else {
             return;
         }
-        inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        inp.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0)
             input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
@@ -295,6 +392,7 @@ static void handle_conn(AsbConn *c)
     UINT mouse_version = 0;
     UINT pkt_count = 0;
     UINT32 ready = INPUT_READY_MAGIC;
+    DisplayMap displays = {0};
 
     /* Tell the host we're ready to receive input. */
     if (asb_send(c, &ready, sizeof(ready)) != (int)sizeof(ready)) {
@@ -321,7 +419,9 @@ static void handle_conn(AsbConn *c)
         if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
-            if (pkt.param1 >= INPUT_MOUSE_NORMALIZED_VERSION)
+            if (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION)
+                reply.param1 = INPUT_MOUSE_DISPLAY_VERSION;
+            else if (pkt.param1 >= INPUT_MOUSE_NORMALIZED_VERSION)
                 reply.param1 = INPUT_MOUSE_NORMALIZED_VERSION;
             else if (pkt.param1 >= INPUT_MOUSE_VERSION)
                 reply.param1 = INPUT_MOUSE_VERSION;
@@ -335,11 +435,18 @@ static void handle_conn(AsbConn *c)
             POINT point;
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_POSITION_REPLY,
                                  (UINT32)INT32_MIN, (UINT32)INT32_MIN, pkt.param1};
-            if (mouse_version < INPUT_MOUSE_VERSION || pkt.param2 || pkt.param3) continue;
+            RECT rect = {0};
+            if (mouse_version < INPUT_MOUSE_VERSION || pkt.param3 ||
+                (pkt.param2 && (mouse_version < INPUT_MOUSE_DISPLAY_VERSION ||
+                                pkt.param2 >= ASB_DISPLAY_MAX))) continue;
             switch_to_input_desktop();
-            if (GetPhysicalCursorPos(&point)) {
-                reply.param1 = (UINT32)point.x;
-                reply.param2 = (UINT32)point.y;
+            /* Version 3: relative to the asked display. Display 1 falls back
+               to the desktop origin when the table has no entry for it. */
+            if ((mouse_version < INPUT_MOUSE_DISPLAY_VERSION ||
+                 display_rect(&displays, pkt.param2, &rect) || !pkt.param2) &&
+                GetPhysicalCursorPos(&point)) {
+                reply.param1 = (UINT32)(point.x - rect.left);
+                reply.param2 = (UINT32)(point.y - rect.top);
             }
             if (send_full(c, &reply, (int)sizeof(reply)) != (int)sizeof(reply))
                 break;
@@ -361,7 +468,7 @@ static void handle_conn(AsbConn *c)
         } else if (pkt.type == INPUT_UNICODE) {
             inject_unicode(&pkt);
         } else {
-            inject_input(&pkt, mouse_version);
+            inject_input(&pkt, mouse_version, &displays);
         }
     }
     release_physical_keys(&keys);

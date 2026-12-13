@@ -188,12 +188,12 @@ int asb_file_set_supported(uint64_t id,const RunId *run,int supported)
 {
     lock();
     unsigned slot=run_slot(id);
-    int changed=0;
+    int updated=0;
     if (!stopping && slot<FILE_VM_COUNT && !memcmp(&active_runs[slot].run,run,sizeof(*run))) {
-        changed=active_runs[slot].supported!=supported;
+        updated=active_runs[slot].supported!=supported;
         active_runs[slot].supported=supported;
     }
-    unlock();return changed;
+    unlock();return updated;
 }
 
 ASB_API int asb_file_supported(uint64_t id)

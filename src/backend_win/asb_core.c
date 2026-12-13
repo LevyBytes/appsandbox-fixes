@@ -30,6 +30,7 @@
 #include "ui.h"
 #include "../core/linux_deps.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
+#include "../../tools/transport/asb_transport.h"
 
 #include <stdio.h>
 #include <limits.h>
@@ -846,6 +847,8 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"Protected=1\n");
         if (VM_AT(i).guest_isolation_off)
             fwprintf(f, L"GuestStateIsolation=0\n");
+        if (VM_AT(i).display_count > 1)
+            fwprintf(f, L"DisplayCount=%ld\n", VM_AT(i).display_count);
         if (VM_AT(i).legacy_disk_resize_supported)
             fwprintf(f, L"DiskResizeSupported=1\n");
         fwprintf(f, L"\n");
@@ -1051,6 +1054,10 @@ static void load_vm_list(void)
             vm->protected_vm = (_wtoi(line + 10) != 0);
         else if (wcsncmp(line, L"GuestStateIsolation=", 20) == 0)
             vm->guest_isolation_off = (_wtoi(line + 20) == 0);
+        else if (wcsncmp(line, L"DisplayCount=", 13) == 0) {
+            int count = _wtoi(line + 13);
+            vm->display_count = count < 1 ? 1 : count > ASB_DISPLAY_MAX ? ASB_DISPLAY_MAX : count;
+        }
         else if (wcscmp(line, L"DiskResizeSupported=1") == 0) {
             vm->disk_resize_supported = TRUE;
             vm->legacy_disk_resize_supported = TRUE;
@@ -4055,6 +4062,34 @@ ASB_API void asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed)
     if (!inst || inst->display_suppressed == suppressed) return;
     inst->display_suppressed = suppressed;
     asb_events_changed();
+}
+
+ASB_API int asb_vm_display_max(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    return inst && !_wcsicmp(inst->os_type, L"Windows") ? ASB_DISPLAY_MAX : 1;
+}
+
+ASB_API int asb_vm_display_count(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    LONG count = inst ? InterlockedCompareExchange(&inst->display_count, 0, 0) : 1;
+    int max = asb_vm_display_max(vm);
+    return count < 1 ? 1 : count > max ? max : (int)count;
+}
+
+ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || count < 1 || count > asb_vm_display_max(vm)) return E_INVALIDARG;
+    if (asb_vm_display_count(vm) == count) return S_OK;
+    LONG previous = InterlockedExchange(&inst->display_count, count);
+    if (!save_vm_list()) {
+        InterlockedExchange(&inst->display_count, previous);
+        return E_FAIL;
+    }
+    asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
+    return S_OK;
 }
 
 ASB_API BOOL asb_vm_is_building(AsbVm vm)

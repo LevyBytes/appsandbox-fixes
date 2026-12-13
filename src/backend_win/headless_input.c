@@ -61,7 +61,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     if (ioctlsocket(fd,FIONBIO,&nonblock)) return FALSE;
     UINT32 request=(UINT32)InterlockedIncrement(&request_id);
     InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_VERSION,request,0},
-        {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,request,0}};
+        {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,request,0}};
     if (send(fd,(const char *)queries,sizeof(queries),0)!=sizeof(queries)) return FALSE;
     BOOL keyboard_reply=FALSE,mouse_reply=FALSE;
     ULONGLONG deadline=GetTickCount64()+500;
@@ -84,7 +84,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
                 if (reply->param1==INPUT_KEYBOARD_VERSION) *keyboard=INPUT_KEYBOARD_VERSION;
             } else if (reply->type==INPUT_MOUSE_REPLY) {
                 mouse_reply=TRUE;
-                if (reply->param1>=INPUT_MOUSE_VERSION && reply->param1<=INPUT_MOUSE_NORMALIZED_VERSION) *mouse=reply->param1;
+                if (reply->param1>=INPUT_MOUSE_VERSION && reply->param1<=INPUT_MOUSE_DISPLAY_VERSION) *mouse=reply->param1;
             }
         }
         *got=0;
@@ -130,7 +130,9 @@ static DWORD WINAPI worker(void *context)
             asb_input_router_reply(&s->router,&packet);
             if (packet.type==INPUT_MOUSE_REPLY && (packet.param2&0x80000000u)) {
                 s->barrier_done=packet.param2;
-            } else if (s->tail-s->head<ARRAYSIZE(s->replies)) {
+            } else {
+                /* Full: the oldest reply goes, so a fresh one is never lost. */
+                if (s->tail-s->head>=ARRAYSIZE(s->replies)) ++s->head;
                 s->replies[s->tail++%ARRAYSIZE(s->replies)]=packet;
             }
             WakeAllConditionVariable(&s->changed);
@@ -274,12 +276,23 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
     return error;
 }
 
-ASB_API BOOL asb_input_poll(AsbInputSession *s,InputPacket *p)
+/* Takes the queued reply of this type whose param3 is `id`, leaving the
+   others: each of a VM's display windows waits for its own replies. */
+ASB_API BOOL asb_input_take_reply(AsbInputSession *s,UINT32 type,UINT32 id,InputPacket *p)
 {
     if (!s) return FALSE;
     AcquireSRWLockExclusive(&s->lock);
-    BOOL result=s->head!=s->tail;
-    if (result) *p=s->replies[s->head++%ARRAYSIZE(s->replies)];
+    BOOL result=FALSE;
+    for (unsigned i=s->head;i!=s->tail;++i) {
+        InputPacket *reply=&s->replies[i%ARRAYSIZE(s->replies)];
+        if (reply->type!=type || reply->param3!=id) continue;
+        *p=*reply;
+        for (unsigned j=i;j!=s->head;--j)
+            s->replies[j%ARRAYSIZE(s->replies)]=s->replies[(j-1)%ARRAYSIZE(s->replies)];
+        ++s->head;
+        result=TRUE;
+        break;
+    }
     ReleaseSRWLockExclusive(&s->lock);
     return result;
 }
@@ -293,7 +306,7 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
     UINT32 id=0;
     if (!error) {
         id=(++s->router.sequence)|0x80000000u;
-        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,id,0};
+        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,id,0};
         if (!emit(s,&packet)) error=ERROR_WRITE_FAULT;
     }
     ULONGLONG deadline=GetTickCount64()+timeout;

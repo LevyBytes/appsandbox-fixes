@@ -24,12 +24,18 @@
       <CompileAs>CompileAsC</CompileAs>
       <WppEnabled>false</WppEnabled>
       <EnablePREfast>false</EnablePREfast>
+      <PREfastProjectDirectory></PREfastProjectDirectory>
+      <PREfastRulesetDirectories></PREfastRulesetDirectories>
+      <PREfastRulesetFile></PREfastRulesetFile>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="..\transport\asb_capture_service.c">
       <CompileAs>CompileAsC</CompileAs>
       <WppEnabled>false</WppEnabled>
       <EnablePREfast>false</EnablePREfast>
+      <PREfastProjectDirectory></PREfastProjectDirectory>
+      <PREfastRulesetDirectories></PREfastRulesetDirectories>
+      <PREfastRulesetFile></PREfastRulesetFile>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <!-- ivshmem transport (Windows-VMs-on-Mac frame path). Plain C; no WPP/PREfast. -->
@@ -37,6 +43,9 @@
       <CompileAs>CompileAsC</CompileAs>
       <WppEnabled>false</WppEnabled>
       <EnablePREfast>false</EnablePREfast>
+      <PREfastProjectDirectory></PREfastProjectDirectory>
+      <PREfastRulesetDirectories></PREfastRulesetDirectories>
+      <PREfastRulesetFile></PREfastRulesetFile>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
   </ItemGroup>

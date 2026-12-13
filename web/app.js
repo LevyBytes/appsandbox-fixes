@@ -1179,7 +1179,7 @@ function buildRowCells(vm, i, statusTd) {
             hostBridge.isMac ? 'NAT (shared networking)'
                 : 'Networking mode: NAT (shared), External (bridged), Internal (host-only), or None'),
     ];
-    if (!hostBridge.isMac) cells.push(makeSnapCell(vm, i));
+    if (!hostBridge.isMac) cells.push(makeSnapCell(vm, i), makeDisplayCell(vm, bld));
     cells.push(
         makeIconCell('start', 'Start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
         makeIconCell('connect-idd', 'Connect', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
@@ -1204,7 +1204,7 @@ function renderVmTable() {
         tbody.innerHTML = '';
         var tr = document.createElement('tr');
         var td = document.createElement('td');
-        td.colSpan = hostBridge.isMac ? 16 : 17;
+        td.colSpan = hostBridge.isMac ? 16 : 18;
         td.className = 'empty-state';
         var btn = document.createElement('button');
         btn.className = 'primary empty-state-btn';
@@ -1258,6 +1258,7 @@ function renderVmTable() {
             vm.sshEnabled, vm.sshState, vm.sshPort,
             vm.osType, vm.osName, vm.ramMb, vm.hddGb, vm.cpuCores,
             vm.gpuMode, vm.gpuId, vm.gpuName, vm.networkMode,
+            vm.displayCount, vm.displayMax, vm.displaysState,
             selectedSnap.get(vm.id) || 'current',
             /* Snapshot tree: take/delete/rename/branch must trigger a row rebuild
                so makeSnapCell re-runs. These fields only change on user snapshot
@@ -1307,6 +1308,41 @@ function makeCell(text, title) {
     return td;
 }
 
+/* Add Display: the number of displays the VM shows, with buttons to remove
+ * and add one. On a running VM the open display window plugs or unplugs a
+ * monitor; with the VM off it sets how many it starts with. */
+function makeDisplayCell(vm, bld) {
+    var count = vm.displayCount || 1, max = vm.displayMax || 1;
+    var unsupported = vm.running && vm.displaysState === 'unsupported';
+    var td = document.createElement('td');
+    td.className = 'display-cell';
+    function button(cls, label, text, active, next, title) {
+        var btn = document.createElement('button');
+        btn.className = 'icon-btn ' + cls + (active ? '' : ' inactive');
+        btn.textContent = text;
+        btn.dataset.vmAction = cls;
+        btn.dataset.menuLabel = label;
+        btn.setAttribute('aria-label', label);
+        btn.title = title;
+        if (active) btn.onclick = function() { sendCmd('setDisplayCount', {vmId: vm.id, count: next}); };
+        else btn.disabled = true;
+        return btn;
+    }
+    var shown = document.createElement('span');
+    shown.className = 'display-count';
+    shown.textContent = count;
+    td.title = unsupported
+        ? 'This VM\'s display driver cannot add displays. Update the VM\'s driver and helpers, then restart the VM.'
+        : max > 1 ? 'Displays this VM shows (up to ' + max + ')' : 'This VM shows one display';
+    bld = bld || unsupported;
+    td.appendChild(button('remove-display', 'Remove Display', '\u2212', !bld && count > 1, count - 1,
+        'Remove a display (unplugs the last one added)'));
+    td.appendChild(shown);
+    td.appendChild(button('add-display', 'Add Display', '+', !bld && max > 1 && count < max, count + 1,
+        'Add a display (plugs in another monitor; each opens in its own window)'));
+    return td;
+}
+
 function makeIconCell(cls, label, icon, active, handler, extraClass, title) {
     var td = document.createElement('td');
     td.className = 'icon-col';
@@ -1327,7 +1363,7 @@ function vmContextItems(id) {
     var row = rowCache[id], index = vmIndexById(id);
     if (!row || index < 0) return null;
     if (index !== selectedVm) selectVm(index);
-    var order = ['start', 'connect-idd', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
+    var order = ['start', 'connect-idd', 'add-display', 'remove-display', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
     var buttons = order.map(function(action) { return row.querySelector('[data-vm-action="' + action + '"]'); })
         .filter(function(btn) { return btn && !btn.disabled && !btn.classList.contains('hidden'); });
     return { vmId: id, items: buttons.map(function(btn) { return { action: btn.dataset.vmAction, label: btn.dataset.menuLabel }; }) };

@@ -97,13 +97,18 @@ static void VddWrite16(BYTE* data, UINT value)
     data[1] = (BYTE)(value >> 8);
 }
 
-static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, BOOL hdr)
+static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, BOOL hdr,
+    UINT display = 0)
 {
     UINT blocks = (count + 4) / 5;
     UINT width = modes[0].width, height = modes[0].height;
     UINT clock = (UINT)((UINT64)(width + 160) * (height + 30) * modes[0].refresh / 10000);
     ZeroMemory(edid, VDD_EDID_BYTES);
     memcpy(edid, VDD_EDID, sizeof(VDD_EDID));
+    /* Display N (index N - 1) has product code N and serial number N, so the
+       guest can tell the monitors apart; display 1 keeps 0x0001 and 1. */
+    VddWrite16(edid + 10, 1 + display);
+    VddWrite16(edid + 12, 1 + display);
     BYTE* dtd = edid + 54;
     ZeroMemory(dtd, 18);
     if (width <= 4095 && height <= 4095 && clock <= 65535) {
@@ -245,9 +250,9 @@ static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
 
 static void VddNotifyGpuMode(VDD_SWAP_PROC* proc, BOOL available)
 {
-    VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+    VDD_DISPLAY* ctx = proc->pOwner;
     if (!ctx || !ctx->hDisplayWork || proc->bStopNetwork ||
-        InterlockedCompareExchange(&ctx->stopping, 0, 0)) return;
+        InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0)) return;
     if (!available && InterlockedCompareExchange(&ctx->reconfiguring, 0, 0)) return;
     if (available && !proc->gpuResizeSupported) return;
     if (available) InterlockedExchange(&ctx->reconfiguring, 0);
@@ -309,22 +314,23 @@ static DWORD WINAPI VddNetworkThread(LPVOID lpParameter)
     VddLog("Network: starting");
     VddEnsureTransportInit();
     if (asb_transport_is_ivshmem() && proc->pOwner->hDisplayWork &&
-        !InterlockedCompareExchange(&proc->pOwner->stopping, 0, 0))
+        !InterlockedCompareExchange(&proc->pOwner->pDevice->stopping, 0, 0))
         WdfWorkItemEnqueue(proc->pOwner->hDisplayWork);
 
     while (!proc->bStopNetwork) {
         /* (Re)create the listener. PC: socket(AF_HYPERV)+bind(ch2 GUID, wildcard)+listen;
            Mac: bind the ivshmem ch2 slot. */
-        l = asb_listen(ASB_CH_DISPLAY);
+        l = asb_listen(proc->pOwner->channel);
         if (!l) {
-            VddLog("Network: asb_listen(ch2) failed, retrying in 3s (transport=%s)",
-                   asb_transport_is_ivshmem() ? "ivshmem" : "hyperv");
+            VddLog("Network: asb_listen(ch%d) failed, retrying in 3s (transport=%s)",
+                   proc->pOwner->channel, asb_transport_is_ivshmem() ? "ivshmem" : "hyperv");
             for (int w = 0; w < 3000 && !proc->bStopNetwork; w += 500)
                 Sleep(500);
             continue;
         }
 
-        VddLog("Network: listening for host connections (transport=%s)",
+        VddLog("Network: display %u listening for host connections on ch%d (transport=%s)",
+               proc->pOwner->index, proc->pOwner->channel,
                asb_transport_is_ivshmem() ? "ivshmem" : "hyperv");
 
         int acceptTimeout = asb_transport_is_ivshmem() ? 100 : 1000;
@@ -388,7 +394,7 @@ static void VddPreferSoftwareRenderAdapter(IDDCX_ADAPTER adapterObject)
     if (factory) factory->Release();
 }
 
-static HRESULT VddGetOrCreateD3DDevice(VDD_DEVICE_CONTEXT* ctx, LUID adapterLuid,
+static HRESULT VddGetOrCreateD3DDevice(VDD_DISPLAY* ctx, LUID adapterLuid,
                                         ID3D11Device** ppDevice, ID3D11DeviceContext** ppCtx)
 {
     /* Check if cached device matches the requested LUID and is still healthy */
@@ -506,10 +512,10 @@ static BOOL VddGpuTextureCompatible(VDD_SWAP_PROC* proc, ID3D11Texture2D* textur
 
 static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
 {
-    VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+    VDD_DISPLAY* ctx = proc->pOwner;
     HRESULT status = E_INVALIDARG;
     if (request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
-        !InterlockedCompareExchange(&ctx->stopping, 0, 0) &&
+        !InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0) &&
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
         (!request.handle || ((!asb_transport_is_ivshmem() ||
                               InterlockedCompareExchange(&ctx->directRefreshSupported, 0, 0)) &&
@@ -785,12 +791,12 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             proc->gpuResizeSupported = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0 &&
                 (!memory || (packet.reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0);
             if (memory) {
-                VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+                VDD_DISPLAY* ctx = proc->pOwner;
                 LONG hdr = (packet.reserved & DISPLAY_GPU_CAP_SCRGB) != 0;
                 LONG refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                 BOOL changed = InterlockedExchange(&ctx->directHdrSupported, hdr) != hdr;
                 changed |= InterlockedExchange(&ctx->directRefreshSupported, refresh) != refresh;
-                if (changed && ctx->hDisplayWork && !InterlockedCompareExchange(&ctx->stopping, 0, 0))
+                if (changed && ctx->hDisplayWork && !InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0))
                     WdfWorkItemEnqueue(ctx->hDisplayWork);
             }
         } else if (memory && packet.type == DISPLAY_GPU_RESIZE && proc->bGpuCapsSent) {
@@ -1613,17 +1619,25 @@ static void VddContextInit(VDD_DEVICE_CONTEXT* ctx, WDFDEVICE device)
 {
     memset(ctx, 0, sizeof(*ctx));
     ctx->wdfDevice = device;
+    InitializeSRWLock(&ctx->controlSendLock);
 
-    InitializeSRWLock(&ctx->swapLock);
-    InitializeSRWLock(&ctx->displayLock);
-    InitializeSRWLock(&ctx->displayWorkLock);
-    CoCreateGuid(&ctx->monitorContainerId);
+    for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
+        VDD_DISPLAY* display = &ctx->display[i];
+        display->pDevice = ctx;
+        display->index = i;
+        display->channel = ASB_DISPLAY_CHANNEL(i);
+        display->plugged = i == 0;
+        InitializeSRWLock(&display->swapLock);
+        InitializeSRWLock(&display->displayLock);
+        InitializeSRWLock(&display->displayWorkLock);
+        CoCreateGuid(&display->monitorContainerId);
+    }
 }
 
-static void VddContextCleanup(VDD_DEVICE_CONTEXT* ctx)
+static void VddStopControl(VDD_DEVICE_CONTEXT* ctx);
+
+static void VddDisplayCleanup(VDD_DISPLAY* ctx)
 {
-    VddLog("Context cleanup starting");
-    InterlockedExchange(&ctx->stopping, 1);
     if (ctx->hDisplayWork) WdfWorkItemFlush(ctx->hDisplayWork);
 
     /* Stop recovery timer (wait for any in-progress callback to finish) */
@@ -1644,11 +1658,19 @@ static void VddContextCleanup(VDD_DEVICE_CONTEXT* ctx)
         ctx->pCachedCtx = nullptr;
     }
     if (ctx->pCachedDevice) {
-        VddLog("Context cleanup: releasing cached D3D device");
+        VddLog("Context cleanup: releasing display %u's cached D3D device", ctx->index);
         ctx->pCachedDevice->Release();
         ctx->pCachedDevice = nullptr;
     }
+}
 
+static void VddContextCleanup(VDD_DEVICE_CONTEXT* ctx)
+{
+    VddLog("Context cleanup starting");
+    InterlockedExchange(&ctx->stopping, 1);
+    VddStopControl(ctx);
+    for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i)
+        VddDisplayCleanup(&ctx->display[i]);
     VddLog("Context cleanup done");
 }
 
@@ -1664,7 +1686,7 @@ static void VddInitAdapter(VDD_DEVICE_CONTEXT* ctx)
     adapterCaps.Size = sizeof(adapterCaps);
     VddLog("InitAdapter: IDDCX_ADAPTER_CAPS.Size=%u", (unsigned)adapterCaps.Size);
 
-    adapterCaps.MaxMonitorsSupported = 1;
+    adapterCaps.MaxMonitorsSupported = VDD_MAX_DISPLAYS;
     adapterCaps.Flags = IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE;
     ctx->hdrSupported = IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorSetGammaRamp) &&
         IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2) &&
@@ -1733,16 +1755,16 @@ static void VddFinishInit(VDD_DEVICE_CONTEXT* ctx)
 /*  CreateMonitor (called after adapter init finished)                       */
 /* ========================================================================= */
 
-static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
+static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     UINT width = VDD_WIDTH, UINT height = VDD_HEIGHT, BOOL matchWindow = FALSE, UINT refresh = 60,
     BOOL hdr = FALSE, BOOL directRefresh = FALSE)
 {
-    VddLog("CreateMonitor: entered (ctx=%p, adapter=%p)", (void*)ctx, (void*)ctx->hAdapter);
+    VddLog("CreateMonitor: entered (display=%u, adapter=%p)", ctx->index, (void*)ctx->pDevice->hAdapter);
 
     IDDCX_MONITOR_INFO monitorInfo = {};
     monitorInfo.Size = sizeof(monitorInfo);
     monitorInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
-    monitorInfo.ConnectorIndex = 0;
+    monitorInfo.ConnectorIndex = ctx->index;
     ResolutionEntry modes[VDD_MAX_MODES] = {};
     UINT modeCount = 1;
     modes[0] = { width, height, refresh };
@@ -1762,7 +1784,7 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
 
     monitorInfo.MonitorDescription.Size     = sizeof(monitorInfo.MonitorDescription);
     monitorInfo.MonitorDescription.Type     = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-    monitorInfo.MonitorDescription.DataSize = VddBuildEdid(edid, modes, modeCount, hdr);
+    monitorInfo.MonitorDescription.DataSize = VddBuildEdid(edid, modes, modeCount, hdr, ctx->index);
     monitorInfo.MonitorDescription.pData    = edid;
 
     VddLog("CreateMonitor: EDID checksum byte=0x%02X, IDDCX_MONITOR_INFO.Size=%u",
@@ -1781,7 +1803,7 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     IDARG_OUT_MONITORCREATE createOut = {};
 
     VddLog("CreateMonitor: calling IddCxMonitorCreate...");
-    NTSTATUS st = IddCxMonitorCreate(ctx->hAdapter, &createIn, &createOut);
+    NTSTATUS st = IddCxMonitorCreate(ctx->pDevice->hAdapter, &createIn, &createOut);
     if (!NT_SUCCESS(st))
     {
         VddLog("CreateMonitor: IddCxMonitorCreate FAILED st=0x%08X", st);
@@ -1819,9 +1841,46 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     return STATUS_SUCCESS;
 }
 
-static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
+static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status);
+
+/* Plugs or unplugs an extra display (index 1 or more) to match what the host
+   asked for. Returns TRUE when the display is unplugged, or when this call
+   plugged it in; the caller then does nothing more for it. */
+static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
 {
-    if (InterlockedCompareExchange(&ctx->stopping, 0, 0)) return;
+    if (!ctx->index) return FALSE;
+    BOOL wanted = InterlockedCompareExchange(&ctx->plugged, 0, 0) != 0;
+    AcquireSRWLockExclusive(&ctx->swapLock);
+    IDDCX_MONITOR monitor = ctx->hMonitor;
+    if (ctx->swapChanging || wanted == (monitor != NULL)) {
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        return !wanted;
+    }
+    if (!wanted) {
+        VDD_SWAP_PROC* proc = ctx->pSwapProc;
+        ctx->hMonitor = NULL;
+        ctx->pSwapProc = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        if (ctx->hRecoveryTimer) WdfTimerStop(ctx->hRecoveryTimer, FALSE);
+        VddDestroySwapProc(proc);
+        NTSTATUS status = IddCxMonitorDeparture(monitor);
+        VddLog("Display %u: unplugged (departure 0x%08X)", ctx->index, status);
+        VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
+        return TRUE;
+    }
+    ReleaseSRWLockExclusive(&ctx->swapLock);
+    NTSTATUS status = VddCreateMonitor(ctx, ctx->plugWidth, ctx->plugHeight, FALSE, ctx->plugRefresh);
+    VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
+           ctx->plugWidth, ctx->plugHeight, ctx->plugRefresh, status);
+    if (!NT_SUCCESS(status)) InterlockedExchange(&ctx->plugged, 0);
+    VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
+    return TRUE;
+}
+
+static void VddUpdateDisplay(VDD_DISPLAY* ctx)
+{
+    if (InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0)) return;
+    if (VddApplyPlug(ctx)) return;
     BOOL recoveryEnabled = asb_display_settings_enabled();
     DisplayGpuPacket request = {};
     UINT64 session;
@@ -1853,7 +1912,7 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     if (request.type && (!proc || request.session != proc->gpuSession)) request.type = 0;
     InterlockedExchange(&ctx->gpuModes, gpu);
     BOOL fullModes = gpu || memory;
-    BOOL hdr = ctx->hdrSupported && ((!memory && gpu) ||
+    BOOL hdr = ctx->pDevice->hdrSupported && ((!memory && gpu) ||
         (memory && InterlockedCompareExchange(&ctx->directHdrSupported, 0, 0)));
     BOOL directRefresh = memory && InterlockedCompareExchange(&ctx->directRefreshSupported, 0, 0);
     BOOL modesChanged = InterlockedExchange(&ctx->fullModes, fullModes) != fullModes;
@@ -1966,8 +2025,7 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
 
 static VOID VddDisplayWork(WDFWORKITEM work)
 {
-    VDD_DEVICE_CONTEXT* ctx = WdfObjectGet_IndirectDeviceContextWrapper(
-        WdfWorkItemGetParentObject(work))->pContext;
+    VDD_DISPLAY* ctx = WdfObjectGet_DisplayWorkContext(work)->pContext;
     if (!ctx) return;
     AcquireSRWLockExclusive(&ctx->displayWorkLock);
     VddUpdateDisplay(ctx);
@@ -1983,9 +2041,9 @@ static VOID VddDisplayWork(WDFWORKITEM work)
 static VOID VddRecoveryTimerCallback(WDFTIMER Timer)
 {
     RecoveryTimerContext* timerCtx = WdfObjectGet_RecoveryTimerContext(Timer);
-    VDD_DEVICE_CONTEXT* ctx = timerCtx->pContext;
+    VDD_DISPLAY* ctx = timerCtx->pContext;
 
-    if (InterlockedCompareExchange(&ctx->stopping, 0, 0)) return;
+    if (InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0)) return;
     if (!TryAcquireSRWLockExclusive(&ctx->displayWorkLock)) return;
     AcquireSRWLockExclusive(&ctx->swapLock);
     if (ctx->swapChanging) {
@@ -2019,7 +2077,7 @@ static NTSTATUS VddAssignSwapChain(
     VddLog("AssignSwapChain: entered (MonitorObject=%p)", (void*)MonitorObject);
 
     MonitorContextWrapper* pMonCtx = WdfObjectGet_MonitorContextWrapper(MonitorObject);
-    VDD_DEVICE_CONTEXT* ctx = pMonCtx->pContext;
+    VDD_DISPLAY* ctx = pMonCtx->pContext;
 
     /* Cancel any pending recovery timer — a new swap chain is being assigned */
     if (ctx->hRecoveryTimer) {
@@ -2058,7 +2116,7 @@ static NTSTATUS VddAssignSwapChain(
     if (FAILED(hr))
     {
         VddLog("AssignSwapChain: D3D11 device creation FAILED hr=0x%08X", hr);
-        VddPreferSoftwareRenderAdapter(ctx->hAdapter);
+        VddPreferSoftwareRenderAdapter(ctx->pDevice->hAdapter);
         if (proc->hTerminateEvent)
             CloseHandle(proc->hTerminateEvent);
         free(proc);
@@ -2144,7 +2202,8 @@ static NTSTATUS VddAssignSwapChain(
 
     ctx->pSwapProc = proc;
 
-    asb_vdd_screenshot_start(&proc->screenshot);
+    /* The screenshot service (ASB_CH_SCREENSHOT) belongs to display 1. */
+    if (!ctx->index) asb_vdd_screenshot_start(&proc->screenshot);
 
     VddLog("AssignSwapChain: COMPLETE — swap chain assigned, all threads started");
     return STATUS_SUCCESS;
@@ -2153,10 +2212,10 @@ static NTSTATUS VddAssignSwapChain(
 _Use_decl_annotations_
 NTSTATUS VddMonitorAssignSwapChain(IDDCX_MONITOR MonitorObject, const IDARG_IN_SETSWAPCHAIN* pInArgs)
 {
-    VDD_DEVICE_CONTEXT* ctx = WdfObjectGet_MonitorContextWrapper(MonitorObject)->pContext;
+    VDD_DISPLAY* ctx = WdfObjectGet_MonitorContextWrapper(MonitorObject)->pContext;
     AcquireSRWLockExclusive(&ctx->swapLock);
     if (ctx->hMonitor != MonitorObject || ctx->swapChanging ||
-        InterlockedCompareExchange(&ctx->stopping, 0, 0)) {
+        InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0)) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
         return (NTSTATUS)0xC01E0012L;
     }
@@ -2178,7 +2237,7 @@ NTSTATUS VddMonitorUnassignSwapChain(
     IDDCX_MONITOR MonitorObject)
 {
     MonitorContextWrapper* pMonCtx = WdfObjectGet_MonitorContextWrapper(MonitorObject);
-    VDD_DEVICE_CONTEXT* ctx = pMonCtx->pContext;
+    VDD_DISPLAY* ctx = pMonCtx->pContext;
 
     AcquireSRWLockExclusive(&ctx->swapLock);
     VDD_SWAP_PROC* proc = ctx->pSwapProc;
@@ -2196,7 +2255,7 @@ NTSTATUS VddMonitorUnassignSwapChain(
 
     VddLog("SwapChain unassigned — starting recovery timer (5s)");
     if (ctx->pCachedDevice && FAILED(ctx->pCachedDevice->GetDeviceRemovedReason()))
-        VddPreferSoftwareRenderAdapter(ctx->hAdapter);
+        VddPreferSoftwareRenderAdapter(ctx->pDevice->hAdapter);
 
     /* Start recovery timer: if IddCx doesn't call AssignSwapChain within
        5 seconds, the timer callback departs and re-arrives the monitor. */
@@ -2303,9 +2362,11 @@ NTSTATUS VddAdapterCommitModes(
     IDDCX_ADAPTER AdapterObject,
     const IDARG_IN_COMMITMODES* pInArgs)
 {
-    VDD_DEVICE_CONTEXT* ctx = WdfObjectGet_IndirectDeviceContextWrapper(AdapterObject)->pContext;
+    UNREFERENCED_PARAMETER(AdapterObject);
     for (UINT i = 0; i < pInArgs->PathCount; ++i) {
-        if (ctx->gpuModes && (pInArgs->pPaths[i].Flags & IDDCX_PATH_FLAGS_CHANGED)) {
+        VDD_DISPLAY* ctx = pInArgs->pPaths[i].MonitorObject
+            ? WdfObjectGet_MonitorContextWrapper(pInArgs->pPaths[i].MonitorObject)->pContext : NULL;
+        if (ctx && ctx->gpuModes && (pInArgs->pPaths[i].Flags & IDDCX_PATH_FLAGS_CHANGED)) {
             InterlockedExchange(&ctx->reconfiguring, 1);
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(5));
         }
@@ -2323,14 +2384,16 @@ NTSTATUS VddAdapterCommitModes2(
     IDDCX_ADAPTER AdapterObject,
     const IDARG_IN_COMMITMODES2* pInArgs)
 {
-    VDD_DEVICE_CONTEXT* ctx = WdfObjectGet_IndirectDeviceContextWrapper(AdapterObject)->pContext;
+    UNREFERENCED_PARAMETER(AdapterObject);
 
     VddLog("CommitModes2 (v2): called, PathCount=%u", pInArgs->PathCount);
     for (UINT i = 0; i < pInArgs->PathCount; i++) {
         UINT flags = (UINT)pInArgs->pPaths[i].Flags;
         BOOL active = (flags & IDDCX_PATH_FLAGS_ACTIVE) != 0;
         BOOL changed = (flags & IDDCX_PATH_FLAGS_CHANGED) != 0;
-        if (ctx->gpuModes && changed) {
+        VDD_DISPLAY* ctx = pInArgs->pPaths[i].MonitorObject
+            ? WdfObjectGet_MonitorContextWrapper(pInArgs->pPaths[i].MonitorObject)->pContext : NULL;
+        if (ctx && ctx->gpuModes && changed) {
             InterlockedExchange(&ctx->reconfiguring, 1);
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(5));
         }
@@ -2454,6 +2517,199 @@ NTSTATUS VddMonitorSetGammaRamp(
 /*  IddCx: Adapter Init Finished                                            */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/*  Display control (Add Display)                                            */
+/*  The host plugs and unplugs extra displays over ASB_CH_DISPLAY_CONTROL    */
+/*  (DisplayControlPacket, src/core/protocol.h). Only on the Hyper-V socket  */
+/*  transport; on the shared memory transport (Mac hosts) there is one       */
+/*  display, as before.                                                      */
+/* ========================================================================= */
+
+#define VDD_CONTROL_GRACE_MS 5000
+
+static UINT VddPluggedMask(VDD_DEVICE_CONTEXT* device)
+{
+    UINT mask = 0;
+    for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
+        VDD_DISPLAY* display = &device->display[i];
+        AcquireSRWLockShared(&display->swapLock);
+        if (display->hMonitor) mask |= 1u << i;
+        ReleaseSRWLockShared(&display->swapLock);
+    }
+    return mask;
+}
+
+/* Sends RESULT (when type is DISPLAY_CONTROL_RESULT) and then STATE to the
+   connected host, if one is connected. */
+static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status)
+{
+    DisplayControlPacket packet[2] = {};
+    int count = 0;
+    if (type == DISPLAY_CONTROL_RESULT) {
+        packet[count].type = DISPLAY_CONTROL_RESULT;
+        packet[count].index = index;
+        packet[count].status = (UINT32)status;
+        ++count;
+    }
+    packet[count].type = DISPLAY_CONTROL_STATE;
+    packet[count].index = VDD_MAX_DISPLAYS;
+    packet[count].status = VddPluggedMask(device);
+    ++count;
+    for (int i = 0; i < count; ++i) {
+        packet[i].magic = DISPLAY_CONTROL_MAGIC;
+        packet[i].version = DISPLAY_CONTROL_VERSION;
+    }
+    AcquireSRWLockExclusive(&device->controlSendLock);
+    if (device->hControlConn &&
+        VddSendAll(device->hControlConn, (const char*)packet, count * (int)sizeof(packet[0])) != 0)
+        VddLog("Control: send failed");
+    ReleaseSRWLockExclusive(&device->controlSendLock);
+}
+
+static void VddRequestPlug(VDD_DISPLAY* display, BOOL plug)
+{
+    InterlockedExchange(&display->plugged, plug ? 1 : 0);
+    if (display->hDisplayWork) WdfWorkItemEnqueue(display->hDisplayWork);
+}
+
+static void VddUnplugExtras(VDD_DEVICE_CONTEXT* device)
+{
+    for (UINT i = 1; i < VDD_MAX_DISPLAYS; ++i) {
+        if (InterlockedCompareExchange(&device->display[i].plugged, 0, 0)) {
+            VddLog("Control: host gone, unplugging display %u", i);
+            VddRequestPlug(&device->display[i], FALSE);
+        }
+    }
+}
+
+static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPacket* packet)
+{
+    if (packet->type == DISPLAY_CONTROL_HELLO) {
+        VddSendControlState(device, DISPLAY_CONTROL_STATE, 0, STATUS_SUCCESS);
+        return;
+    }
+    if (packet->type != DISPLAY_CONTROL_PLUG && packet->type != DISPLAY_CONTROL_UNPLUG) return;
+    UINT index = packet->index;
+    if (!index || index >= VDD_MAX_DISPLAYS) {
+        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    VDD_DISPLAY* display = &device->display[index];
+    BOOL present = (VddPluggedMask(device) & (1u << index)) != 0;
+    if (packet->type == DISPLAY_CONTROL_UNPLUG) {
+        VddLog("Control: unplug display %u", index);
+        if (!present && !InterlockedCompareExchange(&display->plugged, 0, 0)) {
+            VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
+            return;
+        }
+        VddRequestPlug(display, FALSE);
+        return;
+    }
+    UINT refresh = packet->refresh ? packet->refresh : 60;
+    if (packet->width < DISPLAY_MIN_WIDTH || packet->width > DISPLAY_MAX_WIDTH ||
+        packet->height < DISPLAY_MIN_HEIGHT || packet->height > DISPLAY_MAX_HEIGHT ||
+        refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_REFRESH) {
+        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    VddLog("Control: plug display %u at %ux%u@%u", index, packet->width, packet->height, refresh);
+    if (present) {
+        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
+        return;
+    }
+    display->plugWidth = packet->width;
+    display->plugHeight = packet->height;
+    display->plugRefresh = refresh;
+    VddRequestPlug(display, TRUE);
+}
+
+/* Reads one host's control packets until it disconnects or the driver stops. */
+static void VddServeControl(VDD_DEVICE_CONTEXT* device, AsbConn* connection)
+{
+    DisplayControlPacket packet;
+    UINT have = 0;
+    while (!InterlockedCompareExchange(&device->controlStop, 0, 0)) {
+        int ready = asb_poll(connection, 500);
+        if (ready == 0) continue;
+        if (ready < 0) return;
+        int received = asb_recv(connection, (char*)&packet + have, (int)(sizeof(packet) - have));
+        if (received <= 0) return;
+        have += (UINT)received;
+        if (have < sizeof(packet)) continue;
+        have = 0;
+        if (packet.magic != DISPLAY_CONTROL_MAGIC) {
+            VddLog("Control: bad packet, closing");
+            return;
+        }
+        if (packet.version != DISPLAY_CONTROL_VERSION) continue;
+        VddHandleControl(device, &packet);
+    }
+}
+
+static DWORD WINAPI VddControlThread(LPVOID parameter)
+{
+    VDD_DEVICE_CONTEXT* device = (VDD_DEVICE_CONTEXT*)parameter;
+    ULONGLONG lostAt = 0;
+    VddEnsureTransportInit();
+    if (asb_transport_is_ivshmem()) {
+        VddLog("Control: shared memory transport, extra displays unavailable");
+        return 0;
+    }
+    while (!InterlockedCompareExchange(&device->controlStop, 0, 0)) {
+        AsbListener* l = asb_listen(ASB_CH_DISPLAY_CONTROL);
+        if (!l) {
+            VddLog("Control: asb_listen(ch%d) failed, retrying in 3s", ASB_CH_DISPLAY_CONTROL);
+            for (int w = 0; w < 3000 && !InterlockedCompareExchange(&device->controlStop, 0, 0); w += 500)
+                Sleep(500);
+            continue;
+        }
+        VddLog("Control: listening on ch%d", ASB_CH_DISPLAY_CONTROL);
+        while (!InterlockedCompareExchange(&device->controlStop, 0, 0)) {
+            AsbConn* connection = asb_accept(l, 1000);
+            if (!connection) {
+                if (lostAt && GetTickCount64() - lostAt >= VDD_CONTROL_GRACE_MS) {
+                    VddUnplugExtras(device);
+                    lostAt = 0;
+                }
+                continue;
+            }
+            VddLog("Control: host connected");
+            lostAt = 0;
+            AcquireSRWLockExclusive(&device->controlSendLock);
+            device->hControlConn = connection;
+            ReleaseSRWLockExclusive(&device->controlSendLock);
+            VddServeControl(device, connection);
+            AcquireSRWLockExclusive(&device->controlSendLock);
+            device->hControlConn = NULL;
+            ReleaseSRWLockExclusive(&device->controlSendLock);
+            AsbConn* closing = connection;
+            VddCloseConn(&closing);
+            VddLog("Control: host disconnected");
+            lostAt = GetTickCount64();
+        }
+        asb_close_listener(l);
+    }
+    return 0;
+}
+
+static void VddStartControl(VDD_DEVICE_CONTEXT* device)
+{
+    if (device->hControlThread) return;
+    InterlockedExchange(&device->controlStop, 0);
+    device->hControlThread = CreateThread(NULL, 0, VddControlThread, device, 0, NULL);
+    if (!device->hControlThread)
+        VddLog("Control: CreateThread failed err=%u", GetLastError());
+}
+
+static void VddStopControl(VDD_DEVICE_CONTEXT* device)
+{
+    InterlockedExchange(&device->controlStop, 1);
+    if (!device->hControlThread) return;
+    WaitForSingleObject(device->hControlThread, INFINITE);
+    CloseHandle(device->hControlThread);
+    device->hControlThread = NULL;
+}
+
 static void VddPreferHardwareRenderAdapter(IDDCX_ADAPTER adapterObject)
 {
 #pragma warning(suppress: 4127)
@@ -2490,8 +2746,9 @@ NTSTATUS VddAdapterInitFinished(
         VddLog("AdapterInitFinished: adapter init succeeded, creating monitor...");
         VddFinishInit(pWrapper->pContext);
         VddPreferHardwareRenderAdapter(AdapterObject);
-        NTSTATUS st = VddCreateMonitor(pWrapper->pContext);
+        NTSTATUS st = VddCreateMonitor(&pWrapper->pContext->display[0]);
         VddLog("AdapterInitFinished: VddCreateMonitor returned 0x%08X", st);
+        VddStartControl(pWrapper->pContext);
         return st;
     }
 
@@ -2648,36 +2905,39 @@ NTSTATUS VddDeviceAdd(
     pWrapper = WdfObjectGet_IndirectDeviceContextWrapper(hDevice);
     pWrapper->pContext = ctx;
 
-    WDF_WORKITEM_CONFIG workConfig;
-    WDF_WORKITEM_CONFIG_INIT(&workConfig, VddDisplayWork);
-    workConfig.AutomaticSerialization = FALSE;
-    WDF_OBJECT_ATTRIBUTES workAttrs;
-    WDF_OBJECT_ATTRIBUTES_INIT(&workAttrs);
-    workAttrs.ParentObject = hDevice;
-    st = WdfWorkItemCreate(&workConfig, &workAttrs, &ctx->hDisplayWork);
-    if (!NT_SUCCESS(st)) VddLog("Display: work item creation failed 0x%08X", st);
+    /* Each display gets its own work item and recovery timer. Both run on WDF
+       threads, where IddCx calls (MonitorCreate, Arrival, Departure) are safe. */
+    for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
+        VDD_DISPLAY* display = &ctx->display[i];
 
-    /* Create WDF timer for monitor recovery — fires on a proper WDF thread
-       so IddCx APIs (MonitorDeparture, MonitorCreate, MonitorArrival) are safe. */
-    {
+        WDF_WORKITEM_CONFIG workConfig;
+        WDF_WORKITEM_CONFIG_INIT(&workConfig, VddDisplayWork);
+        workConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES workAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&workAttrs, DisplayWorkContext);
+        workAttrs.ParentObject = hDevice;
+        WDFWORKITEM hWork = NULL;
+        st = WdfWorkItemCreate(&workConfig, &workAttrs, &hWork);
+        if (NT_SUCCESS(st)) {
+            WdfObjectGet_DisplayWorkContext(hWork)->pContext = display;
+            display->hDisplayWork = hWork;
+        } else {
+            VddLog("Display %u: work item creation failed 0x%08X", i, st);
+        }
+
         WDF_TIMER_CONFIG timerConfig;
         WDF_OBJECT_ATTRIBUTES timerAttrs;
         WDFTIMER hTimer = NULL;
-
         WDF_TIMER_CONFIG_INIT(&timerConfig, VddRecoveryTimerCallback);
         timerConfig.AutomaticSerialization = FALSE;
-
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&timerAttrs, RecoveryTimerContext);
         timerAttrs.ParentObject = hDevice;
-
         st = WdfTimerCreate(&timerConfig, &timerAttrs, &hTimer);
         if (NT_SUCCESS(st)) {
-            RecoveryTimerContext* timerCtx = WdfObjectGet_RecoveryTimerContext(hTimer);
-            timerCtx->pContext = ctx;
-            ctx->hRecoveryTimer = hTimer;
-            VddLog("DeviceAdd: recovery timer created");
+            WdfObjectGet_RecoveryTimerContext(hTimer)->pContext = display;
+            display->hRecoveryTimer = hTimer;
         } else {
-            VddLog("DeviceAdd: WdfTimerCreate FAILED st=0x%08X (recovery disabled)", st);
+            VddLog("Display %u: WdfTimerCreate FAILED st=0x%08X (recovery disabled)", i, st);
         }
     }
 
