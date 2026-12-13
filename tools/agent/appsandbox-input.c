@@ -23,7 +23,9 @@
  * The display driver gives display N (index N - 1) the EDID manufacturer
  * "ASB" and product code N. The input helper finds each display's place on
  * the guest desktop from that, so a position from a display's window lands on
- * that display. The table is read again at most once a second. */
+ * that display. The table is read again when the desktop's layout changes,
+ * when a display's cached rectangle is no longer a monitor's, and at least
+ * once a second. */
 
 #define ASB_EDID_MANUFACTURER 0x6206u   /* "ASB", EDID bytes 8-9 */
 
@@ -31,7 +33,19 @@ typedef struct {
     RECT rect[ASB_DISPLAY_MAX];
     BYTE found[ASB_DISPLAY_MAX];
     ULONGLONG read_at;
+    RECT desktop;           /* the virtual desktop when the table was read */
+    int monitors;           /* and its number of monitors */
+    BOOL pointer_unplaced;  /* the last position could not be placed: clicks are held back */
 } DisplayMap;
+
+static void desktop_layout(RECT *desktop, int *monitors)
+{
+    desktop->left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    desktop->top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    desktop->right = desktop->left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    desktop->bottom = desktop->top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    *monitors = GetSystemMetrics(SM_CMONITORS);
+}
 
 static void display_map_read(DisplayMap *map)
 {
@@ -42,6 +56,7 @@ static void display_map_read(DisplayMap *map)
 
     ZeroMemory(map->found, sizeof(map->found));
     map->read_at = GetTickCount64();
+    desktop_layout(&map->desktop, &map->monitors);
     do {
         free(paths); free(modes);
         paths = NULL; modes = NULL;
@@ -86,10 +101,24 @@ static void display_map_read(DisplayMap *map)
    FALSE when that display is not on the desktop. */
 static BOOL display_rect(DisplayMap *map, UINT index, RECT *rect)
 {
+    RECT desktop;
+    int monitors;
+    BOOL stale;
     if (index >= ASB_DISPLAY_MAX) return FALSE;
-    if (!map->read_at || GetTickCount64() - map->read_at >= 1000 ||
-        (!map->found[index] && GetTickCount64() - map->read_at >= 100))
-        display_map_read(map);
+    desktop_layout(&desktop, &monitors);
+    stale = !map->read_at || GetTickCount64() - map->read_at >= 1000 ||
+            (!map->found[index] && GetTickCount64() - map->read_at >= 100) ||
+            !EqualRect(&desktop, &map->desktop) || monitors != map->monitors;
+    if (!stale && map->found[index]) {
+        /* A rearrangement can keep the desktop's bounds: the cached
+           rectangle must still be exactly a monitor's. */
+        MONITORINFO info = { sizeof(info) };
+        POINT center = { (map->rect[index].left + map->rect[index].right) / 2,
+                         (map->rect[index].top + map->rect[index].bottom) / 2 };
+        HMONITOR monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
+        stale = !monitor || !GetMonitorInfoW(monitor, &info) || !EqualRect(&info.rcMonitor, &map->rect[index]);
+    }
+    if (stale) display_map_read(map);
     if (!map->found[index]) return FALSE;
     *rect = map->rect[index];
     return TRUE;
@@ -174,11 +203,17 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
                 int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
                 LONG x = rect.left + (LONG)((UINT64)pkt->param1 * (UINT32)(rect.right - rect.left - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
                 LONG y = rect.top + (LONG)((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
-                if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) return;
+                if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) {
+                    map->pointer_unplaced = TRUE;
+                    return;
+                }
                 inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
                 inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
                 inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
             } else if (display) {
+                /* That display is not on the desktop: the pointer stays where
+                   it is, so the clicks meant for it are held back. */
+                map->pointer_unplaced = TRUE;
                 return;
             } else {
                 inp.mi.dx = (LONG)pkt->param1;
@@ -198,6 +233,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0)
             input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
+        map->pointer_unplaced = result == 0;
         break;
     }
     case INPUT_MOUSE_BUTTON: {
@@ -215,6 +251,9 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         default:
             return;
         }
+        /* A press waits for a placed pointer; a release always goes, so no
+           button is left held. */
+        if (pkt->param2 && map->pointer_unplaced) return;
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0)
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
@@ -223,6 +262,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
     }
     case INPUT_MOUSE_WHEEL: {
         inp.type = INPUT_MOUSE;
+        if (map->pointer_unplaced) return;
         inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
         inp.mi.mouseData = (DWORD)(INT32)pkt->param1;
         result = SendInput(1, &inp, sizeof(INPUT));

@@ -1620,6 +1620,7 @@ static void VddContextInit(VDD_DEVICE_CONTEXT* ctx, WDFDEVICE device)
     memset(ctx, 0, sizeof(*ctx));
     ctx->wdfDevice = device;
     InitializeSRWLock(&ctx->controlSendLock);
+    InitializeSRWLock(&ctx->controlConnLock);
 
     for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
         VDD_DISPLAY* display = &ctx->display[i];
@@ -1853,6 +1854,7 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     AcquireSRWLockExclusive(&ctx->swapLock);
     IDDCX_MONITOR monitor = ctx->hMonitor;
     if (ctx->swapChanging || wanted == (monitor != NULL)) {
+        if (!wanted) ctx->plugRetrying = FALSE;
         ReleaseSRWLockExclusive(&ctx->swapLock);
         return !wanted;
     }
@@ -1865,6 +1867,14 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         VddDestroySwapProc(proc);
         NTSTATUS status = IddCxMonitorDeparture(monitor);
         VddLog("Display %u: unplugged (departure 0x%08X)", ctx->index, status);
+        if (!NT_SUCCESS(status)) {
+            /* Windows still has the monitor: keep its handle, so the state
+               the host sees says so, and try the departure again. */
+            AcquireSRWLockExclusive(&ctx->swapLock);
+            if (!ctx->hMonitor) ctx->hMonitor = monitor;
+            ReleaseSRWLockExclusive(&ctx->swapLock);
+            if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
+        }
         VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
         return TRUE;
     }
@@ -1872,7 +1882,16 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     NTSTATUS status = VddCreateMonitor(ctx, ctx->plugWidth, ctx->plugHeight, FALSE, ctx->plugRefresh);
     VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
            ctx->plugWidth, ctx->plugHeight, ctx->plugRefresh, status);
-    if (!NT_SUCCESS(status)) InterlockedExchange(&ctx->plugged, 0);
+    if (!NT_SUCCESS(status)) {
+        /* Keep the request and try again; the host hears of the first failure
+           only, then of the success. An UNPLUG from the host ends the tries. */
+        BOOL first = !ctx->plugRetrying;
+        ctx->plugRetrying = TRUE;
+        if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
+        if (first) VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
+        return TRUE;
+    }
+    ctx->plugRetrying = FALSE;
     VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
     return TRUE;
 }
@@ -2575,7 +2594,13 @@ static void VddRequestPlug(VDD_DISPLAY* display, BOOL plug)
 static void VddUnplugExtras(VDD_DEVICE_CONTEXT* device)
 {
     for (UINT i = 1; i < VDD_MAX_DISPLAYS; ++i) {
-        if (InterlockedCompareExchange(&device->display[i].plugged, 0, 0)) {
+        VDD_DISPLAY* display = &device->display[i];
+        BOOL present;
+        AcquireSRWLockShared(&display->swapLock);
+        present = display->hMonitor != NULL;
+        ReleaseSRWLockShared(&display->swapLock);
+        /* Wanted, or still present after a failed departure. */
+        if (InterlockedCompareExchange(&display->plugged, 0, 0) || present) {
             VddLog("Control: host gone, unplugging display %u", i);
             VddRequestPlug(&device->display[i], FALSE);
         }
@@ -2675,15 +2700,21 @@ static DWORD WINAPI VddControlThread(LPVOID parameter)
             }
             VddLog("Control: host connected");
             lostAt = 0;
+            /* A send to a host that stops reading gives up after a second. */
+            asb_set_timeout(connection, 1000, 1000);
+            AcquireSRWLockExclusive(&device->controlConnLock);
             AcquireSRWLockExclusive(&device->controlSendLock);
             device->hControlConn = connection;
             ReleaseSRWLockExclusive(&device->controlSendLock);
+            ReleaseSRWLockExclusive(&device->controlConnLock);
             VddServeControl(device, connection);
+            AcquireSRWLockExclusive(&device->controlConnLock);
             AcquireSRWLockExclusive(&device->controlSendLock);
             device->hControlConn = NULL;
             ReleaseSRWLockExclusive(&device->controlSendLock);
             AsbConn* closing = connection;
             VddCloseConn(&closing);
+            ReleaseSRWLockExclusive(&device->controlConnLock);
             VddLog("Control: host disconnected");
             lostAt = GetTickCount64();
         }
@@ -2704,6 +2735,14 @@ static void VddStartControl(VDD_DEVICE_CONTEXT* device)
 static void VddStopControl(VDD_DEVICE_CONTEXT* device)
 {
     InterlockedExchange(&device->controlStop, 1);
+    /* Wake a send blocked on the connection; the control thread still owns
+       and closes it (controlConnLock keeps it from being closed meanwhile). */
+    AcquireSRWLockShared(&device->controlConnLock);
+    if (device->hControlConn) {
+        unsigned long long s = asb_conn_socket_u64(device->hControlConn);
+        if (s != ~0ull) shutdown((SOCKET)s, SD_BOTH);
+    }
+    ReleaseSRWLockShared(&device->controlConnLock);
     if (!device->hControlThread) return;
     WaitForSingleObject(device->hControlThread, INFINITE);
     CloseHandle(device->hControlThread);

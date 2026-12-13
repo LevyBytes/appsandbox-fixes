@@ -755,10 +755,11 @@ done:
     return error;
 }
 
-static BOOL save_vm_list(void)
+/* Writes vms.cfg from the records in memory. Called only by save_vm_list,
+   under g_save_lock. *grant_error is set when the file's access could not
+   be granted. */
+static BOOL write_vm_list(DWORD *grant_error)
 {
-    if (g_config_load_failed) return FALSE;
-    asb_events_changed();
     wchar_t path[MAX_PATH], temporary[MAX_PATH], directory[MAX_PATH];
     FILE *f;
     int i;
@@ -769,13 +770,10 @@ static BOOL save_vm_list(void)
     wchar_t *slash = wcsrchr(directory, L'\\');
     if (!slash) return FALSE;
     *slash = 0;
-    if (!GetTempFileNameW(directory, L"asb", 0, temporary)) {
-        asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
+    if (!GetTempFileNameW(directory, L"asb", 0, temporary))
         return FALSE;
-    }
     if (_wfopen_s(&f, temporary, L"w,ccs=UTF-8") != 0 || !f) {
         DeleteFileW(temporary);
-        asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
         return FALSE;
     }
 
@@ -859,22 +857,42 @@ static BOOL save_vm_list(void)
     if (ok) {
         DWORD error=config_allow_user_write(temporary);
         if (error) {
-            asb_log(L"Cannot grant the current user write access to VM configuration (%lu).",error);
+            *grant_error=error;
             ok=FALSE;
         }
     }
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
     DeleteFileW(temporary);
-    asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
     return FALSE;
+}
+
+/* Every writer of vms.cfg goes through here. The lock covers reading the
+   records, writing and replacing the file, so the last writer to take it
+   writes the newest records and an older copy cannot replace a newer one.
+   Alerts and logs are raised after the lock is released. */
+static SRWLOCK g_save_lock = SRWLOCK_INIT;
+
+static BOOL save_vm_list(void)
+{
+    DWORD grant_error = 0;
+    BOOL ok;
+    if (g_config_load_failed) return FALSE;
+    asb_events_changed();
+    AcquireSRWLockExclusive(&g_save_lock);
+    ok = write_vm_list(&grant_error);
+    ReleaseSRWLockExclusive(&g_save_lock);
+    if (grant_error)
+        asb_log(L"Cannot grant the current user write access to VM configuration (%lu).", grant_error);
+    if (!ok) asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
+    return ok;
 }
 
 /* ---- Persistence: load VM list ---- */
 
 /* A VM named "snapshots" is a normal VM folder. Only generated branch/frozen
    filenames identify a disk in the snapshots subfolder. */
-BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
+ASB_API BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
 {
     wchar_t *slash;
     BOOL branch;
@@ -4078,18 +4096,31 @@ ASB_API int asb_vm_display_count(AsbVm vm)
     return count < 1 ? 1 : count > max ? max : (int)count;
 }
 
+/* Callers: the VM list (VM off, or no display window open) and display 1's
+   window thread (every change while its window is open), so one VM's live and
+   saved counts change in one order. The lock makes set, save and rollback one
+   step, so a failed save cannot undo a later caller's saved count. */
+static SRWLOCK g_display_count_lock = SRWLOCK_INIT;
+
 ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count)
 {
     VmInstance *inst = vm_inst(vm);
+    HRESULT hr = S_OK;
     if (!inst || count < 1 || count > asb_vm_display_max(vm)) return E_INVALIDARG;
-    if (asb_vm_display_count(vm) == count) return S_OK;
-    LONG previous = InterlockedExchange(&inst->display_count, count);
-    if (!save_vm_list()) {
-        InterlockedExchange(&inst->display_count, previous);
-        return E_FAIL;
+    AcquireSRWLockExclusive(&g_display_count_lock);
+    if (asb_vm_display_count(vm) != count) {
+        LONG previous = InterlockedExchange(&inst->display_count, count);
+        if (!save_vm_list()) {
+            InterlockedExchange(&inst->display_count, previous);
+            hr = E_FAIL;
+        }
+    } else {
+        count = 0;
     }
-    asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
-    return S_OK;
+    ReleaseSRWLockExclusive(&g_display_count_lock);
+    if (hr == S_OK && count)
+        asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
+    return hr;
 }
 
 ASB_API BOOL asb_vm_is_building(AsbVm vm)

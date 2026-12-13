@@ -292,6 +292,7 @@ typedef struct _VDD_DISPLAY {
     UINT                plugWidth;          /* first mode of an extra display when plugged */
     UINT                plugHeight;
     UINT                plugRefresh;
+    BOOL                plugRetrying;       /* a plug failed and is being retried; only its first failure is reported */
     IDDCX_MONITOR       hMonitor;
     VDD_SWAP_PROC*      pSwapProc;          /* Active swap chain processor */
 
@@ -339,7 +340,8 @@ typedef struct _VDD_DEVICE_CONTEXT {
     HANDLE              hControlThread;
     volatile LONG       controlStop;
     AsbConn* volatile   hControlConn;
-    SRWLOCK             controlSendLock;
+    SRWLOCK             controlSendLock;    /* held while sending on hControlConn */
+    SRWLOCK             controlConnLock;    /* held exclusive while hControlConn is set or closed */
 } VDD_DEVICE_CONTEXT;
 
 /* ============================================================================

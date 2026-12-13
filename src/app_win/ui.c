@@ -1300,10 +1300,20 @@ static void handle_webview2_message(const wchar_t *json)
     } else if (wcscmp(action, L"setDisplayCount") == 0) {
         int idx, count = 0;
         if (json_vm_index(json, &idx) && json_get_int(json, L"count", &count)) {
-            if (FAILED(asb_vm_set_display_count(asb_vm_get(idx), count)))
+            AsbVm vm = asb_vm_get(idx);
+            VmInstance *inst = asb_vm_instance(vm);
+            int previous = asb_vm_display_count(vm);
+            /* An open display 1 applies and saves the count itself, in order
+               with closes of its extra windows. */
+            if (inst && inst->running && g_idd_displays[idx] &&
+                vm_display_idd_set_display_count(g_idd_displays[idx], count)) {
+                ui_log(L"Display count %d sent to the open display.", count);
+            } else if (FAILED(asb_vm_set_display_count(vm, count))) {
                 ui_log(L"Could not set the display count.");
-            else if (g_idd_displays[idx] && vm_display_idd_is_active(g_idd_displays[idx]))
-                vm_display_idd_set_display_count(g_idd_displays[idx], asb_vm_display_count(asb_vm_get(idx)));
+            } else if (inst && inst->running && count > previous) {
+                /* No display open: open it, and it plugs in the new count. */
+                do_connect_vm(idx);
+            }
             send_vm_list();
         }
     } else if (wcscmp(action, L"sshConnect") == 0) {
