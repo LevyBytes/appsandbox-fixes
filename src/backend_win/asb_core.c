@@ -4142,6 +4142,9 @@ ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count)
         count = 0;
     }
     config_unlock();
+    /* The save announced the new count before writing it: announce the
+       restored one too. */
+    if (FAILED(hr)) asb_events_changed();
     if (hr == S_OK && count)
         asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
     return hr;

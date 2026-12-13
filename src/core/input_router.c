@@ -139,6 +139,11 @@ void asb_input_router_disconnect(AsbInputRouter *r)
     if (r->working) r->paused=1;
 }
 
+int asb_input_router_release(AsbInputRouter *r)
+{
+    return release(r);
+}
+
 uint32_t asb_input_router_flags(const AsbInputRouter *r)
 {
     uint32_t have=r->owner==ASB_CONTROL_AGENT && !r->transition;

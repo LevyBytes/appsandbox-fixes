@@ -40,6 +40,7 @@ typedef struct {
     InputPacket last_move;  /* that position, tried again before a click */
     UINT target;            /* 1 + the display of the last placed position, 0 for none */
     BOOL withheld;          /* a press or wheel turn was held back since the last query */
+    BOOL moved_relative;    /* relative movement came after the last placed position */
 } DisplayMap;
 
 static void desktop_layout(RECT *desktop, int *monitors)
@@ -254,6 +255,7 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
         input_log("SendInput(MOUSE_MOVE) failed: %lu", GetLastError());
     map->pointer_unplaced = result == 0;
     map->target = result ? target : 0;
+    if (result) map->moved_relative = FALSE;
     return result != 0;
 }
 
@@ -270,11 +272,15 @@ static BOOL pointer_on_target(DisplayMap *map)
 
 /* Before a press or the wheel: when the last position could not be placed
    (its display was missing), or the pointer is no longer on that position's
-   display, try it again; TRUE once the pointer is placed there. */
+   display, try it again; TRUE once the pointer is placed there. After
+   relative movement (game mode, or movement pushed past the picture's edge)
+   there is no position to place again: a pointer that left the display
+   holds the press back. */
 static BOOL pointer_placed(UINT mouse_version, DisplayMap *map)
 {
     InputPacket retry;
     if (!map->pointer_unplaced && pointer_on_target(map)) return TRUE;
+    if (map->moved_relative) return FALSE;
     if (map->last_move.magic != INPUT_MAGIC) return FALSE;
     retry = map->last_move;
     return inject_move(&retry, mouse_version, map) && pointer_on_target(map);
@@ -521,6 +527,7 @@ static void handle_conn(AsbConn *c)
                 (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) {
                 displays.pointer_unplaced = FALSE;
                 displays.target = 0;
+                displays.moved_relative = FALSE;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
             } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) && displays.withheld) {
                 /* A barrier: tell its sender a press it sent was held back. */
@@ -538,10 +545,11 @@ static void handle_conn(AsbConn *c)
             mouse_version = reply.param1;
         } else if (pkt.type == INPUT_MOUSE_RELATIVE) {
             if (mouse_version >= INPUT_MOUSE_VERSION && pkt.param3 == 0) {
-                /* The guest moves its pointer from here on: no position is
-                   held for the next press. */
+                /* The pointer moves from where it is: no position is held
+                   for the next press, but the press is still checked against
+                   the display of the last position. */
                 displays.pointer_unplaced = FALSE;
-                displays.target = 0;
+                displays.moved_relative = TRUE;
                 inject_relative_mouse(&pkt);
             }
         } else if (pkt.type == INPUT_MOUSE_POSITION_QUERY) {

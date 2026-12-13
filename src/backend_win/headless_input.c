@@ -315,7 +315,10 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
         SleepConditionVariableSRW(&s->changed,&s->lock,50,0);
     if (!error) error=s->router.cancelled?ERROR_CANCELLED:s->router.generation!=lease?ERROR_ACCESS_DENIED:
         s->barrier_done!=id?ERROR_TIMEOUT:
-        s->barrier_withheld?ERROR_RETRY:0;  /* the guest held back a press: not delivered */
+        s->barrier_withheld?ASB_WITHHELD:0;  /* the guest held back a press: not delivered */
+    /* The batch stops here: keys and buttons it held are released, not left
+       down for whatever input comes next. */
+    if (error==ASB_WITHHELD) asb_input_router_release(&s->router);
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

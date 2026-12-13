@@ -743,7 +743,8 @@ static BOOL CALLBACK find_viewer(HWND hwnd,LPARAM parameter)
     size_t length=wcslen(p->name);
     if (!wcscmp(cls,L"AppSandboxIddDisplay") && !wcsncmp(text,p->name,length) &&
         (!wcsncmp(text+length,L" Display ",9) || !wcscmp(text+length,L" - IDD Display"))) {
-        p->open=TRUE;p->focused=GetForegroundWindow()==hwnd;
+        /* A VM can have several display windows: any one in front counts. */
+        p->open=TRUE;p->focused=p->focused || GetForegroundWindow()==hwnd;
     }
     return TRUE;
 }

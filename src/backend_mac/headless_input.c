@@ -20,7 +20,7 @@ struct AsbMacInput {
     AsbInputRouter router;
     AsbMacInputStatus labels;
     int fd,viewer,claiming,retired,connected;
-    uint32_t keyboard,mouse,barrier_done;
+    uint32_t keyboard,mouse,barrier_done,barrier_withheld;
 };
 
 static pthread_mutex_t registry_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -108,7 +108,10 @@ static void *input_worker(void *context)
             if (response.magic!=INPUT_MAGIC) break;
             pthread_mutex_lock(&s->lock);
             asb_input_router_reply(&s->router,&response);
-            if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) s->barrier_done=response.param2;
+            if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) {
+                s->barrier_withheld=response.param3&INPUT_MOUSE_REPLY_WITHHELD;
+                s->barrier_done=response.param2;
+            }
             else if (s->viewer>=0 && send(s->viewer,&response,sizeof(response),0)!=(ssize_t)sizeof(response))
                 shutdown(s->viewer,SHUT_RDWR);
             pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
@@ -238,7 +241,10 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
     }
     uint64_t deadline=asb_mac_milliseconds()+timeout;
     while (!error && s->barrier_done!=id && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
-    if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:s->barrier_done==id?0:ASB_TIMEOUT;
+    if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:
+        s->barrier_done!=id?ASB_TIMEOUT:s->barrier_withheld?ASB_WITHHELD:0;
+    /* A press the guest held back stops the batch: release what it held. */
+    if (error==ASB_WITHHELD) asb_input_router_release(&s->router);
     pthread_mutex_unlock(&s->lock);return error;
 }
 

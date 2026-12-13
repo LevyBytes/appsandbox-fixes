@@ -19,4 +19,6 @@ uint32_t asb_input_router_send(AsbInputRouter *router,int agent,uint32_t generat
 void asb_input_router_observe(AsbInputRouter *router,int agent,const InputPacket *packet);
 void asb_input_router_reply(AsbInputRouter *router,const InputPacket *packet);
 void asb_input_router_disconnect(AsbInputRouter *router);
+/* Releases every key and button the router saw held; 0 when a release could not be sent. */
+int asb_input_router_release(AsbInputRouter *router);
 uint32_t asb_input_router_flags(const AsbInputRouter *router);

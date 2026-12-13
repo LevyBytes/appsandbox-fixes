@@ -463,8 +463,9 @@ or `virtual_device_dispatched` for native macOS. It reports input dispatch,
 not completion of the guest application's response; inspect a screenshot or
 the guest's output to verify the result. On `409 input_withheld`, the Windows
 guest input helper could not place the pointer and did not deliver an action's
-press or scroll, and the batch stopped after that action; take a new
-screenshot before trying again.
+press or scroll, and the batch stopped after that action; actions before it
+ran. Take a new screenshot, then send only the remaining actions, starting
+with a `click` or a `move` at fresh coordinates from that screenshot.
 
 ## SSH and key deployment
 

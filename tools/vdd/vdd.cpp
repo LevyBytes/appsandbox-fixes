@@ -1854,8 +1854,11 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     AcquireSRWLockExclusive(&ctx->swapLock);
     IDDCX_MONITOR monitor = ctx->hMonitor;
     if (ctx->swapChanging || wanted == (monitor != NULL)) {
+        BOOL deferred = ctx->swapChanging && wanted != (monitor != NULL);
         if (!wanted) ctx->plugRetrying = FALSE;
         ReleaseSRWLockExclusive(&ctx->swapLock);
+        /* A swap chain change is under way: try again after it. */
+        if (deferred && ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
         return !wanted;
     }
     if (!wanted) {
@@ -2065,9 +2068,14 @@ static VOID VddRecoveryTimerCallback(WDFTIMER Timer)
     if (InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0)) return;
     if (!TryAcquireSRWLockExclusive(&ctx->displayWorkLock)) return;
     AcquireSRWLockExclusive(&ctx->swapLock);
+    /* An extra display that is plugged when it should not be, or the
+       reverse: its plug or unplug was put off and is tried again. */
+    BOOL mismatch = ctx->index &&
+        ((InterlockedCompareExchange(&ctx->plugged, 0, 0) != 0) != (ctx->hMonitor != NULL));
     if (ctx->swapChanging) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
         ReleaseSRWLockExclusive(&ctx->displayWorkLock);
+        if (mismatch) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_SEC(2));
         return;
     }
     VDD_SWAP_PROC* proc = ctx->pSwapProc;
@@ -2075,7 +2083,7 @@ static VOID VddRecoveryTimerCallback(WDFTIMER Timer)
         !InterlockedCompareExchange(&proc->gpuIoFailed, 0, 0) &&
         proc->pDevice->GetDeviceRemovedReason() == S_OK;
     InterlockedExchange(&ctx->reconfiguring, 0);
-    BOOL update = !ctx->hMonitor || !proc || (!ready && ctx->gpuModes);
+    BOOL update = mismatch || !ctx->hMonitor || !proc || (!ready && ctx->gpuModes);
     AcquireSRWLockExclusive(&ctx->displayLock);
     if (update) ctx->gpuModeSession = 0;
     update = update || ctx->displayRequest.type != 0;
@@ -2652,10 +2660,11 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         return;
     }
     VddLog("Control: plug display %u at %ux%u@%u", index, packet->width, packet->height, refresh);
-    if (!display->hDisplayWork) {
-        /* Its work item could not be created: nothing would plug it in, so
-           the request is refused rather than kept. */
-        VddLog("Control: display %u has no work item, plug refused", index);
+    if (!display->hDisplayWork || !display->hRecoveryTimer) {
+        /* Its work item or recovery timer could not be created: nothing
+           would plug it in, or try again after a failure, so the request is
+           refused rather than kept. */
+        VddLog("Control: display %u has no work item or timer, plug refused", index);
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
