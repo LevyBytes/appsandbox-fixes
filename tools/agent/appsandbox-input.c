@@ -41,6 +41,7 @@ typedef struct {
     UINT target;            /* 1 + the display of the last placed position, 0 for none */
     BOOL withheld;          /* a press or wheel turn was held back since the last query */
     BOOL moved_relative;    /* relative movement came after the last placed position */
+    UINT buttons;           /* buttons this connection pressed and has not released */
 } DisplayMap;
 
 static void desktop_layout(RECT *desktop, int *monitors)
@@ -197,6 +198,17 @@ static void switch_to_input_desktop(void)
 
 /* Moves the pointer to an absolute position. Returns TRUE when it was placed;
    FALSE leaves clicks held back (pointer_unplaced) until a position is. */
+/* Windows maps an absolute coordinate to pixel coordinate * size / 65536.
+   The middle of the coordinates that map to the pixel lands on it, where a
+   value scaled by 65535 / (size - 1) can land on the pixel before it. */
+static LONG absolute_coordinate(UINT32 pixel, UINT32 size)
+{
+    UINT64 first = ((UINT64)pixel * 65536 + size - 1) / size;
+    UINT64 last = (((UINT64)pixel + 1) * 65536 + size - 1) / size - 1;
+    UINT64 value = (first + last) / 2;
+    return (LONG)(value > INPUT_MOUSE_ABSOLUTE_MAX ? INPUT_MOUSE_ABSOLUTE_MAX : value);
+}
+
 static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *map)
 {
     INPUT inp;
@@ -227,8 +239,8 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
                 map->moved_relative = FALSE;
                 return FALSE;
             }
-            inp.mi.dx = (LONG)((UINT64)(UINT32)(x - vx) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vw - 1));
-            inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
+            inp.mi.dx = absolute_coordinate((UINT32)(x - vx), (UINT32)vw);
+            inp.mi.dy = absolute_coordinate((UINT32)(y - vy), (UINT32)vh);
             inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
             target = display + 1;
         } else if (display || mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) {
@@ -253,8 +265,8 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
         map->last_move = *pkt;
         if (screen_w <= 1) screen_w = 1920;
         if (screen_h <= 1) screen_h = 1080;
-        inp.mi.dx = (LONG)((UINT64)pkt->param1 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_w - 1));
-        inp.mi.dy = (LONG)((UINT64)pkt->param2 * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(screen_h - 1));
+        inp.mi.dx = absolute_coordinate(pkt->param1 < (UINT32)screen_w ? pkt->param1 : (UINT32)screen_w - 1, (UINT32)screen_w);
+        inp.mi.dy = absolute_coordinate(pkt->param2 < (UINT32)screen_h ? pkt->param2 : (UINT32)screen_h - 1, (UINT32)screen_h);
     } else {
         return FALSE;
     }
@@ -328,6 +340,8 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         if (result == 0)
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
                        pkt->param1, pkt->param2, GetLastError());
+        else if (pkt->param2) map->buttons |= 1u << pkt->param1;
+        else map->buttons &= ~(1u << pkt->param1);
         break;
     }
     case INPUT_MOUSE_WHEEL: {
@@ -466,6 +480,26 @@ static void release_physical_keys(PhysicalKeyState *keys)
     }
 }
 
+/* Releases the buttons a connection pressed, when it ends: its host can no
+   longer send their releases, and a newer connection's are not its own. */
+static void release_mouse_buttons(DisplayMap *map)
+{
+    static const DWORD up[3] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
+    UINT button;
+
+    switch_to_input_desktop();
+    for (button = 0; button < 3; button++) {
+        INPUT inp;
+        if (!(map->buttons & (1u << button))) continue;
+        ZeroMemory(&inp, sizeof(inp));
+        inp.type = INPUT_MOUSE;
+        inp.mi.dwFlags = up[button];
+        if (SendInput(1, &inp, sizeof(inp)) == 0)
+            input_log("SendInput(button release) failed: %lu", GetLastError());
+    }
+    map->buttons = 0;
+}
+
 /* ---- Receive exactly len bytes (transport may deliver partial reads) ---- */
 
 static int recv_full(AsbConn *c, void *buf, int len)
@@ -602,6 +636,7 @@ static void handle_conn(AsbConn *c)
         }
     }
     release_physical_keys(&keys);
+    release_mouse_buttons(&displays);
 }
 
 /* ---- Main: listen on the input channel, accept connections ---- */

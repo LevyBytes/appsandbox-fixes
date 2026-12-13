@@ -1334,11 +1334,12 @@ function makeDisplayCell(vm, bld) {
     td.title = unsupported
         ? 'This VM\'s display driver or input helper cannot add displays. Update the VM\'s driver and helpers, then restart the VM.'
         : max > 1 ? 'Displays this VM shows (up to ' + max + ')' : 'This VM shows one display';
-    bld = bld || unsupported;
+    /* With live display control unsupported the saved count can still be
+       lowered; only adding waits for an updated guest. */
     td.appendChild(button('remove-display', 'Remove Display', '\u2212', !bld && count > 1, count - 1,
-        'Remove a display (unplugs the last one added)'));
+        'Remove a display (unplugs the highest-numbered display)'));
     td.appendChild(shown);
-    td.appendChild(button('add-display', 'Add Display', '+', !bld && max > 1 && count < max, count + 1,
+    td.appendChild(button('add-display', 'Add Display', '+', !bld && !unsupported && max > 1 && count < max, count + 1,
         'Add a display (plugs in another monitor; each opens in its own window)'));
     return td;
 }

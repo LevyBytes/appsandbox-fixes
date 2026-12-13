@@ -762,7 +762,9 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
             if (RegisterRawInputDevices(&mouse, 1, sizeof(mouse)))
                 g_mouse_capture_hwnd = d->hwnd;
         }
-        idd_clip_mouse(d);
+        /* Clipped only while this window owns the capture, so the release
+           that clears the owner also frees the pointer. */
+        if (g_mouse_capture_hwnd == d->hwnd) idd_clip_mouse(d);
     } else if (g_mouse_capture_hwnd == d->hwnd) {
         RAWINPUTDEVICE mouse = { 0x01, 0x02, RIDEV_REMOVE, NULL };
         RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
@@ -3012,7 +3014,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
     recv_buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, recv_capacity);
     if (!recv_buf) {
         ui_log(L"IDD recv: failed to allocate receive buffer");
-        return 1;
+        goto startup_failed;
     }
 
     /* Tell the agent to respawn input helper in console session */
@@ -3026,6 +3028,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
     if (!input_thread) {
         ui_log(L"IDD: Failed to create input thread.");
         HeapFree(GetProcessHeap(), 0, recv_buf);
+startup_failed:
         WSACleanup();
         if (d->display_index) {
             /* Not a user close, which would unplug the display: display 1
@@ -3646,6 +3649,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         ULONGLONG sent_at = 0, hello_at;
         BOOL ok, answered = FALSE;
         LONG helper = 0;
+        BOOL older = FALSE;  /* a helper is connected that cannot place the pointer by display */
         GUID svc;
         hcs_service_guid(d->os_type, ASB_CH_DISPLAY_CONTROL, &svc);
         s = connect_to_hv_service(&d->runtime_id, &svc, 3000);
@@ -3683,13 +3687,14 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                by display (mouse version 3): with an older one, display 1's
                clicks could reach another monitor made primary. Plugs wait
                until a helper is connected, and an older one marks the
-               displays unsupported. */
+               displays unsupported: one that answered no mouse query too
+               (version 0 on a live connection). */
             AcquireSRWLockShared(&d->input_lock);
             helper = d->mouse_version;
+            older = d->input_socket != INVALID_SOCKET && helper < INPUT_MOUSE_DISPLAY_VERSION;
             ReleaseSRWLockShared(&d->input_lock);
             if (answered)
-                idd_set_displays_state(d, helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION ?
-                                       IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
+                idd_set_displays_state(d, older ? IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
             {
                 /* Compared with what the guest is asked to have, not only
                    what it shows: a plug it is still retrying is cancelled,
@@ -3714,7 +3719,6 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                     /* An older input helper connected after the displays
                        were added: they are unplugged until a helper that
                        places by display returns; the count stays saved. */
-                    BOOL older = helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION;
                     UINT type = (wanted & bit) && !older ?
                         ((intent & bit) || helper < INPUT_MOUSE_DISPLAY_VERSION || !mode ? 0 : DISPLAY_CONTROL_PLUG) :
                         (((intent | plugged) & bit) ? DISPLAY_CONTROL_UNPLUG : 0);
@@ -3750,8 +3754,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 /* The guest's driver answered: it can add displays. */
                 answered = TRUE;
                 failures = 0;
-                idd_set_displays_state(d, helper >= INPUT_MOUSE_VERSION && helper < INPUT_MOUSE_DISPLAY_VERSION ?
-                                       IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
+                idd_set_displays_state(d, older ? IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 /* Kept until a STATE shows none present, none the guest is
@@ -4697,8 +4700,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX) {
             LONG bit = (LONG)(1u << wp);
             BOOL current = d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp;
-            BOOL recorded = ((InterlockedAnd(&d->user_closed, ~bit) |
-                              InterlockedAnd(&d->closed_before, ~bit)) & bit) != 0;
+            BOOL recorded;
+            /* Under the lock that moves a close from one mask to the other,
+               so the close is found in one of them. */
+            AcquireSRWLockExclusive(&d->request_lock);
+            recorded = ((InterlockedAnd(&d->user_closed, ~bit) |
+                         InterlockedAnd(&d->closed_before, ~bit)) & bit) != 0;
+            ReleaseSRWLockExclusive(&d->request_lock);
             /* A count request applied after this close already took it
                into account: the window goes, the count stays. */
             BOOL applied = (d->closes_applied & bit) != 0;
@@ -4762,8 +4770,22 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_IDD_INPUT_READY:
         if (d && !d->stop) {
             /* A new input connection knows no position for this window: it
-               is engaged again by a click, which sends one. */
-            if (wp) idd_disengage(d);
+               is engaged again by a click, which sends one. An engagement
+               already made on that connection, in its control generation,
+               is kept, so a drag started there goes on. */
+            if (wp && d->engaged) {
+                BOOL current = FALSE;
+                AcquireSRWLockExclusive(&d->input_lock);
+                if (d->input) {
+                    AsbInputStatus status;
+                    asb_input_status(d->input, &status);
+                    current = status.connection != INVALID_SOCKET &&
+                              status.connection == d->engaged_socket &&
+                              status.generation == d->engaged_generation;
+                }
+                ReleaseSRWLockExclusive(&d->input_lock);
+                if (!current) idd_disengage(d);
+            }
             idd_cancel_mouse_sync(d);
             idd_update_kbd_hook(d);
             idd_update_relative_mouse(d);

@@ -465,16 +465,20 @@ the guest's output to verify the result. On `409 input_withheld`, the Windows
 guest input helper could not place the pointer and did not deliver an action's
 press or scroll, and the batch stopped after that action; actions before it
 ran. The response also carries `handledActions`, the number of actions that
-ran before the one that stopped, which is that action's index. Take
-a new screenshot, then send only the remaining actions, starting with a
-`click` or a `move` at fresh coordinates from that screenshot. When earlier
+ran before the one that stopped, which is that action's index. The keys and
+buttons the batch held are released when it stops, so a `key` held down by an
+earlier action is up again. Take a new screenshot, then send only the
+remaining actions, starting with a `click` or a `move` at fresh coordinates
+from that screenshot; first press again any key or button the remaining
+actions expect held, and do not repeat completed clicks or text. When earlier
 effects cannot be told apart in a screenshot, send one action per request.
-An older Windows guest input helper also answers every mouse action
-`409 input_withheld` while the guest has extra displays; update the guest's
-input helper to send mouse input there. When the message says some held keys
-or buttons could not be released yet, their releases are sent to the guest
-before any further input. The guest's input helper does not report whether
-Windows accepted them.
+An older Windows guest input helper also answers every mouse move, press and
+scroll `409 input_withheld` while the guest has extra displays; update the
+guest's input helper to send mouse input there. When the message says some
+releases could not be sent yet, they are sent before any further input, or
+the guest's input helper releases the keys and buttons it injected when that
+connection ends. The guest's input helper does not report whether Windows
+accepted them.
 
 ## SSH and key deployment
 

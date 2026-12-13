@@ -276,9 +276,11 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
     DWORD error=s->retired?ERROR_NOT_READY:0;
     /* With more than one display, an agent's mouse input needs a helper that
        places it by display (mouse version 3); an older one would put a
-       click meant for display 1 on whichever monitor is primary. */
+       click meant for display 1 on whichever monitor is primary. A button
+       release still goes: it ends a press already delivered, wherever it
+       landed, so that click is not reported as withheld. */
     if (!error && agent && s->several && s->mouse<INPUT_MOUSE_DISPLAY_VERSION &&
-        (p->type==INPUT_MOUSE_MOVE || p->type==INPUT_MOUSE_BUTTON || p->type==INPUT_MOUSE_WHEEL)) {
+        (p->type==INPUT_MOUSE_MOVE || (p->type==INPUT_MOUSE_BUTTON && p->param2) || p->type==INPUT_MOUSE_WHEEL)) {
         /* Only a batch that still has control releases what is held: after
            the user takes control back, the held keys are the user's. */
         error=s->router.cancelled?ERROR_CANCELLED:

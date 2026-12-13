@@ -1882,8 +1882,14 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
         return TRUE;
     }
+    /* Present from here: an UNPLUG that cancels the plug meanwhile does not
+       make the monitor being attached look absent. */
+    ctx->arriving = TRUE;
     ReleaseSRWLockExclusive(&ctx->swapLock);
     NTSTATUS status = VddCreateMonitor(ctx, ctx->plugWidth, ctx->plugHeight, FALSE, ctx->plugRefresh);
+    AcquireSRWLockExclusive(&ctx->swapLock);
+    ctx->arriving = FALSE;
+    ReleaseSRWLockExclusive(&ctx->swapLock);
     VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
            ctx->plugWidth, ctx->plugHeight, ctx->plugRefresh, status);
     if (!NT_SUCCESS(status)) {
@@ -2072,7 +2078,12 @@ static VOID VddRecoveryTimerCallback(WDFTIMER Timer)
     VDD_DISPLAY* ctx = timerCtx->pContext;
 
     if (InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0)) return;
-    if (!TryAcquireSRWLockExclusive(&ctx->displayWorkLock)) return;
+    if (!TryAcquireSRWLockExclusive(&ctx->displayWorkLock)) {
+        /* The display work is running (perhaps the failed plug that armed
+           this timer): an extra display's retry comes again later. */
+        if (ctx->index) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_SEC(2));
+        return;
+    }
     AcquireSRWLockExclusive(&ctx->swapLock);
     /* An extra display that is plugged when it should not be, or the
        reverse: its plug or unplug was put off and is tried again. */
@@ -2575,8 +2586,9 @@ static UINT VddPluggedMask(VDD_DEVICE_CONTEXT* device)
     for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
         VDD_DISPLAY* display = &device->display[i];
         AcquireSRWLockShared(&display->swapLock);
-        /* A departure under way is not an absence yet. */
-        if (display->hMonitor || display->departing) mask |= 1u << i;
+        /* A departure under way is not an absence yet, and an arrival under
+           way is a presence already. */
+        if (display->hMonitor || display->departing || display->arriving) mask |= 1u << i;
         ReleaseSRWLockShared(&display->swapLock);
     }
     return mask;
