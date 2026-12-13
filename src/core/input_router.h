@@ -8,6 +8,7 @@ typedef int (*AsbInputEmit)(void *context,const InputPacket *packet);
 typedef struct {
     uint32_t generation,work_id,cancelled_work,owner,working,paused,cancelled;
     uint32_t cursor_x,cursor_y,buttons,transition,transition_id,sequence;
+    uint32_t unreleased;  /* a release could not all be sent: tried again before the next input */
     uint8_t scan[2][256],vk[2][256],legacy[256];
     AsbInputEmit emit;
     void *context;

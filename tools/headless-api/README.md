@@ -472,7 +472,8 @@ effects cannot be told apart in a screenshot, send one action per request.
 An older Windows guest input helper also answers every mouse action
 `409 input_withheld` while the guest has extra displays; update the guest's
 input helper to send mouse input there. When the message says some held keys
-or buttons could not be released yet, they are released with the next input.
+or buttons could not be released yet, they are released before any further
+input is sent.
 
 ## SSH and key deployment
 

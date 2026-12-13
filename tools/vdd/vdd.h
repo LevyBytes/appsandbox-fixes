@@ -294,6 +294,7 @@ typedef struct _VDD_DISPLAY {
     UINT                plugRefresh;
     BOOL                plugRetrying;       /* a plug failed and is being retried; only its first failure is reported */
     IDDCX_MONITOR       hMonitor;
+    BOOL                departing;          /* under swapLock: its monitor's departure is under way; still present */
     VDD_SWAP_PROC*      pSwapProc;          /* Active swap chain processor */
 
     /* Cached D3D11 device — persists across swap chain transitions.

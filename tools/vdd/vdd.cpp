@@ -1865,19 +1865,20 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         VDD_SWAP_PROC* proc = ctx->pSwapProc;
         ctx->hMonitor = NULL;
         ctx->pSwapProc = NULL;
+        ctx->departing = TRUE;
         ReleaseSRWLockExclusive(&ctx->swapLock);
         if (ctx->hRecoveryTimer) WdfTimerStop(ctx->hRecoveryTimer, FALSE);
         VddDestroySwapProc(proc);
         NTSTATUS status = IddCxMonitorDeparture(monitor);
         VddLog("Display %u: unplugged (departure 0x%08X)", ctx->index, status);
-        if (!NT_SUCCESS(status)) {
-            /* Windows still has the monitor: keep its handle, so the state
-               the host sees says so, and try the departure again. */
-            AcquireSRWLockExclusive(&ctx->swapLock);
-            if (!ctx->hMonitor) ctx->hMonitor = monitor;
-            ReleaseSRWLockExclusive(&ctx->swapLock);
-            if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
-        }
+        /* Windows still has the monitor: keep its handle, so the state the
+           host sees says so, and try the departure again. */
+        AcquireSRWLockExclusive(&ctx->swapLock);
+        if (!NT_SUCCESS(status) && !ctx->hMonitor) ctx->hMonitor = monitor;
+        ctx->departing = FALSE;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        if (!NT_SUCCESS(status) && ctx->hRecoveryTimer)
+            WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
         VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
         return TRUE;
     }
@@ -1979,6 +1980,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         InterlockedExchange(&ctx->reconfiguring, 1);
         ctx->hMonitor = NULL;
         ctx->pSwapProc = NULL;
+        ctx->departing = TRUE;  /* replaced, not removed: still present */
     }
     ReleaseSRWLockExclusive(&ctx->swapLock);
     if (recreate) {
@@ -1988,6 +1990,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         if (!NT_SUCCESS(status)) {
             AcquireSRWLockExclusive(&ctx->swapLock);
             ctx->hMonitor = monitor;
+            ctx->departing = FALSE;
             InterlockedExchange(&ctx->reconfiguring, 0);
             ReleaseSRWLockExclusive(&ctx->swapLock);
             VddLog("Display: monitor departure failed 0x%08X", status);
@@ -2002,6 +2005,9 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
                 available && (!memory || directRefresh) ? previous.refresh : 60,
                 memory && hdr && previousHdr, directRefresh && previousDirectRefresh);
         }
+        AcquireSRWLockExclusive(&ctx->swapLock);
+        ctx->departing = FALSE;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
         if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(NT_SUCCESS(status) ? 5 : 2));
     } else if (modesChanged) {
@@ -2569,7 +2575,8 @@ static UINT VddPluggedMask(VDD_DEVICE_CONTEXT* device)
     for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
         VDD_DISPLAY* display = &device->display[i];
         AcquireSRWLockShared(&display->swapLock);
-        if (display->hMonitor) mask |= 1u << i;
+        /* A departure under way is not an absence yet. */
+        if (display->hMonitor || display->departing) mask |= 1u << i;
         ReleaseSRWLockShared(&display->swapLock);
     }
     return mask;

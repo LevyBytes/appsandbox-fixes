@@ -105,6 +105,11 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
     if (p->type==INPUT_MOUSE_POSITION_QUERY) return emit(r,p->type,p->param1,p->param2,p->param3)?0:29;
     if (agent && r->cancelled) return 1223;
     if (r->transition || (agent?(r->owner!=ASB_CONTROL_AGENT || lease!=r->generation || !r->working):r->owner==ASB_CONTROL_AGENT)) return 5;
+    /* Keys and buttons a failed release left down go up before new input. */
+    if (r->unreleased) {
+        if (!release(r)) return 29;
+        r->unreleased=0;
+    }
     if (!emit(r,p->type,p->param1,p->param2,p->param3)) return 29;
     asb_input_router_observe(r,agent,p);
     return 0;
@@ -144,14 +149,15 @@ void asb_input_router_disconnect(AsbInputRouter *r)
     memset(r->scan,0,sizeof(r->scan));
     memset(r->vk,0,sizeof(r->vk));
     memset(r->legacy,0,sizeof(r->legacy));
-    r->buttons=r->transition=0;
+    r->buttons=r->transition=r->unreleased=0;
     r->owner=ASB_CONTROL_USER;
     if (r->working) r->paused=1;
 }
 
 int asb_input_router_release(AsbInputRouter *r)
 {
-    return release(r);
+    r->unreleased=!release(r);
+    return !r->unreleased;
 }
 
 uint32_t asb_input_router_flags(const AsbInputRouter *r)

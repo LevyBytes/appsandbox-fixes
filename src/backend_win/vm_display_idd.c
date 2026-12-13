@@ -304,6 +304,7 @@ struct VmDisplayIdd {
     volatile SOCKET input_socket;   /* input socket for keyboard/mouse forwarding */
     SOCKET          engaged_socket; /* under input_lock: the input connection this window engaged on */
     UINT32          engaged_generation; /* under input_lock: the control generation it engaged in */
+    UINT            engaged_mouse;  /* under input_lock: that connection's mouse version */
     SRWLOCK        input_lock;
     volatile LONG  keyboard_version;
     volatile LONG  mouse_version;
@@ -380,6 +381,8 @@ struct VmDisplayIdd {
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
     volatile LONG  closed_before;         /* display 1: such closes made before the pending count request */
     volatile LONG  extras_seen;           /* display 1: the guest had an extra display at its last STATE; kept across disconnects */
+    BOOL           extras_known;          /* display 1, under input_lock: a STATE has set extras_seen */
+    LONG           closes_applied;        /* display 1's window thread: closes a count request has applied, notification still to come */
     volatile LONG  displays_state;        /* IDD_DISPLAYS_UNKNOWN, _OK or _UNSUPPORTED */
     volatile LONG  requested_count;       /* count asked for by the VM list, not yet applied; 0 = none */
     SRWLOCK        request_lock;          /* orders requested_count's hand over with the close-time save */
@@ -637,7 +640,7 @@ static DWORD send_input_error_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT3
     /* With more than one display, mouse input goes only to a guest that can
        place the pointer on a display (mouse version 3); otherwise a click
        would land wherever the pointer is, on another display. */
-    if (mouse && d->mouse_version<INPUT_MOUSE_DISPLAY_VERSION &&
+    if (mouse && d->engaged_mouse<INPUT_MOUSE_DISPLAY_VERSION &&
         (d->display_index || InterlockedCompareExchange(&d->extras_seen,0,0)))
         return ERROR_NOT_SUPPORTED;
     InputPacket packet={INPUT_MAGIC,type,p1,p2,p3};
@@ -1206,6 +1209,7 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
         if (d->input) asb_input_status(d->input, &status);
         d->engaged_socket = d->input ? status.connection : INVALID_SOCKET;
         d->engaged_generation = status.generation;
+        d->engaged_mouse = status.mouse_version;
     }
     ReleaseSRWLockExclusive(&d->input_lock);
     d->engaged = TRUE;
@@ -1213,7 +1217,7 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
     idd_update_relative_mouse(d);
     /* With more than one display the guest's pointer may be on another one,
        so even in relative mode the position names this window's display. */
-    BOOL several = d->display_index ||
+    BOOL several = d->display_index || InterlockedCompareExchange(&d->extras_seen, 0, 0) ||
                    (InterlockedCompareExchange(&d->plugged_mask, 0, 0) & ~1L) != 0;
     if ((!d->relative_mouse || several) && !d->mouse_sync_pending &&
         !send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp),
@@ -1424,8 +1428,12 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
     asb_input_viewer(input,TRUE);
     AcquireSRWLockExclusive(&d->input_lock);
     d->input=input;
-    if (!d->display_index && InterlockedCompareExchange(&d->extras_seen,0,0))
-        asb_input_set_several_displays(input,TRUE);
+    /* What the last STATE showed; before one, what the session kept from an
+       earlier window of this VM. */
+    if (!d->display_index) {
+        if (d->extras_known) asb_input_set_several_displays(input,InterlockedCompareExchange(&d->extras_seen,0,0)!=0);
+        else InterlockedExchange(&d->extras_seen,asb_input_several_displays(input)?1:0);
+    }
     ReleaseSRWLockExclusive(&d->input_lock);
     while (!d->stop) {
         AsbInputStatus status;
@@ -3721,11 +3729,11 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
                 /* Kept until a STATE shows none: a disconnect does not mean
                    the guest has removed its extra displays. */
-                if (InterlockedExchange(&d->extras_seen, (plugged & ~1L) != 0) != ((plugged & ~1L) != 0)) {
-                    AcquireSRWLockShared(&d->input_lock);
-                    if (d->input) asb_input_set_several_displays(d->input, (plugged & ~1L) != 0);
-                    ReleaseSRWLockShared(&d->input_lock);
-                }
+                AcquireSRWLockExclusive(&d->input_lock);
+                InterlockedExchange(&d->extras_seen, (plugged & ~1L) != 0);
+                d->extras_known = TRUE;
+                if (d->input) asb_input_set_several_displays(d->input, (plugged & ~1L) != 0);
+                ReleaseSRWLockExclusive(&d->input_lock);
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
                     PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
@@ -3863,9 +3871,17 @@ static BOOL idd_commit_wanted(VmDisplayIdd *d, LONG wanted)
    Adding takes the lowest free display, removing the highest one. */
 static void idd_apply_requested_count(VmDisplayIdd *d)
 {
-    UINT count = (UINT)InterlockedExchange(&d->requested_count, 0);
-    LONG wanted = InterlockedCompareExchange(&d->wanted_mask, 0, 0) | 1;
+    UINT count;
+    LONG before, wanted;
+    /* The count and the closes made before it, taken together: those closes
+       apply first, so their late notifications do not lower the new count. */
+    AcquireSRWLockExclusive(&d->request_lock);
+    count = (UINT)InterlockedExchange(&d->requested_count, 0);
+    before = count ? InterlockedExchange(&d->closed_before, 0) & ~1L : 0;
+    ReleaseSRWLockExclusive(&d->request_lock);
     if (!count) return;
+    d->closes_applied |= before;
+    wanted = (InterlockedCompareExchange(&d->wanted_mask, 0, 0) | 1) & ~before;
     if (count > ASB_DISPLAY_MAX) count = ASB_DISPLAY_MAX;
     for (UINT i = 1; i < ASB_DISPLAY_MAX && idd_mask_count(wanted) < count; ++i)
         wanted |= (LONG)(1u << i);
@@ -4659,6 +4675,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             BOOL current = d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp;
             BOOL recorded = ((InterlockedAnd(&d->user_closed, ~bit) |
                               InterlockedAnd(&d->closed_before, ~bit)) & bit) != 0;
+            /* A count request applied after this close already took it
+               into account: the window goes, the count stays. */
+            BOOL applied = (d->closes_applied & bit) != 0;
+            d->closes_applied &= ~bit;
             if (current) {
                 VmDisplayIdd *extra = d->extra[wp];
                 d->extra[wp] = NULL;
@@ -4667,7 +4687,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             /* The slot may have been cleared first (the control connection
                dropped); a late close from a window already replaced by a
                newer one is still ignored. */
-            if (current || (recorded && !d->extra[wp]))
+            if (applied) idd_reconcile_extras(d);
+            else if (current || (recorded && !d->extra[wp]))
                 idd_commit_wanted(d, InterlockedCompareExchange(&d->wanted_mask, 0, 0) & ~bit);
         }
         return 0;
