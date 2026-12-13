@@ -17,6 +17,7 @@ struct AsbInputSession {
     HANDLE thread,stop;
     UINT32 keyboard,mouse,barrier_done,barrier_withheld;
     BOOL several;   /* the guest has had more than one display (display 1's window says) */
+    ULONGLONG several_until;  /* when nonzero, `several` lapses at this tick */
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -275,6 +276,12 @@ ASB_API DWORD asb_input_control(AsbInputSession *s,UINT32 command,UINT32 work)
     return error;
 }
 
+/* Under the session lock: whether the guest may have extra displays. */
+static BOOL several_displays(const AsbInputSession *s)
+{
+    return s->several && (!s->several_until || GetTickCount64()<s->several_until);
+}
+
 ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const InputPacket *p)
 {
     if (!s) return ERROR_INVALID_HANDLE;
@@ -285,7 +292,7 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
        click meant for display 1 on whichever monitor is primary. A button
        release still goes: it ends a press already delivered, wherever it
        landed, so that click is not reported as withheld. */
-    if (!error && agent && s->several && s->mouse<INPUT_MOUSE_DISPLAY_VERSION &&
+    if (!error && agent && several_displays(s) && s->mouse<INPUT_MOUSE_DISPLAY_VERSION &&
         (p->type==INPUT_MOUSE_MOVE || (p->type==INPUT_MOUSE_BUTTON && p->param2) || p->type==INPUT_MOUSE_WHEEL)) {
         /* Only a batch that still has control releases what is held: after
            the user takes control back, the held keys are the user's. */
@@ -303,7 +310,18 @@ ASB_API void asb_input_set_several_displays(AsbInputSession *s,BOOL several)
 {
     if (!s) return;
     AcquireSRWLockExclusive(&s->lock);
-    s->several=several;
+    s->several=several;s->several_until=0;
+    ReleaseSRWLockExclusive(&s->lock);
+}
+
+/* Display 1 closed without seeing the extras gone: the guest removes them
+   itself once no host is connected, so the flag lapses after `ms` unless a
+   window sets it again first. */
+ASB_API void asb_input_expire_several_displays(AsbInputSession *s,DWORD ms)
+{
+    if (!s) return;
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->several && !s->several_until) s->several_until=GetTickCount64()+ms;
     ReleaseSRWLockExclusive(&s->lock);
 }
 
@@ -312,7 +330,7 @@ ASB_API BOOL asb_input_several_displays(AsbInputSession *s)
     BOOL several=FALSE;
     if (!s) return FALSE;
     AcquireSRWLockShared(&s->lock);
-    several=s->several;
+    several=several_displays(s);
     ReleaseSRWLockShared(&s->lock);
     return several;
 }

@@ -312,6 +312,7 @@ struct VmDisplayIdd {
     BOOL           relative_mouse;
     volatile BOOL  input_sizing;
     UINT           mouse_buttons;
+    UINT           stranded_buttons;  /* window thread: releases no connection could carry yet */
     BOOL           raw_absolute_valid;
     HANDLE         raw_absolute_device;
     POINT          raw_absolute_position;
@@ -382,6 +383,7 @@ struct VmDisplayIdd {
     volatile LONG  closed_before;         /* display 1: such closes made before the pending count request */
     volatile LONG  extras_seen;           /* display 1: the guest had an extra display at its last STATE; kept across disconnects */
     BOOL           extras_known;          /* display 1, under input_lock: a STATE has set extras_seen */
+    BOOL           extras_settled;        /* display 1's control thread, closing: the session's flag was cleared or set to lapse */
     LONG           closes_applied;        /* display 1's window thread: closes a count request has applied, notification still to come */
     volatile LONG  displays_state;        /* IDD_DISPLAYS_UNKNOWN, _OK or _UNSUPPORTED */
     volatile LONG  requested_count;       /* count asked for by the VM list, not yet applied; 0 = none */
@@ -816,8 +818,17 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
 static void idd_flush_mouse_buttons(VmDisplayIdd *d)
 {
     for (UINT button = INPUT_BTN_LEFT; button <= INPUT_BTN_MIDDLE; button++) {
-        if (d->mouse_buttons & (1u << button))
-            send_input(d, INPUT_MOUSE_BUTTON, button, 0, 0);
+        if (d->mouse_buttons & (1u << button)) {
+            DWORD error;
+            AcquireSRWLockExclusive(&d->input_lock);
+            error = send_input_error_locked(d, INPUT_MOUSE_BUTTON, button, 0, 0);
+            ReleaseSRWLockExclusive(&d->input_lock);
+            /* No connection could carry it: kept for the next one, since an
+               older guest helper does not release it when its connection
+               ends (WM_IDD_INPUT_READY). Refused while the agent has control,
+               it is not kept: that hand over released the buttons. */
+            if (error && error != ERROR_ACCESS_DENIED) d->stranded_buttons |= 1u << button;
+        }
     }
     d->mouse_buttons = 0;
     if (GetCapture() == d->render_hwnd) ReleaseCapture();
@@ -3637,44 +3648,61 @@ static void idd_set_extras(VmDisplayIdd *d, BOOL extras)
     ReleaseSRWLockExclusive(&d->input_lock);
 }
 
-/* Display 1 closing: reads the guest's STATE packets until one shows no extra
-   display present or asked for, or the time is up; then tells the VM's input
-   session, which outlives this window, that the extras are gone. */
-static void idd_await_extras_gone(VmDisplayIdd *d, SOCKET s, DWORD timeout_ms)
+/* Display 1 closing: reads the guest's packets, continuing a packet the
+   control loop had begun, until the RESULT of each closing UNPLUG (`awaited`)
+   has come and a STATE after them shows no extra display present or asked
+   for. A STATE taken before an UNPLUG was handled does not count. Then the
+   VM's input session, which outlives this window, learns the extras are
+   gone. Without that answer in time, the session's flag lapses after the
+   guest's own removal of extras once no host is connected has had time to
+   run (its driver waits 5 seconds). */
+static void idd_settle_extras(VmDisplayIdd *d, BOOL gone)
 {
-    DisplayControlPacket packet;
-    int have = 0;
+    AsbHeadlessTarget target = {0};
+    AsbInputSession *input;
+    if (d->extras_settled) return;
+    d->extras_settled = TRUE;
+    target.id = d->vm_id;
+    target.runtime = d->runtime_id;
+    wcscpy_s(target.name, ARRAYSIZE(target.name), d->vm_name);
+    wcscpy_s(target.os_type, ARRAYSIZE(target.os_type), d->os_type);
+    input = asb_input_session(&target);
+    if (gone) {
+        asb_input_set_several_displays(input, FALSE);
+        InterlockedExchange(&d->extras_seen, 0);
+    } else {
+        asb_input_expire_several_displays(input, 15000);
+    }
+    asb_input_release(input);
+}
+
+static void idd_await_extras_gone(VmDisplayIdd *d, SOCKET s, DisplayControlPacket *packet,
+                                  int *have, LONG awaited, DWORD timeout_ms)
+{
+    BOOL gone = FALSE;
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (GetTickCount64() < deadline) {
+    while (!gone && GetTickCount64() < deadline) {
         fd_set readable;
         struct timeval wait = {0, 100000};
         int n;
         FD_ZERO(&readable);
         FD_SET(s, &readable);
         n = select(0, &readable, NULL, NULL, &wait);
-        if (n == SOCKET_ERROR) return;
+        if (n == SOCKET_ERROR) break;
         if (!n) continue;
-        n = recv(s, (char *)&packet + have, (int)sizeof(packet) - have, 0);
-        if (n <= 0) return;
-        have += n;
-        if (have < (int)sizeof(packet)) continue;
-        have = 0;
-        if (packet.magic != DISPLAY_CONTROL_MAGIC) return;
-        if (packet.version != DISPLAY_CONTROL_VERSION || packet.type != DISPLAY_CONTROL_STATE) continue;
-        if (((packet.status | packet.width) & ((1u << ASB_DISPLAY_MAX) - 2u)) == 0) {
-            AsbHeadlessTarget target = {0};
-            AsbInputSession *input;
-            target.id = d->vm_id;
-            target.runtime = d->runtime_id;
-            wcscpy_s(target.name, ARRAYSIZE(target.name), d->vm_name);
-            wcscpy_s(target.os_type, ARRAYSIZE(target.os_type), d->os_type);
-            input = asb_input_session(&target);
-            asb_input_set_several_displays(input, FALSE);
-            asb_input_release(input);
-            InterlockedExchange(&d->extras_seen, 0);
-            return;
-        }
+        n = recv(s, (char *)packet + *have, (int)sizeof(*packet) - *have, 0);
+        if (n <= 0) break;
+        *have += n;
+        if (*have < (int)sizeof(*packet)) continue;
+        *have = 0;
+        if (packet->magic != DISPLAY_CONTROL_MAGIC) break;
+        if (packet->version != DISPLAY_CONTROL_VERSION) continue;
+        if (packet->type == DISPLAY_CONTROL_RESULT && packet->index < ASB_DISPLAY_MAX)
+            awaited &= ~(LONG)(1u << packet->index);
+        else if (packet->type == DISPLAY_CONTROL_STATE && !awaited)
+            gone = ((packet->status | packet->width) & ((1u << ASB_DISPLAY_MAX) - 2u)) == 0;
     }
+    idd_settle_extras(d, gone);
 }
 
 static void idd_set_displays_state(VmDisplayIdd *d, LONG state)
@@ -3832,15 +3860,22 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         }
         /* Display 1 is closing: unplug the extras now rather than leave the
            guest to drop them when the connection has been gone a while. */
-        if (ok && d->stop) {
-            LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0) |
-                           InterlockedCompareExchange(&d->intent_mask, 0, 0);
+        if (d->stop) {
+            /* Also a display whose PLUG is unanswered: the guest may be
+               attaching it though no STATE has shown it yet. */
+            LONG plugged = (InterlockedCompareExchange(&d->plugged_mask, 0, 0) |
+                            InterlockedCompareExchange(&d->intent_mask, 0, 0) | plugs_out) & ~1L;
+            LONG awaited = 0;
             for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i)
-                if (plugged & (LONG)(1u << i)) ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, i, 0, 0, 0);
+                if (plugged & (LONG)(1u << i)) {
+                    ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, i, 0, 0, 0);
+                    if (ok) awaited |= (LONG)(1u << i);
+                }
             /* Up to 2 seconds for the guest to show the extras gone: the VM's
                input session then stops holding back an older helper's mouse
                input, which no viewer would clear later. */
-            if (ok && (plugged & ~1L)) idd_await_extras_gone(d, s, 2000);
+            if (plugged || InterlockedCompareExchange(&d->extras_seen, 0, 0))
+                idd_await_extras_gone(d, s, &packet, &have, awaited, ok ? 2000 : 0);
         }
         EnterCriticalSection(&d->frame_cs);
         d->control_socket = INVALID_SOCKET;
@@ -3855,6 +3890,10 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
             PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
         for (int wait = 0; wait < 1000 && !d->stop; wait += 500) Sleep(500);
     }
+    /* Display 1 closed without a control connection to ask: the session's
+       flag lapses as above. */
+    if (!d->display_index && InterlockedCompareExchange(&d->extras_seen, 0, 0))
+        idd_settle_extras(d, FALSE);
     WSACleanup();
     return 0;
 }
@@ -4838,6 +4877,19 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 ReleaseSRWLockExclusive(&d->input_lock);
                 if (!current) idd_disengage(d);
+            }
+            /* Releases no connection could carry go on this one, but not
+               for a button this window has pressed again since. */
+            for (UINT button = INPUT_BTN_LEFT; wp && d->stranded_buttons && button <= INPUT_BTN_MIDDLE; button++) {
+                UINT bit = 1u << button;
+                DWORD error = 0;
+                if (!(d->stranded_buttons & bit)) continue;
+                if (!(d->mouse_buttons & bit)) {
+                    AcquireSRWLockExclusive(&d->input_lock);
+                    error = send_input_error_locked(d, INPUT_MOUSE_BUTTON, button, 0, 0);
+                    ReleaseSRWLockExclusive(&d->input_lock);
+                }
+                if (!error || error == ERROR_ACCESS_DENIED) d->stranded_buttons &= ~bit;
             }
             idd_cancel_mouse_sync(d);
             idd_update_kbd_hook(d);

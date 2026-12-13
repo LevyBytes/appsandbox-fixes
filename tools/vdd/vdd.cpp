@@ -2581,13 +2581,21 @@ NTSTATUS VddMonitorSetGammaRamp(
 
 #define VDD_CONTROL_GRACE_MS 5000
 
-/* The displays the host asked for (display 0 always). */
-static UINT VddIntentMask(VDD_DEVICE_CONTEXT* device)
+/* The displays present and those the host asked for (display 0 always),
+   each display's pair read under its lock: a plug marks its display arriving
+   and checks the request again under that lock, so a display is never seen
+   neither present nor asked for while its monitor is being attached. */
+static void VddStateMasks(VDD_DEVICE_CONTEXT* device, UINT* present, UINT* intent)
 {
-    UINT mask = 1;
-    for (UINT i = 1; i < VDD_MAX_DISPLAYS; ++i)
-        if (InterlockedCompareExchange(&device->display[i].plugged, 0, 0)) mask |= 1u << i;
-    return mask;
+    *present = 0;
+    *intent = 1;
+    for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
+        VDD_DISPLAY* display = &device->display[i];
+        AcquireSRWLockShared(&display->swapLock);
+        if (display->hMonitor || display->departing || display->arriving) *present |= 1u << i;
+        if (i && InterlockedCompareExchange(&display->plugged, 0, 0)) *intent |= 1u << i;
+        ReleaseSRWLockShared(&display->swapLock);
+    }
 }
 
 static UINT VddPluggedMask(VDD_DEVICE_CONTEXT* device)
@@ -2626,8 +2634,10 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     /* Sampled under the send lock, so STATE packets go out in the order
        they were taken. */
     AcquireSRWLockExclusive(&device->controlSendLock);
-    packet[count - 1].status = VddPluggedMask(device);
-    packet[count - 1].width = VddIntentMask(device);
+    UINT present, intent;
+    VddStateMasks(device, &present, &intent);
+    packet[count - 1].status = present;
+    packet[count - 1].width = intent;
     if (device->hControlConn &&
         VddSendAll(device->hControlConn, (const char*)packet, count * (int)sizeof(packet[0])) != 0)
         VddLog("Control: send failed");
