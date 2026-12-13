@@ -305,7 +305,7 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
         s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ERROR_ACCESS_DENIED:0;
     UINT32 id=0;
     if (!error) {
-        id=(++s->router.sequence)|0x80000000u;
+        id=((++s->router.sequence)&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER;
         InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,id,0};
         if (!emit(s,&packet)) error=ERROR_WRITE_FAULT;
     }

@@ -23,6 +23,12 @@
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
 #define INPUT_MOUSE_DISPLAY_VERSION 3
 #define INPUT_MOUSE_DISPLAY_SHIFT 8
+/* Bits of a MOUSE_QUERY id (param2) from the input router: the router's
+   queries set the top bit; a hand over of control also sets HANDOFF, which a
+   barrier after an automation action leaves clear. */
+#define INPUT_MOUSE_QUERY_ROUTER  0x80000000u
+#define INPUT_MOUSE_QUERY_HANDOFF 0x40000000u
+#define INPUT_MOUSE_QUERY_SEQUENCE 0x3FFFFFFFu
 #define INPUT_MOUSE_NORMALIZED 1u
 #define INPUT_MOUSE_ABSOLUTE_MAX 65535u
 

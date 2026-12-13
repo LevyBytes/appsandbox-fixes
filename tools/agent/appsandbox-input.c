@@ -513,11 +513,15 @@ static void handle_conn(AsbConn *c)
         if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
-            /* A query starts a new sender (a viewer or automation): a
-               position the last one could not place is not held for it. */
-            displays.pointer_unplaced = FALSE;
-            displays.target = 0;
-            ZeroMemory(&displays.last_move, sizeof(displays.last_move));
+            /* A hand over of control (a viewer or automation takes over): a
+               position the last sender could not place is not held for the
+               next. A barrier between automation actions keeps it. */
+            if ((pkt.param2 & (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) ==
+                (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) {
+                displays.pointer_unplaced = FALSE;
+                displays.target = 0;
+                ZeroMemory(&displays.last_move, sizeof(displays.last_move));
+            }
             if (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION)
                 reply.param1 = INPUT_MOUSE_DISPLAY_VERSION;
             else if (pkt.param1 >= INPUT_MOUSE_NORMALIZED_VERSION)
