@@ -2652,6 +2652,13 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         return;
     }
     VddLog("Control: plug display %u at %ux%u@%u", index, packet->width, packet->height, refresh);
+    if (!display->hDisplayWork) {
+        /* Its work item could not be created: nothing would plug it in, so
+           the request is refused rather than kept. */
+        VddLog("Control: display %u has no work item, plug refused", index);
+        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
     display->plugWidth = packet->width;
     display->plugHeight = packet->height;
     display->plugRefresh = refresh;

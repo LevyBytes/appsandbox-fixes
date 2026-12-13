@@ -39,6 +39,7 @@ typedef struct {
     BOOL pointer_unplaced;  /* the last position could not be placed: clicks are held back */
     InputPacket last_move;  /* that position, tried again before a click */
     UINT target;            /* 1 + the display of the last placed position, 0 for none */
+    BOOL withheld;          /* a press or wheel turn was held back since the last query */
 } DisplayMap;
 
 static void desktop_layout(RECT *desktop, int *monitors)
@@ -307,7 +308,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         }
         /* A press waits for a placed pointer; a release always goes, so no
            button is left held. */
-        if (pkt->param2 && !pointer_placed(mouse_version, map)) return;
+        if (pkt->param2 && !pointer_placed(mouse_version, map)) { map->withheld = TRUE; return; }
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0)
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
@@ -316,7 +317,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
     }
     case INPUT_MOUSE_WHEEL: {
         inp.type = INPUT_MOUSE;
-        if (!pointer_placed(mouse_version, map)) return;
+        if (!pointer_placed(mouse_version, map)) { map->withheld = TRUE; return; }
         inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
         inp.mi.mouseData = (DWORD)(INT32)pkt->param1;
         result = SendInput(1, &inp, sizeof(INPUT));
@@ -521,7 +522,11 @@ static void handle_conn(AsbConn *c)
                 displays.pointer_unplaced = FALSE;
                 displays.target = 0;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
+            } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) && displays.withheld) {
+                /* A barrier: tell its sender a press it sent was held back. */
+                reply.param3 = INPUT_MOUSE_REPLY_WITHHELD;
             }
+            displays.withheld = FALSE;
             if (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION)
                 reply.param1 = INPUT_MOUSE_DISPLAY_VERSION;
             else if (pkt.param1 >= INPUT_MOUSE_NORMALIZED_VERSION)

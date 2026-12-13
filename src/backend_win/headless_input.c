@@ -15,7 +15,7 @@ struct AsbInputSession {
     AsbInputStatus labels;
     SOCKET connection,negotiating;
     HANDLE thread,stop;
-    UINT32 keyboard,mouse,barrier_done;
+    UINT32 keyboard,mouse,barrier_done,barrier_withheld;
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -129,6 +129,7 @@ static DWORD WINAPI worker(void *context)
             AcquireSRWLockExclusive(&s->lock);
             asb_input_router_reply(&s->router,&packet);
             if (packet.type==INPUT_MOUSE_REPLY && (packet.param2&0x80000000u)) {
+                s->barrier_withheld=packet.param3&INPUT_MOUSE_REPLY_WITHHELD;
                 s->barrier_done=packet.param2;
             } else {
                 /* Full: the oldest reply goes, so a fresh one is never lost. */
@@ -313,7 +314,8 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
     while (!error && s->barrier_done!=id && GetTickCount64()<deadline && s->router.generation==lease)
         SleepConditionVariableSRW(&s->changed,&s->lock,50,0);
     if (!error) error=s->router.cancelled?ERROR_CANCELLED:s->router.generation!=lease?ERROR_ACCESS_DENIED:
-        s->barrier_done==id?0:ERROR_TIMEOUT;
+        s->barrier_done!=id?ERROR_TIMEOUT:
+        s->barrier_withheld?ERROR_RETRY:0;  /* the guest held back a press: not delivered */
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

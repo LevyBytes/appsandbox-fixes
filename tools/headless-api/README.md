@@ -461,7 +461,10 @@ Successful input returns `handledActions`, `acknowledgement`, and `control`.
 The acknowledgement is `injector_processed` for the guest input-helper path
 or `virtual_device_dispatched` for native macOS. It reports input dispatch,
 not completion of the guest application's response; inspect a screenshot or
-the guest's output to verify the result.
+the guest's output to verify the result. On `409 input_withheld`, the Windows
+guest input helper could not place the pointer and did not deliver an action's
+press or scroll, and the batch stopped after that action; take a new
+screenshot before trying again.
 
 ## SSH and key deployment
 
@@ -625,7 +628,7 @@ Errors use this shape:
 | `403` | Requested guest feature has not granted access (`permission_denied`), or the VM is protected (`vm_protected`) |
 | `404` | Resource, route, or session not found |
 | `405` | Unsupported HTTP method for the route |
-| `409` | Resource conflict or not ready; examples include `vm_running`, `vm_starting`, `vm_building`, `vms_active`, `no_display`, `display_not_ready`, `not_ready`, and `user_has_control` |
+| `409` | Resource conflict or not ready; examples include `vm_running`, `vm_starting`, `vm_building`, `vms_active`, `no_display`, `display_not_ready`, `not_ready`, `user_has_control`, and `input_withheld` |
 | `410` | Agent work cancelled by the user (`agent_cancelled`) |
 | `500` | Operation failed (`operation_failed`, `automation_failed`, or an operation-specific code) |
 | `501` | Unsupported host/guest feature, key, or layout text (`not_supported`) |

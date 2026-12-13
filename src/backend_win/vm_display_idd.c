@@ -3629,11 +3629,12 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 LONG bit = (LONG)(1u << packet.index);
                 pending &= ~bit;
                 if ((LONG)packet.status < 0) {
-                    /* The guest keeps retrying a refused plug itself (its
-                       STATE still asks for the display); a refused unplug
-                       is sent again after the wait. */
+                    /* The guest keeps retrying a refused plug itself when
+                       its STATE still asks for the display; a plug it did
+                       not keep, and a refused unplug, are sent again after
+                       the wait. */
                     BOOL plug = (InterlockedCompareExchange(&d->wanted_mask, 0, 0) & bit) != 0;
-                    if (!plug) {
+                    if (!plug || !(InterlockedCompareExchange(&d->intent_mask, 0, 0) & bit)) {
                         pending |= bit;
                         sent_at = GetTickCount64();
                     }
