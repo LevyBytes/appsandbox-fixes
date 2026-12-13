@@ -464,8 +464,8 @@ not completion of the guest application's response; inspect a screenshot or
 the guest's output to verify the result. On `409 input_withheld`, the Windows
 guest input helper could not place the pointer and did not deliver an action's
 press or scroll, and the batch stopped after that action; actions before it
-ran. On a Windows host the response also carries `handledActions`, the number
-of actions that ran before the one that stopped, which is that action's index. Take
+ran. The response also carries `handledActions`, the number of actions that
+ran before the one that stopped, which is that action's index. Take
 a new screenshot, then send only the remaining actions, starting with a
 `click` or a `move` at fresh coordinates from that screenshot. When earlier
 effects cannot be told apart in a screenshot, send one action per request.

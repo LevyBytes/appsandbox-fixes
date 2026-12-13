@@ -231,14 +231,14 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
             inp.mi.dy = (LONG)((UINT64)(UINT32)(y - vy) * INPUT_MOUSE_ABSOLUTE_MAX / (UINT32)(vh - 1));
             inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
             target = display + 1;
-        } else if (display || (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION &&
-                               GetSystemMetrics(SM_CMONITORS) > 1)) {
+        } else if (display || mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) {
             /* That display is not on the desktop: the pointer stays where
-               it is, so the clicks meant for it are held back. Display 1
-               falls back to the primary screen only when that is the one
-               monitor, since another monitor can be primary. The display
-               asked for stays the target, so a press after relative
-               movement is still checked against it. */
+               it is, so the clicks meant for it are held back. Every App
+               Sandbox display driver names display 1 (product code 1), so
+               with version 3 a missing display 1 is not stood in for by
+               whichever monitor remains; older hosts keep the primary
+               screen. The display asked for stays the target, so a press
+               after relative movement is still checked against it. */
             map->pointer_unplaced = TRUE;
             map->target = display + 1;
             map->moved_relative = FALSE;
