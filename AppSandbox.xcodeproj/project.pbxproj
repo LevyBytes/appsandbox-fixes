@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A5F110000000000000000001 = {isa = PBXBuildFile; fileRef = A5F110000000000000000011; };
+        A5F110000000000000000002 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
+        A5F110000000000000000003 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
+        A5F110000000000000000004 = {isa = PBXBuildFile; fileRef = A5F110000000000000000013; };
+        A5F110000000000000000005 = {isa = PBXBuildFile; fileRef = A5F110000000000000000014; };
         A5BC11000000000000000001 = {isa = PBXBuildFile; fileRef = A5BC11000000000000000003; };
         A5BC11000000000000000002 = {isa = PBXBuildFile; fileRef = A5BC11000000000000000003; };
         A5B3D0000000000000000001 = {isa = PBXBuildFile; fileRef = A5B3D0000000000000000002; };
@@ -25,6 +30,7 @@
         A5B2A0000000000000000021 = {isa = PBXBuildFile; fileRef = A5B2A0000000000000000020; };
 
         A5BF00000000000000000001 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
+        A5BF00000000000000000006 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000012; };
         A5BF00000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000013; };
         A5BF00000000000000000004 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000017; };
@@ -56,6 +62,7 @@
 		2024000000000000000000BB /* vz_display.m in Sources */ = {isa = PBXBuildFile; fileRef = 1010000000000000000000AA /* vz_display.m */; };
 		2026000000000000000000BB /* vz_network.m in Sources */ = {isa = PBXBuildFile; fileRef = 1014000000000000000000AA /* vz_network.m */; };
 		2027000000000000000000BB /* vz_vm.m in Sources */ = {isa = PBXBuildFile; fileRef = 1016000000000000000000AA /* vz_vm.m */; };
+		20F9000000000000000000BB = {isa = PBXBuildFile; fileRef = 10F9000000000000000000AA; };
 		2029000000000000000000BB /* vm_agent_mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 101C000000000000000000AA /* vm_agent_mac.m */; };
 		2030000000000000000000BB /* iso_patch_mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 101E000000000000000000AA /* iso_patch_mac.m */; };
 		2031000000000000000000BB /* vm_ssh_proxy_mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 1020000000000000000000AA /* vm_ssh_proxy_mac.m */; };
@@ -84,8 +91,23 @@
 		20E10000000000000000000B /* xpress.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E10000000000000000000B /* xpress.c */; };
 		20E10000000000000000000C /* lzms.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E10000000000000000000C /* lzms.c */; };
 		20E10000000000000000000D /* resource.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E10000000000000000000D /* resource.c */; };
+		20E200000000000000000001 /* ubuntu_media.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000001 /* ubuntu_media.c */; };
+		20E20000000000000000000D /* ubuntu_archive.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000D /* ubuntu_archive.c */; };
+		20E20000000000000000000F /* prefetch_wsl_deps.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000F /* prefetch_wsl_deps.c */; };
+		20E20000000000000000000E /* prefetch_repo.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000E /* prefetch_repo.c */; };
+		20E200000000000000000002 /* squashfs.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000002 /* squashfs.c */; };
+		20E200000000000000000003 /* log.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000003 /* log.c */; };
+		20E200000000000000000004 /* xz_dec_stream.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000004 /* xz_dec_stream.c */; };
+		20E200000000000000000005 /* xz_dec_lzma2.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000005 /* xz_dec_lzma2.c */; };
+		20E200000000000000000006 /* xz_dec_bcj.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000006 /* xz_dec_bcj.c */; };
+		20E200000000000000000007 /* xz_crc32.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000007 /* xz_crc32.c */; };
+		20E200000000000000000008 /* xz_crc64.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000008 /* xz_crc64.c */; };
+		20E200000000000000000009 /* ubuntu_root.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000009 /* ubuntu_root.c */; };
+		20E20000000000000000000B /* prefetch_build_deps.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000B /* prefetch_build_deps.c */; };
+		20E20000000000000000000A /* ext4.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000A /* ext4.c */; };
 		20E1000000000000000000C1 /* win_provision.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E1000000000000000000C1 /* win_provision.c */; };
 		20E1000000000000000000C2 /* win_provision.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E1000000000000000000C1 /* win_provision.c */; };
+		20E20000000000000000000C /* linux_provision.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000C /* linux_provision.c */; };
 		4020000000000000000000CC /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3006000000000000000000AA /* Foundation.framework */; };
 		4021000000000000000000CC /* Virtualization.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3003000000000000000000AA /* Virtualization.framework */; };
 		6020000000000000000000CC /* iso-patch-mac in Embed Resources */ = {isa = PBXBuildFile; fileRef = C020000000000000000000CC /* iso-patch-mac */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
@@ -101,10 +123,15 @@
 		4016000000000000000000BB /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3016000000000000000000BB /* Carbon.framework */; };
 		4012000000000000000000BB /* Virtualization.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3003000000000000000000AA /* Virtualization.framework */; };
 		4013000000000000000000BB /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3004000000000000000000AA /* Metal.framework */; };
+		4017000000000000000000BB /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB /* IOKit.framework */; };
 		4014000000000000000000BB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
 		4015000000000000000000BB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3007000000000000000000AA /* AudioToolbox.framework */; };
 		/* Framework target — Headers (public) */
 		6012000000000000000000BB /* asb_types.h in Headers */ = {isa = PBXBuildFile; fileRef = 1018000000000000000000AA /* asb_types.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */ = {isa = PBXBuildFile; fileRef = A90F00000000000000000001 /* appsandbox-upgrade.m */; };
+		A90F00000000000000000004 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3001000000000000000000AA /* Cocoa.framework */; };
+		A90F00000000000000000005 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
+		2065000000000000000000BB /* asb_gpu_display.m in Sources */ = {isa = PBXBuildFile; fileRef = 1066000000000000000000AA /* asb_gpu_display.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -135,6 +162,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 8040000000000000000000EE;
 			remoteInfo = "appsandbox-clipboard";
+		};
+		A90F00000000000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B001000000000000000000AA /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A90F00000000000000000008;
+			remoteInfo = "appsandbox-upgrade";
 		};
 /* End PBXContainerItemProxy section */
 
@@ -180,6 +214,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+        A5F110000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = file_transfer.c; sourceTree = "<group>"; };
+        A5F110000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files.c; sourceTree = SOURCE_ROOT; };
+        A5F110000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files_posix.c; sourceTree = SOURCE_ROOT; };
+        A5F110000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = src/backend_mac/file_explorer.m; sourceTree = SOURCE_ROOT; };
+        A5F110000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = file_transfer.h; sourceTree = "<group>"; };
         A5BC11000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "tools/transport/asb_clipboard_temp.c"; sourceTree = SOURCE_ROOT; };
         A5BC11000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "tools/transport/asb_clipboard_temp.h"; sourceTree = SOURCE_ROOT; };
         A5B3D0000000000000000002 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOSurface.framework; path = System/Library/Frameworks/IOSurface.framework; sourceTree = SDKROOT; };
@@ -235,6 +274,8 @@
 		1014000000000000000000AA /* vz_network.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vz_network.m; sourceTree = "<group>"; };
 		1015000000000000000000AA /* vz_vm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = vz_vm.h; sourceTree = "<group>"; };
 		1016000000000000000000AA /* vz_vm.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vz_vm.m; sourceTree = "<group>"; };
+		10F8000000000000000000AA = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = vm_plan9_mac.h; sourceTree = "<group>"; };
+		10F9000000000000000000AA = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vm_plan9_mac.m; sourceTree = "<group>"; };
 		101B000000000000000000AA /* vm_agent_mac.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = vm_agent_mac.h; sourceTree = "<group>"; };
 		101C000000000000000000AA /* vm_agent_mac.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vm_agent_mac.m; sourceTree = "<group>"; };
 		101D000000000000000000AA /* iso_patch_mac.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = iso_patch_mac.h; sourceTree = "<group>"; };
@@ -260,6 +301,7 @@
 		3002000000000000000000AA /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		3003000000000000000000AA /* Virtualization.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Virtualization.framework; path = System/Library/Frameworks/Virtualization.framework; sourceTree = SDKROOT; };
 		3004000000000000000000AA /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		3017000000000000000000BB /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
 		3005000000000000000000AA /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		3006000000000000000000AA /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		3007000000000000000000AA /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -278,6 +320,21 @@
 		10E10000000000000000000C /* lzms.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = lzms.c; path = "tools/iso-patch-mac/engine/lzms.c"; sourceTree = SOURCE_ROOT; };
 		10E10000000000000000000D /* resource.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = resource.c; path = "tools/iso-patch-mac/engine/resource.c"; sourceTree = SOURCE_ROOT; };
 		10E1000000000000000000C1 /* win_provision.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = win_provision.c; path = "tools/provision/win_provision.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000C /* linux_provision.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = linux_provision.c; path = "src/core/linux_provision.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000001 /* ubuntu_media.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_media.c; path = "tools/iso-patch/ubuntu_media.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000D /* ubuntu_archive.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_archive.c; path = "tools/iso-patch/ubuntu_archive.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000F /* prefetch_wsl_deps.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_wsl_deps.c; path = "tools/iso-patch/prefetch_wsl_deps.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000E /* prefetch_repo.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_repo.c; path = "tools/iso-patch/prefetch_repo.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000002 /* squashfs.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = squashfs.c; path = "tools/iso-patch/engine/squashfs.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000003 /* log.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = log.c; path = "tools/iso-patch/engine/log.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000004 /* xz_dec_stream.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_stream.c; path = "tools/iso-patch/engine/xz/xz_dec_stream.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000005 /* xz_dec_lzma2.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_lzma2.c; path = "tools/iso-patch/engine/xz/xz_dec_lzma2.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000006 /* xz_dec_bcj.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_bcj.c; path = "tools/iso-patch/engine/xz/xz_dec_bcj.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000007 /* xz_crc32.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_crc32.c; path = "tools/iso-patch/engine/xz/xz_crc32.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000008 /* xz_crc64.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_crc64.c; path = "tools/iso-patch/engine/xz/xz_crc64.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000009 /* ubuntu_root.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_root.c; path = "tools/iso-patch/ubuntu_root.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000B /* prefetch_build_deps.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_build_deps.c; path = "tools/iso-patch/prefetch_build_deps.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000A /* ext4.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ext4.c; path = "tools/iso-patch/engine/ext4.c"; sourceTree = SOURCE_ROOT; };
 		1021000000000000000000CC /* iso-patch-mac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "iso-patch-mac.entitlements"; sourceTree = "<group>"; };
 		C020000000000000000000CC /* iso-patch-mac */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "iso-patch-mac"; sourceTree = BUILT_PRODUCTS_DIR; };
 		1030000000000000000000DD /* appsandbox-agent.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-agent.m"; sourceTree = "<group>"; };
@@ -292,6 +349,10 @@
 		5004000000000000000000AA /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C001000000000000000000AA /* AppSandbox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AppSandbox.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C002000000000000000000BB /* AppSandboxCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = AppSandboxCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		A90F00000000000000000001 /* appsandbox-upgrade.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-upgrade.m"; sourceTree = "<group>"; };
+		A90F00000000000000000002 /* appsandbox-upgrade */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "appsandbox-upgrade"; sourceTree = BUILT_PRODUCTS_DIR; };
+		1066000000000000000000AA /* asb_gpu_display.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = asb_gpu_display.m; sourceTree = "<group>"; };
+		1067000000000000000000AA /* asb_gpu_display.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = asb_gpu_display.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -322,6 +383,7 @@
 				4012000000000000000000BB /* Virtualization.framework in Frameworks */,
                 A5B100000000000000000004  ,
 				4013000000000000000000BB /* Metal.framework in Frameworks */,
+				4017000000000000000000BB /* IOKit.framework in Frameworks */,
 				4014000000000000000000BB /* Security.framework in Frameworks */,
 				4015000000000000000000BB /* AudioToolbox.framework in Frameworks */,
 			);
@@ -354,6 +416,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A90F00000000000000000007 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A90F00000000000000000004 /* Cocoa.framework in Frameworks */,
+				A90F00000000000000000005 /* Security.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -373,6 +444,8 @@
 			isa = PBXGroup;
 			children = (
                 A5B2A0000000000000000018,
+                A5F110000000000000000012,
+                A5F110000000000000000013,
 
 				7020000000000000000000CC /* iso-patch-mac */,
 				7030000000000000000000DD /* agent_mac */,
@@ -406,6 +479,20 @@
 				10E10000000000000000000A /* lzx.c */,
 				10E10000000000000000000B /* xpress.c */,
 				10E10000000000000000000C /* lzms.c */,
+				10E200000000000000000001 /* ubuntu_media.c */,
+				10E20000000000000000000D /* ubuntu_archive.c */,
+				10E20000000000000000000F /* prefetch_wsl_deps.c */,
+				10E20000000000000000000E /* prefetch_repo.c */,
+				10E200000000000000000002 /* squashfs.c */,
+				10E200000000000000000003 /* log.c */,
+				10E200000000000000000004 /* xz_dec_stream.c */,
+				10E200000000000000000005 /* xz_dec_lzma2.c */,
+				10E200000000000000000006 /* xz_dec_bcj.c */,
+				10E200000000000000000007 /* xz_crc32.c */,
+				10E200000000000000000008 /* xz_crc64.c */,
+				10E200000000000000000009 /* ubuntu_root.c */,
+				10E20000000000000000000B /* prefetch_build_deps.c */,
+				10E20000000000000000000A /* ext4.c */,
 				10E10000000000000000000D /* resource.c */,
 			);
 			name = engine;
@@ -421,6 +508,7 @@
 				1033000000000000000000DD /* firstboot.sh */,
 				1034000000000000000000DD /* com.appsandbox.clipboard.plist */,
 				1040000000000000000000EE /* appsandbox-clipboard.m */,
+				A90F00000000000000000001 /* appsandbox-upgrade.m */,
 			);
 			name = agent_mac;
 			path = tools/agent_mac;
@@ -462,6 +550,8 @@
 			children = (
                 A5BC11000000000000000003,
                 A5BC11000000000000000004,
+                A5F110000000000000000011,
+                A5F110000000000000000015,
                 A5B2A0000000000000000010,
                 A5B2A0000000000000000012,
 
@@ -487,6 +577,7 @@
 			isa = PBXGroup;
 			children = (
                 A5B3C0000000000000000001,
+                A5F110000000000000000014,
 
                 A5B2A0000000000000000001,
                 A5B2A0000000000000000003,
@@ -512,6 +603,8 @@
                 A5B100000000000000000003  ,
 				1015000000000000000000AA /* vz_vm.h */,
 				1016000000000000000000AA /* vz_vm.m */,
+				10F8000000000000000000AA,
+				10F9000000000000000000AA,
 				101B000000000000000000AA /* vm_agent_mac.h */,
 				101C000000000000000000AA /* vm_agent_mac.m */,
 				101D000000000000000000AA /* iso_patch_mac.h */,
@@ -526,6 +619,8 @@
 				1062000000000000000000AA /* qemu_vm.m */,
 				1065000000000000000000AA /* idd_display.h */,
 				1064000000000000000000AA /* idd_display.m */,
+				1066000000000000000000AA /* asb_gpu_display.m */,
+				1067000000000000000000AA /* asb_gpu_display.h */,
 			);
 			name = backend_mac;
 			path = src/backend_mac;
@@ -544,6 +639,7 @@
 				3003000000000000000000AA /* Virtualization.framework */,
                 A5B100000000000000000005  ,
 				3004000000000000000000AA /* Metal.framework */,
+				3017000000000000000000BB /* IOKit.framework */,
 				3005000000000000000000AA /* Security.framework */,
 				3006000000000000000000AA /* Foundation.framework */,
                 A5B1C0000000000000000004,
@@ -560,6 +656,7 @@
 				C020000000000000000000CC /* iso-patch-mac */,
 				C030000000000000000000DD /* appsandbox-agent */,
 				C040000000000000000000EE /* appsandbox-clipboard */,
+				A90F00000000000000000002 /* appsandbox-upgrade */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -600,6 +697,7 @@
 				E020000000000000000000CC /* PBXTargetDependency */,
 				E030000000000000000000DD /* PBXTargetDependency */,
 				E040000000000000000000EE /* PBXTargetDependency */,
+				A90F0000000000000000000A /* PBXTargetDependency */,
 			);
 			name = AppSandbox;
 			productName = AppSandbox;
@@ -643,6 +741,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 8042000000000000000000EE /* Build configuration list for PBXNativeTarget "appsandbox-clipboard" */;
 			buildPhases = (
+				A90F0000000000000000000E /* Generate component build version */,
 				A040000000000000000000EE /* Sources */,
 				A041000000000000000000EE /* Frameworks */,
 			);
@@ -672,6 +771,20 @@
 			productName = AppSandboxCore;
 			productReference = C002000000000000000000BB /* AppSandboxCore.framework */;
 			productType = "com.apple.product-type.framework";
+		};
+		A90F00000000000000000008 /* appsandbox-upgrade */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A90F0000000000000000000D /* Build configuration list for PBXNativeTarget "appsandbox-upgrade" */;
+			buildPhases = (
+				A90F00000000000000000006 /* Sources */,
+				A90F00000000000000000007 /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "appsandbox-upgrade";
+			productName = "appsandbox-upgrade";
+			productReference = A90F00000000000000000002 /* appsandbox-upgrade */;
+			productType = "com.apple.product-type.tool";
 		};
 /* End PBXNativeTarget section */
 
@@ -717,6 +830,7 @@
 				8020000000000000000000CC /* iso-patch-mac */,
 				8030000000000000000000DD /* appsandbox-agent */,
 				8040000000000000000000EE /* appsandbox-clipboard */,
+				A90F00000000000000000008 /* appsandbox-upgrade */,
 			);
 		};
 /* End PBXProject section */
@@ -769,7 +883,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "bash $SRCROOT/vendor/qemu-ivshmem/embed-into-bundle.sh\n";
+			shellScript = "set -e\nbash \"$SRCROOT/vendor/qemu-ivshmem/embed-into-bundle.sh\"\nbash \"$SRCROOT/tools/gpu-worker-mac/embed-into-bundle.sh\"\n";
 		};
 		A013000000000000000000BB /* Stamp version */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -798,10 +912,22 @@
 			name = "Generate agent build version";
 			outputPaths = (
 				"$(DERIVED_FILE_DIR)/asb_agent_build_version.h",
+				"$(DERIVED_FILE_DIR)/asb-component-version.plist",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nversion=$(\"$SRCROOT/tools/sign/asb-version.sh\" short)\nprintf '#define ASB_VERSION_STRING \"%s\"\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
+			shellScript = "set -e\nversion=$(\"$SRCROOT/tools/sign/asb-version.sh\" short)\nprintf '#define ASB_VERSION_STRING \"%s\"\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_1\"\n";
+		};
+		A90F0000000000000000000E /* Generate component build version */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/Directory.Build.props", "$(SRCROOT)/tools/sign/asb-version.sh");
+			name = "Generate component build version";
+			outputPaths = ("$(DERIVED_FILE_DIR)/asb-component-version.plist");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -842,6 +968,10 @@
                 A5BC11000000000000000001,
                 A5B3C0000000000000000002,
                 A5B3C0000000000000000003,
+                A5BF00000000000000000006,
+                A5F110000000000000000001,
+                A5F110000000000000000002,
+                A5F110000000000000000005,
 
                 A5B2A0000000000000000002,
                 A5B2A0000000000000000004,
@@ -859,14 +989,17 @@
 				2026000000000000000000BB /* vz_network.m in Sources */,
                 A5B100000000000000000001  ,
 				2027000000000000000000BB /* vz_vm.m in Sources */,
+				20F9000000000000000000BB,
 				2029000000000000000000BB /* vm_agent_mac.m in Sources */,
 				2030000000000000000000BB /* iso_patch_mac.m in Sources */,
 				20E1000000000000000000C2 /* win_provision.c in Sources */,
+				20E20000000000000000000C /* linux_provision.c in Sources */,
 				2031000000000000000000BB /* vm_ssh_proxy_mac.m in Sources */,
 				2032000000000000000000BB /* vm_clipboard_mac.m in Sources */,
 				2060000000000000000000BB /* asb_ivshmem_transport.m in Sources */,
 				2061000000000000000000BB /* qemu_vm.m in Sources */,
 				2064000000000000000000BB /* idd_display.m in Sources */,
+				2065000000000000000000BB /* asb_gpu_display.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -888,6 +1021,20 @@
 				20E10000000000000000000B /* xpress.c in Sources */,
 				20E10000000000000000000C /* lzms.c in Sources */,
 				20E10000000000000000000D /* resource.c in Sources */,
+				20E200000000000000000001 /* ubuntu_media.c in Sources */,
+				20E20000000000000000000D /* ubuntu_archive.c in Sources */,
+				20E20000000000000000000F /* prefetch_wsl_deps.c in Sources */,
+				20E20000000000000000000E /* prefetch_repo.c in Sources */,
+				20E200000000000000000002 /* squashfs.c in Sources */,
+				20E200000000000000000003 /* log.c in Sources */,
+				20E200000000000000000004 /* xz_dec_stream.c in Sources */,
+				20E200000000000000000005 /* xz_dec_lzma2.c in Sources */,
+				20E200000000000000000006 /* xz_dec_bcj.c in Sources */,
+				20E200000000000000000007 /* xz_crc32.c in Sources */,
+				20E200000000000000000008 /* xz_crc64.c in Sources */,
+				20E200000000000000000009 /* ubuntu_root.c in Sources */,
+				20E20000000000000000000B /* prefetch_build_deps.c in Sources */,
+				20E20000000000000000000A /* ext4.c in Sources */,
 				20E1000000000000000000C1 /* win_provision.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -897,6 +1044,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				2030000000000000000000DD /* appsandbox-agent.m in Sources */,
+                A5F110000000000000000003,
+                A5F110000000000000000004,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -907,6 +1056,14 @@
                 A5BC11000000000000000002,
 
 				2040000000000000000000EE /* appsandbox-clipboard.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A90F00000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -932,6 +1089,11 @@
 			isa = PBXTargetDependency;
 			target = 8040000000000000000000EE /* appsandbox-clipboard */;
 			targetProxy = D040000000000000000000EE /* PBXContainerItemProxy */;
+		};
+		A90F0000000000000000000A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A90F00000000000000000008 /* appsandbox-upgrade */;
+			targetProxy = A90F00000000000000000009 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1194,6 +1356,9 @@
 				HEADER_SEARCH_PATHS = "$(DERIVED_FILE_DIR)";
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-agent";
 				PRODUCT_NAME = "appsandbox-agent";
 				SKIP_INSTALL = YES;
@@ -1210,6 +1375,9 @@
 				HEADER_SEARCH_PATHS = "$(DERIVED_FILE_DIR)";
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-agent";
 				PRODUCT_NAME = "appsandbox-agent";
 				SKIP_INSTALL = YES;
@@ -1225,6 +1393,9 @@
 				CODE_SIGNING_ALLOWED = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-clipboard";
 				PRODUCT_NAME = "appsandbox-clipboard";
 				SKIP_INSTALL = YES;
@@ -1239,9 +1410,42 @@
 				CODE_SIGNING_ALLOWED = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-clipboard";
 				PRODUCT_NAME = "appsandbox-clipboard";
 				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		A90F0000000000000000000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGNING_ALLOWED = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.appsandbox.vm-upgrade;
+				PRODUCT_NAME = "appsandbox-upgrade";
+				SKIP_INSTALL = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+			};
+			name = Debug;
+		};
+		A90F0000000000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGNING_ALLOWED = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.appsandbox.vm-upgrade;
+				PRODUCT_NAME = "appsandbox-upgrade";
+				SKIP_INSTALL = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
 			};
 			name = Release;
 		};
@@ -1298,6 +1502,15 @@
 			buildConfigurations = (
 				9040000000000000000000EE /* Debug */,
 				9041000000000000000000EE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A90F0000000000000000000D /* Build configuration list for PBXNativeTarget "appsandbox-upgrade" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90F0000000000000000000B /* Debug */,
+				A90F0000000000000000000C /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

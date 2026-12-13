@@ -24,6 +24,7 @@
 #include "agent_version.h"
 #include "headless_vm.h"
 #include "headless_ssh.h"
+#include "file_transfer.h"
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <string.h>
@@ -305,9 +306,9 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos += sprintf_s(out + pos, cap - pos, ",\"netAdapter\":");
     pos = append_wstr(out, cap, pos, v->net_adapter);
     pos += sprintf_s(out + pos, cap - pos,
-        ",\"diskResizeSupported\":%s,\"agentVersion\":\"%s\",\"protected\":%s",
-        v->disk_resize_supported ? "true" : "false", version[0] ? version : "unknown",
-        v->protected_vm ? "true" : "false");
+        ",\"diskResizeSupported\":%s,\"fileTransferSupported\":%s,\"agentVersion\":\"%s\",\"protected\":%s",
+        v->disk_resize_supported ? "true" : "false", asb_file_supported(v->unique_id) ? "true" : "false",
+        version[0] ? version : "unknown", v->protected_vm ? "true" : "false");
     for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++) {
         pos += sprintf_s(out + pos, cap - pos, ",\"%ls\":", asb_hardware_field_json_name(field));
         pos = append_wstr(out, cap, pos, asb_vm_hardware_value((AsbVm)v, field));
@@ -993,6 +994,15 @@ static DWORD png(const AsbCapture *capture,char **encoded)
 static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const wchar_t *body,HeadlessResult *result)
 {
     *result=(HeadlessResult){200,NULL};
+    if (!wcsncmp(operation,L"file_",5)) {
+        char *json=NULL;DWORD error=asb_file_execute_json(target,operation,body,target->transfer_id,&json);
+        if (error) { result->status=(USHORT)asb_file_http_status(error);result->json=asb_api_error_json(asb_file_http_error_code(error),asb_file_error(error)); }
+        else {
+            result->status=!wcscmp(operation,L"file_transfer_start") || !wcscmp(operation,L"file_transfer_batch")?202:200;
+            result->json=json?_strdup(json):NULL;if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+        }
+        asb_file_free(json);return;
+    }
     ApiJson json;ApiJsonToken *tokens=calloc(4096,sizeof(*tokens));
     Action actions[128]={0};int count=0,timeout=5000;
     AsbInputStatus context={0},status={0};
@@ -1028,8 +1038,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         error=parse_actions(&json,actions,&count);
         if (error) goto done;
         for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE &&
-                _wcsicmp(target->os_type,L"Windows") && _wcsicmp(target->os_type,L"macOS")) {
+            if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows")) {
                 error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
             }
     }
@@ -1096,7 +1105,8 @@ static DWORD WINAPI headless_http_thread(void *context)
 
 static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *operation,UINT64 session_id)
 {
-    if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status")) {
+    if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status") &&
+        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel")) {
         send_err(request->RequestId,409,"Conflict","not_running","VM is not running.");return;
     }
     AutomationCall *call=calloc(1,sizeof(*call));
@@ -1111,6 +1121,7 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     wcscpy_s(call->target.user,ARRAYSIZE(call->target.user),vm->admin_user);
     call->target.ssh_port=vm->ssh_port;
     call->target.ssh_session=session_id;
+    call->target.transfer_id=session_id;
     call->request=request->RequestId;call->operation=operation;
     EnterCriticalSection(&g_ev_cs);
     if (g_headless_count>=8) {
@@ -1416,6 +1427,11 @@ static int handle_request(PHTTP_REQUEST req)
         if (verb == HttpVerbPOST) {
             /* create */
             const wchar_t *body=request_body();
+            if (api_json_has_key(body, L"gpuMemoryMb")) {
+                send_err(req->RequestId, 501, "Not Implemented", "not_supported",
+                         "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
+                return 0;
+            }
             AsbVmConfig cfg; int iv; BOOL bv;
             wchar_t name[256]={0}, os[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
             wchar_t user[128]={0}, pass[256]={0}, adapter[256]={0};
@@ -1656,6 +1672,11 @@ static int handle_request(PHTTP_REQUEST req)
                 BOOL hardware_given[ASB_HARDWARE_FIELD_COUNT];
                 BOOL has_isolation;
                 int isolation = 1;
+                if (api_json_has_key(body, L"gpuMemoryMb")) {
+                    send_err(req->RequestId, 501, "Not Implemented", "not_supported",
+                             "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
+                    return 0;
+                }
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
                    produce. The GUI likewise disables the edit control while a VM is
@@ -2504,6 +2525,7 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 
     if (!asb_api_start(hInst, NULL)) { asb_cleanup(); return 1; }
     WaitForSingleObject(g_server_thread, INFINITE);
+    asb_file_forget(0);
     asb_api_stop();
 
     asb_cleanup();

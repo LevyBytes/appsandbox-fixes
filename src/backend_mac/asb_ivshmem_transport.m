@@ -86,6 +86,7 @@ typedef struct {
     AsbRing *h2g; uint8_t *h2gData;   /* host  -> guest (we write) */
     uint32_t g2hCap;
     uint32_t h2gCap;
+    int      bulk;
     int      internal_fd;             /* our end of the socketpair; caller holds the other */
     pthread_mutex_t *lock;            /* &transport->_lock: serializes the pump's terminal *state=FREE write against a concurrent connectChannel arm */
     volatile int    *closed;          /* &transport->_closed: skip the terminal write while -close tears down */
@@ -144,6 +145,7 @@ typedef struct {
         return nil;
     }
     _fd = fd;
+    _backingPath = [path copy];
     _bar = (uint8_t *)bar;
     _barSize = ASB_SHM_BAR_SIZE;
     _layoutRegionCount = layoutRegionCount;
@@ -168,6 +170,13 @@ typedef struct {
      * two-writer clobber and no hardware atomic is needed (atomics fault on the ivshmem BAR / QEMU+HVF). */
     pthread_mutex_lock(&_lock);
     if (_closed || !_bar || _layoutRegionCount == 0) { pthread_mutex_unlock(&_lock); return -1; }
+    if (!_closed) {
+        for (int i = 0; i < _pumpCount; ) {
+            AsbPump *q = _pumps[i];
+            if (q && q->done) { pthread_join(q->thread, NULL); free(q); _pumps[i] = _pumps[--_pumpCount]; _pumps[_pumpCount] = NULL; }
+            else i++;
+        }
+    }
     if (_pumpCount >= MAX_PUMPS) { pthread_mutex_unlock(&_lock); return -1; }
     const AsbShmRegionLayout *layout = [self regionForChannel:channel];
     if (!layout) { pthread_mutex_unlock(&_lock); return -1; }
@@ -234,7 +243,7 @@ typedef struct {
         if (ack == tok) break;
         if (waited >= timeoutMs) {
             pthread_mutex_lock(&_lock);
-            if (!_closed && _bar) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; }
+            if (!_closed && _bar && *htok == tok) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; }
             pthread_mutex_unlock(&_lock);
             return -1;
         }
@@ -243,7 +252,7 @@ typedef struct {
 
     /* Release the slot host-sole (host_token + guest_ack = 0 THEN state=FREE), BAR-guarded. */
     #define ASB_RELEASE_SLOT() do { pthread_mutex_lock(&_lock); \
-        if (!_closed && _bar) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; } \
+        if (!_closed && _bar && *htok == tok) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; } \
         pthread_mutex_unlock(&_lock); } while (0)
 
     /* Publish ESTABLISHED (host-sole) + capture the guest's identity, under _lock. */
@@ -258,6 +267,7 @@ typedef struct {
 
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) { ASB_RELEASE_SLOT(); return -1; }
+    if (sp[1] >= FD_SETSIZE) { close(sp[0]); close(sp[1]); ASB_RELEASE_SLOT(); return -1; }
     int noSigpipe = 1;
     if (setsockopt(sp[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, sizeof(noSigpipe)) != 0 ||
         setsockopt(sp[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, sizeof(noSigpipe)) != 0) {
@@ -266,6 +276,13 @@ typedef struct {
     /* The pump owns sp[1] and services BOTH directions on one thread; make its end non-blocking so a
      * backed-up guest->host write can never wedge the thread and starve host->guest. */
     fcntl(sp[1], F_SETFL, fcntl(sp[1], F_GETFL, 0) | O_NONBLOCK);
+    if (channel == ASB_CH_FILES) {
+        int capacity = 1024 * 1024;
+        for (int i = 0; i < 2; i++) {
+            setsockopt(sp[i], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
+            setsockopt(sp[i], SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity));
+        }
+    }
 
     AsbPump *p = (AsbPump *)calloc(1, sizeof(AsbPump));
     if (!p) { close(sp[0]); close(sp[1]); ASB_RELEASE_SLOT(); return -1; }
@@ -274,6 +291,7 @@ typedef struct {
     p->guest_hb = (volatile uint64_t *)(slot + ASB_SLOT_GUEST_HB_OFFSET);
     p->g2h = g2h; p->g2hData = g2hData; p->h2g = h2g; p->h2gData = h2gData;
     p->g2hCap = layout->g2h_cap; p->h2gCap = layout->h2g_cap;
+    p->bulk = channel == ASB_CH_FILES || channel == ASB_CH_SCREENSHOT;
     p->internal_fd = sp[1];
     p->lock = &_lock; p->closed = &_closed;
     p->my_owner_id = my_owner; p->my_host_token = tok;
@@ -281,24 +299,16 @@ typedef struct {
     /* Register the pump AND start its thread under one _lock with a final _closed recheck. */
     extern void *asb_ivshmem_pump_main(void *);
     pthread_mutex_lock(&_lock);
-    /* Reap pumps that self-exited (channel retired / peer disconnected): join + free + compact, so
-     * _pumpCount counts only live pumps. Without this the array fills with dead entries and reconnects
-     * eventually hit MAX_PUMPS and fail. Skip while -close tears down (it joins every pump itself). */
-    if (!_closed) {
-        for (int i = 0; i < _pumpCount; ) {
-            AsbPump *q = _pumps[i];
-            if (q && q->done) { pthread_join(q->thread, NULL); free(q); _pumps[i] = _pumps[--_pumpCount]; _pumps[_pumpCount] = NULL; }
-            else i++;
-        }
-    }
     if (_closed || !_bar || _pumpCount >= MAX_PUMPS) {
         pthread_mutex_unlock(&_lock);
         close(sp[0]); close(sp[1]); free(p);
+        ASB_RELEASE_SLOT();
         return -1;
     }
     if (pthread_create(&p->thread, NULL, asb_ivshmem_pump_main, p) != 0) {
         pthread_mutex_unlock(&_lock);
         close(sp[0]); close(sp[1]); free(p);
+        ASB_RELEASE_SLOT();
         return -1;
     }
     _pumps[_pumpCount++] = p;
@@ -353,11 +363,15 @@ void *asb_ivshmem_pump_main(void *arg)
      * then spin forever on a full g2h, and the connection wedges (the "drops on larger output" bug).
      * So: internal_fd is non-blocking, we select() for read AND write readiness, and we carry any
      * partially-written guest->host chunk across iterations instead of blocking on it. */
-    uint8_t g2hbuf[16384];   /* guest->host bytes drained from g2h, awaiting the socketpair write */
+    uint8_t small[2][16384];
+    uint8_t *large = p->bulk ? malloc(2 * 256 * 1024) : NULL;
+    size_t capacity = large ? 256 * 1024 : sizeof(small[0]);
+    uint8_t *g2hbuf = large ? large : small[0];
     int     g2hlen = 0, g2hoff = 0;   /* [g2hoff, g2hlen) still to be written to internal_fd */
-    uint8_t h2gbuf[16384];   /* host->guest bytes read from internal_fd, awaiting the h2g ring */
+    uint8_t *h2gbuf = large ? large + capacity : small[1];
     int     h2glen = 0, h2goff = 0;   /* [h2goff, h2glen) still to be written to h2g */
     uint64_t h2g_stall_since = 0;     /* when the h2g ring first went full-with-pending (0 = not stalled) */
+    unsigned idle = 0;
     /* Guest liveness beacon: track the guest_hb word (bumped ~4Hz by the guest's ticker thread). We key on
      * it CHANGING — clock-domain-safe (guest and host clocks differ) — and only ENFORCE staleness after we
      * have seen it change at least once (hb_armed), so a legacy guest that never beats, or a stale value
@@ -367,20 +381,15 @@ void *asb_ivshmem_pump_main(void *arg)
     uint64_t hb_change_ms = asb_mono_ms();
     int      hb_armed     = 0;
 
-    /* Exit conditions, all polled each iteration: caller asked us to stop; the slot left ESTABLISHED
-     * (peer/host disconnect); OR owner_id changed — a NEW acceptance (a respawned guest, or a VDD
-     * re-arm via asb_stream_reset) now owns this slot, so THIS pump no longer does. owner_id is read
-     * lock-free with the same lifetime/safety as *p->state (the pump is joined before -close munmaps).
-     * On any of these we fall into done:, which (unchanged) is the SOLE writer of *p->state=FREE on
-     * our own exit. No clock, no host reaper, no new state-writer — identity, not elapsed time. */
     while (!p->stop && *p->state == ASB_SLOT_ESTABLISHED &&
-           (__sync_synchronize(), *p->owner_id == p->my_owner_id) &&
-           *p->host_token == p->my_host_token) {   /* a newer host arm (new token) also retires us */
+           (__sync_synchronize(), *p->host_token == p->my_host_token)) {
         int did_work = 0;
+        int peer_closed = *p->owner_id != p->my_owner_id;
+        if (peer_closed && !p->bulk) break;
 
         /* Guest liveness beacon staleness check (covers ALL channels + both directions + idle, unlike the
            write-only h2g stall below). Only enforced once the beacon has been seen to advance at least once. */
-        if (p->guest_hb) {
+        if (!peer_closed && p->guest_hb) {
             uint64_t hb = *p->guest_hb;
             if (hb != hb_last) { hb_last = hb; hb_change_ms = asb_mono_ms(); hb_armed = 1; }
             else if (hb_armed && asb_mono_ms() - hb_change_ms >= ASB_HB_DEAD_MS) goto done;  /* guest process dead */
@@ -388,14 +397,14 @@ void *asb_ivshmem_pump_main(void *arg)
 
         /* host -> guest: push any pending bytes into the h2g ring (partial ok, never blocks). */
         int h2g_progress = 0;
-        while (h2goff < h2glen) {
+        while (!peer_closed && h2goff < h2glen) {
             int w = ring_write_host(p->h2g, p->h2gData, p->h2gCap, h2gbuf + h2goff, h2glen - h2goff);
             if (w < 0) goto done;
             if (w > 0) { h2goff += w; did_work = 1; h2g_progress = 1; } else break;   /* ring full: guest draining */
         }
         if (h2goff >= h2glen) { h2goff = h2glen = 0; h2g_stall_since = 0; }   /* delivered -> not stalled */
         else if (h2g_progress) { h2g_stall_since = 0; }                       /* partial drain -> guest alive */
-        else {
+        else if (!peer_closed) {
             /* Undelivered host->guest bytes, ring full, NO drain progress: the guest acceptor isn't
                consuming. ivshmem carries no peer-death signal (a force-killed guest helper leaves the slot
                ESTABLISHED forever), so synthesize one — if the ring stays full this long, treat the
@@ -410,7 +419,7 @@ void *asb_ivshmem_pump_main(void *arg)
         /* guest -> host: refill the staging buffer from g2h when it's empty. */
         if (g2hoff >= g2hlen) {
             g2hoff = g2hlen = 0;
-            int n = ring_read_host(p->g2h, p->g2hData, p->g2hCap, g2hbuf, (int)sizeof(g2hbuf));
+            int n = ring_read_host(p->g2h, p->g2hData, p->g2hCap, g2hbuf, (int)capacity);
             if (n < 0) goto done;
             if (n > 0) { g2hlen = n; did_work = 1; }
         }
@@ -421,29 +430,32 @@ void *asb_ivshmem_pump_main(void *arg)
             else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;   /* fd full: select below */
             else goto done;   /* peer closed/error */
         }
+        if (peer_closed && g2hoff == g2hlen && !did_work) break;
 
         /* If both directions made progress this pass, loop again immediately; otherwise wait for the
          * one thing we're blocked on (fd readable for more h2g, fd writable to flush g2h) with a short
          * timeout so a ring-full stall still re-checks the rings promptly. */
-        if (did_work) continue;
+        if (did_work) { idle = 0; continue; }
 
         fd_set rfds, wfds;
         FD_ZERO(&rfds); FD_ZERO(&wfds);
-        int want_read = (h2glen == 0);             /* only solicit host->guest bytes when we can stage them; */
+        int want_read = !peer_closed && h2glen == 0; /* only solicit host->guest bytes when we can stage them; */
         if (want_read) FD_SET(p->internal_fd, &rfds);  /* else don't spin on a readable fd we can't yet drain */
         int want_write = (g2hoff < g2hlen);        /* still have guest->host bytes to flush */
         if (want_write) FD_SET(p->internal_fd, &wfds);
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 2000 };
+        struct timeval tv = { .tv_sec = 0, .tv_usec = p->bulk && idle < 8 ? 250 : 2000 };
+        if (idle < 8) ++idle;
         int s = select(p->internal_fd + 1, want_read ? &rfds : NULL, want_write ? &wfds : NULL, NULL, &tv);
         if (s < 0) { if (errno == EINTR) continue; break; }
         if (s > 0 && want_read && FD_ISSET(p->internal_fd, &rfds)) {
-            ssize_t rd = recv(p->internal_fd, h2gbuf, sizeof(h2gbuf), 0);
+            ssize_t rd = recv(p->internal_fd, h2gbuf, capacity, 0);
             if (rd == 0) break;   /* caller closed its end */
             if (rd < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
-            if (rd > 0) h2glen = (int)rd;
+            if (rd > 0) { h2glen = (int)rd; idle = 0; }
         }
     }
 done:
+    free(large);
     /* Close our fd AND release the slot under *p->lock, serialized against a concurrent connectChannel arm
      * and against -close. Closing internal_fd under the lock means -close's shutdown(internal_fd)
      * can never act on a fd number this pump already closed and the OS reused.
