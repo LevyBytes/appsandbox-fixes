@@ -2,6 +2,7 @@
 #include "headless_vm.h"
 #include "headless_ssh.h"
 #include "../core/file_transfer.h"
+#include "../../tools/transport/asb_transport.h"   /* ASB_CH_DISPLAY_CONTROL */
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,7 +18,9 @@ struct AsbInputSession {
     HANDLE thread,stop;
     UINT32 keyboard,mouse,barrier_done,barrier_withheld;
     BOOL several;   /* the guest has had more than one display (display 1's window says) */
-    ULONGLONG several_until;  /* when nonzero, `several` lapses at this tick */
+    BOOL several_unconfirmed;  /* display 1 closed before the guest showed its extras gone */
+    ULONGLONG next_check;      /* when the guest's displays may be asked again */
+    UINT pending_releases;     /* button releases a viewer window could not send: sent before any other input */
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -94,6 +97,8 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     return WaitForSingleObject(session->stop,0)!=WAIT_OBJECT_0;
 }
 
+static DWORD send_pending_releases(AsbInputSession *s);
+
 static DWORD WINAPI worker(void *context)
 {
     AsbInputSession *s=context;
@@ -114,6 +119,7 @@ static DWORD WINAPI worker(void *context)
         if (!connected) goto close;
         AcquireSRWLockExclusive(&s->lock);
         s->connection=fd;s->keyboard=keyboard;s->mouse=mouse;
+        send_pending_releases(s);
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
         while (WaitForSingleObject(s->stop,0)!=WAIT_OBJECT_0) {
@@ -277,22 +283,101 @@ ASB_API DWORD asb_input_control(AsbInputSession *s,UINT32 command,UINT32 work)
 }
 
 /* Under the session lock: whether the guest may have extra displays. */
-static BOOL several_displays(const AsbInputSession *s)
+/* Asks the guest's display driver which displays it has, as display 1's
+   window would, and unplugs the extras it shows: with no window open none is
+   wanted. TRUE once a STATE taken after those UNPLUGs were handled shows no
+   extra display present or asked for. An UNPLUG for display 0, which the
+   driver refuses at once, marks that point. */
+static BOOL guest_extras_gone(const AsbHeadlessTarget *target)
 {
-    return s->several && (!s->several_until || GetTickCount64()<s->several_until);
+    const uint32_t extras=(1u<<ASB_DISPLAY_MAX)-2u;
+    DisplayControlPacket packet={0},sent;
+    int have=0;
+    BOOL unplugged=FALSE,marked=FALSE,gone=FALSE;
+    SOCKET fd=asb_channel_connect(target,ASB_CH_DISPLAY_CONTROL,1000);
+    if (fd==INVALID_SOCKET) return FALSE;
+    ULONGLONG deadline=GetTickCount64()+3000;
+    memset(&sent,0,sizeof(sent));
+    sent.magic=DISPLAY_CONTROL_MAGIC;sent.version=DISPLAY_CONTROL_VERSION;sent.type=DISPLAY_CONTROL_HELLO;
+    BOOL ok=send(fd,(const char *)&sent,sizeof(sent),0)==sizeof(sent);
+    while (ok && !gone && GetTickCount64()<deadline) {
+        fd_set reads;FD_ZERO(&reads);FD_SET(fd,&reads);
+        struct timeval wait={0,100000};
+        int n=select(0,&reads,NULL,NULL,&wait);
+        if (n==SOCKET_ERROR) break;
+        if (!n) continue;
+        n=recv(fd,(char *)&packet+have,(int)sizeof(packet)-have,0);
+        if (n<=0) break;
+        have+=n;
+        if (have<(int)sizeof(packet)) continue;
+        have=0;
+        if (packet.magic!=DISPLAY_CONTROL_MAGIC) break;
+        if (packet.version!=DISPLAY_CONTROL_VERSION) continue;
+        if (packet.type==DISPLAY_CONTROL_RESULT && !packet.index) marked=TRUE;
+        if (packet.type!=DISPLAY_CONTROL_STATE) continue;
+        /* The first STATE answers this connection's HELLO: it is current. */
+        if (!unplugged || marked) gone=((packet.status|packet.width)&extras)==0;
+        if (gone || unplugged) continue;
+        unplugged=TRUE;
+        for (uint32_t i=1;ok && i<ASB_DISPLAY_MAX;++i)
+            if ((packet.status|packet.width)&(1u<<i)) {
+                sent.type=DISPLAY_CONTROL_UNPLUG;sent.index=i;
+                ok=send(fd,(const char *)&sent,sizeof(sent),0)==sizeof(sent);
+            }
+        sent.type=DISPLAY_CONTROL_UNPLUG;sent.index=0;
+        if (ok) ok=send(fd,(const char *)&sent,sizeof(sent),0)==sizeof(sent);
+    }
+    closesocket(fd);
+    return gone;
+}
+
+/* An agent's mouse input while display 1 closed without seeing its extras
+   gone: the guest is asked again (every 2 seconds at most, with no window
+   open to ask it), and the hold ends once it shows them gone. */
+static void confirm_single_display(AsbInputSession *s)
+{
+    AsbHeadlessTarget target;
+    AcquireSRWLockShared(&s->lock);
+    BOOL ask=s->several && s->several_unconfirmed && !s->viewers && GetTickCount64()>=s->next_check;
+    target=s->target;
+    ReleaseSRWLockShared(&s->lock);
+    if (!ask) return;
+    BOOL gone=guest_extras_gone(&target);
+    AcquireSRWLockExclusive(&s->lock);
+    s->next_check=GetTickCount64()+2000;
+    if (gone && s->several_unconfirmed && !s->viewers) s->several=s->several_unconfirmed=FALSE;
+    ReleaseSRWLockExclusive(&s->lock);
+}
+
+/* Under the session lock: sends the button releases a viewer window could
+   not, before any other input, so none of them can end a newer press.
+   ERROR_NOT_READY when no connection can carry them yet. */
+static DWORD send_pending_releases(AsbInputSession *s)
+{
+    for (uint32_t button=0;s->pending_releases && button<3;++button) {
+        InputPacket release={INPUT_MAGIC,INPUT_MOUSE_BUTTON,button,0,0};
+        if (!(s->pending_releases&(1u<<button))) continue;
+        if (s->connection==INVALID_SOCKET) return ERROR_NOT_READY;
+        if (!emit(s,&release)) return ERROR_WRITE_FAULT;
+        asb_input_router_observe(&s->router,0,&release);
+        s->pending_releases&=~(1u<<button);
+    }
+    return 0;
 }
 
 ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const InputPacket *p)
 {
     if (!s) return ERROR_INVALID_HANDLE;
+    if (agent && (p->type==INPUT_MOUSE_MOVE || p->type==INPUT_MOUSE_BUTTON || p->type==INPUT_MOUSE_WHEEL))
+        confirm_single_display(s);
     AcquireSRWLockExclusive(&s->lock);
-    DWORD error=s->retired?ERROR_NOT_READY:0;
+    DWORD error=s->retired?ERROR_NOT_READY:send_pending_releases(s);
     /* With more than one display, an agent's mouse input needs a helper that
        places it by display (mouse version 3); an older one would put a
        click meant for display 1 on whichever monitor is primary. A button
        release still goes: it ends a press already delivered, wherever it
        landed, so that click is not reported as withheld. */
-    if (!error && agent && several_displays(s) && s->mouse<INPUT_MOUSE_DISPLAY_VERSION &&
+    if (!error && agent && s->several && s->mouse<INPUT_MOUSE_DISPLAY_VERSION &&
         (p->type==INPUT_MOUSE_MOVE || (p->type==INPUT_MOUSE_BUTTON && p->param2) || p->type==INPUT_MOUSE_WHEEL)) {
         /* Only a batch that still has control releases what is held: after
            the user takes control back, the held keys are the user's. */
@@ -310,18 +395,27 @@ ASB_API void asb_input_set_several_displays(AsbInputSession *s,BOOL several)
 {
     if (!s) return;
     AcquireSRWLockExclusive(&s->lock);
-    s->several=several;s->several_until=0;
+    s->several=several;s->several_unconfirmed=FALSE;
     ReleaseSRWLockExclusive(&s->lock);
 }
 
-/* Display 1 closed without seeing the extras gone: the guest removes them
-   itself once no host is connected, so the flag lapses after `ms` unless a
-   window sets it again first. */
-ASB_API void asb_input_expire_several_displays(AsbInputSession *s,DWORD ms)
+/* Display 1 closed without seeing the extras gone: the hold stays until the
+   guest shows them gone (confirm_single_display) or a window sets the flag. */
+ASB_API void asb_input_several_unconfirmed(AsbInputSession *s)
 {
     if (!s) return;
     AcquireSRWLockExclusive(&s->lock);
-    if (s->several && !s->several_until) s->several_until=GetTickCount64()+ms;
+    if (s->several) { s->several_unconfirmed=TRUE;s->next_check=0; }
+    ReleaseSRWLockExclusive(&s->lock);
+}
+
+/* A release a viewer window could not send; see send_pending_releases. */
+ASB_API void asb_input_defer_release(AsbInputSession *s,UINT32 button)
+{
+    if (!s || button>=3) return;
+    AcquireSRWLockExclusive(&s->lock);
+    s->pending_releases|=1u<<button;
+    if (s->connection!=INVALID_SOCKET) send_pending_releases(s);
     ReleaseSRWLockExclusive(&s->lock);
 }
 
@@ -330,7 +424,7 @@ ASB_API BOOL asb_input_several_displays(AsbInputSession *s)
     BOOL several=FALSE;
     if (!s) return FALSE;
     AcquireSRWLockShared(&s->lock);
-    several=several_displays(s);
+    several=s->several;
     ReleaseSRWLockShared(&s->lock);
     return several;
 }
@@ -340,7 +434,8 @@ ASB_API DWORD asb_input_send_on(AsbInputSession *s,SOCKET connection,UINT32 gene
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired || s->connection!=connection || s->router.generation!=generation?ERROR_NOT_READY:
-        asb_input_router_send(&s->router,FALSE,0,p);
+        send_pending_releases(s);
+    if (!error) error=asb_input_router_send(&s->router,FALSE,0,p);
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

@@ -312,7 +312,6 @@ struct VmDisplayIdd {
     BOOL           relative_mouse;
     volatile BOOL  input_sizing;
     UINT           mouse_buttons;
-    UINT           stranded_buttons;  /* window thread: releases no connection could carry yet */
     BOOL           raw_absolute_valid;
     HANDLE         raw_absolute_device;
     POINT          raw_absolute_position;
@@ -822,12 +821,13 @@ static void idd_flush_mouse_buttons(VmDisplayIdd *d)
             DWORD error;
             AcquireSRWLockExclusive(&d->input_lock);
             error = send_input_error_locked(d, INPUT_MOUSE_BUTTON, button, 0, 0);
-            ReleaseSRWLockExclusive(&d->input_lock);
-            /* No connection could carry it: kept for the next one, since an
+            /* No connection could carry it: the VM's input session sends it
+               before any other input from any window or the agent, since an
                older guest helper does not release it when its connection
-               ends (WM_IDD_INPUT_READY). Refused while the agent has control,
-               it is not kept: that hand over released the buttons. */
-            if (error && error != ERROR_ACCESS_DENIED) d->stranded_buttons |= 1u << button;
+               ends. Refused while the agent has control, it is not kept:
+               that hand over released the buttons. */
+            if (error && error != ERROR_ACCESS_DENIED && d->input) asb_input_defer_release(d->input, button);
+            ReleaseSRWLockExclusive(&d->input_lock);
         }
     }
     d->mouse_buttons = 0;
@@ -3649,13 +3649,14 @@ static void idd_set_extras(VmDisplayIdd *d, BOOL extras)
 }
 
 /* Display 1 closing: reads the guest's packets, continuing a packet the
-   control loop had begun, until the RESULT of each closing UNPLUG (`awaited`)
-   has come and a STATE after them shows no extra display present or asked
-   for. A STATE taken before an UNPLUG was handled does not count. Then the
-   VM's input session, which outlives this window, learns the extras are
-   gone. Without that answer in time, the session's flag lapses after the
-   guest's own removal of extras once no host is connected has had time to
-   run (its driver waits 5 seconds). */
+   control loop had begun, until a STATE taken after the closing UNPLUGs were
+   handled shows no extra display present or asked for. The closing UNPLUGs
+   end with one for display 0, which the driver refuses at once after
+   handling those before it: only a STATE after that RESULT counts, so an
+   earlier answer for the same display does not. Then the VM's input
+   session, which outlives this window, learns the extras are gone. Without
+   that answer in time, the session keeps its hold and asks the guest itself
+   before an agent's mouse input (asb_input_several_unconfirmed). */
 static void idd_settle_extras(VmDisplayIdd *d, BOOL gone)
 {
     AsbHeadlessTarget target = {0};
@@ -3671,15 +3672,15 @@ static void idd_settle_extras(VmDisplayIdd *d, BOOL gone)
         asb_input_set_several_displays(input, FALSE);
         InterlockedExchange(&d->extras_seen, 0);
     } else {
-        asb_input_expire_several_displays(input, 15000);
+        asb_input_several_unconfirmed(input);
     }
     asb_input_release(input);
 }
 
 static void idd_await_extras_gone(VmDisplayIdd *d, SOCKET s, DisplayControlPacket *packet,
-                                  int *have, LONG awaited, DWORD timeout_ms)
+                                  int *have, DWORD timeout_ms)
 {
-    BOOL gone = FALSE;
+    BOOL gone = FALSE, marked = FALSE;
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
     while (!gone && GetTickCount64() < deadline) {
         fd_set readable;
@@ -3697,9 +3698,9 @@ static void idd_await_extras_gone(VmDisplayIdd *d, SOCKET s, DisplayControlPacke
         *have = 0;
         if (packet->magic != DISPLAY_CONTROL_MAGIC) break;
         if (packet->version != DISPLAY_CONTROL_VERSION) continue;
-        if (packet->type == DISPLAY_CONTROL_RESULT && packet->index < ASB_DISPLAY_MAX)
-            awaited &= ~(LONG)(1u << packet->index);
-        else if (packet->type == DISPLAY_CONTROL_STATE && !awaited)
+        if (packet->type == DISPLAY_CONTROL_RESULT && !packet->index)
+            marked = TRUE;
+        else if (packet->type == DISPLAY_CONTROL_STATE && marked)
             gone = ((packet->status | packet->width) & ((1u << ASB_DISPLAY_MAX) - 2u)) == 0;
     }
     idd_settle_extras(d, gone);
@@ -3865,17 +3866,15 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                attaching it though no STATE has shown it yet. */
             LONG plugged = (InterlockedCompareExchange(&d->plugged_mask, 0, 0) |
                             InterlockedCompareExchange(&d->intent_mask, 0, 0) | plugs_out) & ~1L;
-            LONG awaited = 0;
             for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i)
-                if (plugged & (LONG)(1u << i)) {
-                    ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, i, 0, 0, 0);
-                    if (ok) awaited |= (LONG)(1u << i);
-                }
+                if (plugged & (LONG)(1u << i)) ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, i, 0, 0, 0);
+            /* The mark: refused at once, after the UNPLUGs before it. */
+            if (ok) ok = idd_control_send(s, DISPLAY_CONTROL_UNPLUG, 0, 0, 0, 0);
             /* Up to 2 seconds for the guest to show the extras gone: the VM's
                input session then stops holding back an older helper's mouse
                input, which no viewer would clear later. */
             if (plugged || InterlockedCompareExchange(&d->extras_seen, 0, 0))
-                idd_await_extras_gone(d, s, &packet, &have, awaited, ok ? 2000 : 0);
+                idd_await_extras_gone(d, s, &packet, &have, ok ? 2000 : 0);
         }
         EnterCriticalSection(&d->frame_cs);
         d->control_socket = INVALID_SOCKET;
@@ -3890,8 +3889,8 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
             PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
         for (int wait = 0; wait < 1000 && !d->stop; wait += 500) Sleep(500);
     }
-    /* Display 1 closed without a control connection to ask: the session's
-       flag lapses as above. */
+    /* Display 1 closed without a control connection to ask: the session
+       keeps its hold and asks the guest itself, as above. */
     if (!d->display_index && InterlockedCompareExchange(&d->extras_seen, 0, 0))
         idd_settle_extras(d, FALSE);
     WSACleanup();
@@ -4877,19 +4876,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 ReleaseSRWLockExclusive(&d->input_lock);
                 if (!current) idd_disengage(d);
-            }
-            /* Releases no connection could carry go on this one, but not
-               for a button this window has pressed again since. */
-            for (UINT button = INPUT_BTN_LEFT; wp && d->stranded_buttons && button <= INPUT_BTN_MIDDLE; button++) {
-                UINT bit = 1u << button;
-                DWORD error = 0;
-                if (!(d->stranded_buttons & bit)) continue;
-                if (!(d->mouse_buttons & bit)) {
-                    AcquireSRWLockExclusive(&d->input_lock);
-                    error = send_input_error_locked(d, INPUT_MOUSE_BUTTON, button, 0, 0);
-                    ReleaseSRWLockExclusive(&d->input_lock);
-                }
-                if (!error || error == ERROR_ACCESS_DENIED) d->stranded_buttons &= ~bit;
             }
             idd_cancel_mouse_sync(d);
             idd_update_kbd_hook(d);
