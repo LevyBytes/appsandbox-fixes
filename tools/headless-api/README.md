@@ -475,10 +475,10 @@ effects cannot be told apart in a screenshot, send one action per request.
 An older Windows guest input helper also answers every mouse move, press and
 scroll `409 input_withheld` while the guest has extra displays; update the
 guest's input helper to send mouse input there. When the message says some
-releases could not be sent yet, they are sent before any further input, or
-the guest's input helper releases the keys and buttons it injected when that
-connection ends. The guest's input helper does not report whether Windows
-accepted them.
+releases could not be sent yet, they are sent before any further input, and
+a guest input helper of this version also releases the keys and buttons it
+injected when that connection ends; an older helper does not. The guest's
+input helper does not report whether Windows accepted them.
 
 ## SSH and key deployment
 

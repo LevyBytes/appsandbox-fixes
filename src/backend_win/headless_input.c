@@ -242,6 +242,10 @@ ASB_API DWORD asb_input_claim(AsbInputSession *s,const AsbInputStatus *labels)
             s->labels=*labels;
         }
         error=asb_input_router_request(&s->router,work);
+        /* A hand over whose releases could not be sent forgot them: the
+           connection ends, so the guest's helper releases what it injected
+           before anyone sends more input. */
+        if (error==ERROR_WRITE_FAULT && s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
     }
     while (!error && !s->retired && s->router.transition && GetTickCount64()<deadline)
         SleepConditionVariableSRW(&s->changed,&s->lock,100,0);
@@ -263,6 +267,8 @@ ASB_API DWORD asb_input_control(AsbInputSession *s,UINT32 command,UINT32 work)
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired?ERROR_NOT_READY:asb_input_router_control(&s->router,command,work);
+    /* As in asb_input_claim: a failed hand over ends the connection. */
+    if (error==ERROR_WRITE_FAULT && s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
     if (error==ERROR_WRITE_FAULT && s->connection==INVALID_SOCKET && command!=ASB_INPUT_USER_GRANT) error=0;
     WakeAllConditionVariable(&s->changed);
     ReleaseSRWLockExclusive(&s->lock);

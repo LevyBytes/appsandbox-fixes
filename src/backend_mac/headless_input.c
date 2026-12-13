@@ -200,6 +200,9 @@ uint32_t asb_mac_input_claim(AsbMacInput *s,const AsbMacInputStatus *labels)
             s->labels.width=width;s->labels.height=height;
         }
         error=asb_input_router_request(&s->router,work);
+        /* A hand over whose releases could not be sent forgot them: the
+           connection ends, so the guest's helper releases what it injected. */
+        if (error==ASB_WRITE && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     }
     while (!error && !s->retired && s->router.transition && asb_mac_milliseconds()<deadline) wait_changed(s,100);
     if (!error && s->retired) error=ASB_NOT_READY;
@@ -215,6 +218,8 @@ uint32_t asb_mac_input_control(AsbMacInput *s,uint32_t command,uint32_t work)
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
     uint32_t error=s->retired?ASB_NOT_READY:asb_input_router_control(&s->router,command,work);
+    /* As in claiming: a failed hand over ends the connection. */
+    if (error==ASB_WRITE && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     if (error==ASB_WRITE && s->fd<0 && command!=ASB_INPUT_USER_GRANT) error=0;
     pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);return error;
 }

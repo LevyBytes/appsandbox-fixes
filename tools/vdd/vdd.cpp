@@ -1883,8 +1883,16 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         return TRUE;
     }
     /* Present from here: an UNPLUG that cancels the plug meanwhile does not
-       make the monitor being attached look absent. */
+       make the monitor being attached look absent. One that came before it
+       is seen by the check that follows, and no monitor is attached. */
     ctx->arriving = TRUE;
+    if (!InterlockedCompareExchange(&ctx->plugged, 0, 0)) {
+        ctx->arriving = FALSE;
+        ctx->plugRetrying = FALSE;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_STATE, 0, STATUS_SUCCESS);
+        return TRUE;
+    }
     ReleaseSRWLockExclusive(&ctx->swapLock);
     NTSTATUS status = VddCreateMonitor(ctx, ctx->plugWidth, ctx->plugHeight, FALSE, ctx->plugRefresh);
     AcquireSRWLockExclusive(&ctx->swapLock);
@@ -1894,11 +1902,13 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
            ctx->plugWidth, ctx->plugHeight, ctx->plugRefresh, status);
     if (!NT_SUCCESS(status)) {
         /* Keep the request and try again; the host hears of the first failure
-           only, then of the success. An UNPLUG from the host ends the tries. */
+           only, then of the success. An UNPLUG from the host ends the tries.
+           Every failed try still sends a STATE: the display, shown arriving
+           meanwhile, is absent again. */
         BOOL first = !ctx->plugRetrying;
         ctx->plugRetrying = TRUE;
         if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
-        if (first) VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
+        VddSendControlState(ctx->pDevice, first ? DISPLAY_CONTROL_RESULT : DISPLAY_CONTROL_STATE, ctx->index, status);
         return TRUE;
     }
     ctx->plugRetrying = FALSE;
