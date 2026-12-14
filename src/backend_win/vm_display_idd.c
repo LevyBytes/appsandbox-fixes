@@ -140,6 +140,7 @@ typedef struct AudioFrameHeader {
 #define WM_IDD_SET_DISPLAYS     (WM_USER + 113) /* display 1: wp = wanted display count */
 #define WM_IDD_EXTRA_CLOSED     (WM_USER + 114) /* display 1: wp = index of a window the user closed */
 #define WM_IDD_EXTRA_FAILED     (WM_USER + 115) /* display 1: wp = index of a window that could not open */
+#define WM_IDD_TAKE_MOUSE       (WM_USER + 116) /* wp, lp = screen point where the pointer enters this window */
 
 /* Timer for Present cadence when no frames arrive */
 #define IDT_PRESENT     2001
@@ -216,6 +217,12 @@ typedef struct {
     BOOL acquired;
     ULONGLONG screenshot_yielded;
 } IddSharedSlot;
+
+/* A display window of a VM that can take the pointer: its picture on the
+   screen, its display and that display's size, by VM (group). */
+typedef struct { UINT_PTR group; HWND hwnd; RECT picture; UINT display_index; UINT frame_size; } IddPeer;
+/* A question to the guest: is the pointer on this window's display? */
+typedef struct { IddPeer peer; UINT32 id; BOOL answered; } IddFollow;
 
 struct VmDisplayIdd {
     AsbInputSession *input;
@@ -331,6 +338,25 @@ struct VmDisplayIdd {
        every key but Alt+Tab to the guest. Losing activation (Alt+Tab) ends it;
        becoming active again does not start it, a click on the picture does. */
     BOOL           engaged;
+    /* The pointer moves between the VM's windows while engaged, as the guest
+       moves it between its displays: display 1's token names the VM's
+       windows; after movement past the picture's edge the window asks the
+       guest which display has the pointer (follow, until follow_deadline,
+       not again before follow_next_at, or once the buttons are up after a
+       drag); a window that passed the hold on stops edge movement until
+       handoff_until; and a window given the hold engages at take_point once
+       it is active, until take_deadline. */
+    UINT_PTR       peer_group;
+    IddFollow      follow[ASB_DISPLAY_MAX];
+    UINT           follow_count;
+    BOOL           follow_pending;
+    BOOL           follow_after_drag;
+    ULONGLONG      follow_deadline;
+    ULONGLONG      follow_next_at;
+    ULONGLONG      handoff_until;
+    BOOL           take_pending;
+    POINT          take_point;
+    ULONGLONG      take_deadline;
 
     /* Keyboard hotkey handling */
     wchar_t        vhdx_path[MAX_PATH]; /* copy of vm->vhdx_path for settings file */
@@ -443,6 +469,13 @@ static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
 static HWND g_mouse_capture_hwnd;
+
+/* Every open display window that can take the pointer (IddPeer). Each window
+   writes only its own entry, on its own thread, and another window is
+   reached only through its HWND. */
+#define IDD_MAX_PEERS 64
+static SRWLOCK g_peer_lock = SRWLOCK_INIT;
+static IddPeer g_peers[IDD_MAX_PEERS];
 
 /* Listbox subclass — handles Ctrl+A / Ctrl+C */
 static LRESULT CALLBACK idd_log_listbox_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -722,6 +755,131 @@ static BOOL idd_clip_mouse(VmDisplayIdd *d)
     RECT rc;
     if (!idd_picture_screen_rect(d, &rc)) return FALSE;
     return ClipCursor(&rc);
+}
+
+static void idd_peer_remove(HWND hwnd)
+{
+    if (!hwnd) return;
+    AcquireSRWLockExclusive(&g_peer_lock);
+    for (UINT i = 0; i < IDD_MAX_PEERS; ++i)
+        if (g_peers[i].hwnd == hwnd) ZeroMemory(&g_peers[i], sizeof(g_peers[i]));
+    ReleaseSRWLockExclusive(&g_peer_lock);
+}
+
+/* Publishes this window's picture while it can take the pointer: shown, not
+   minimized, connected and drawn. Called on the window's own thread. */
+static void idd_peer_publish(VmDisplayIdd *d)
+{
+    RECT rc = {0};
+    HWND hwnd = d->hwnd;
+    BOOL ready = hwnd && !d->stop && d->frame_connected && IsWindowVisible(hwnd) &&
+                 !IsIconic(hwnd) && InterlockedCompareExchange(&d->rendered_size, 0, 0) &&
+                 idd_picture_screen_rect(d, &rc);
+    if (!ready) {
+        idd_peer_remove(hwnd);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_peer_lock);
+    {
+        UINT slot = IDD_MAX_PEERS, empty = IDD_MAX_PEERS;
+        for (UINT i = 0; i < IDD_MAX_PEERS; ++i) {
+            if (g_peers[i].hwnd == hwnd) slot = i;
+            else if (!g_peers[i].hwnd && empty == IDD_MAX_PEERS) empty = i;
+        }
+        if (slot == IDD_MAX_PEERS) slot = empty;
+        if (slot < IDD_MAX_PEERS) {
+            g_peers[slot].group = d->peer_group;
+            g_peers[slot].hwnd = hwnd;
+            g_peers[slot].picture = rc;
+            g_peers[slot].display_index = d->display_index;
+            g_peers[slot].frame_size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_peer_lock);
+}
+
+static LONG idd_clamp(LONG v, LONG lo, LONG hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* The guest moves its pointer between its displays by its own layout when
+   movement is pushed past this picture's edge. The window then asks the
+   guest where the pointer is on each other display of the VM, and the window
+   whose display has it takes the pointer at the same place. */
+static void idd_follow_start(VmDisplayIdd *d)
+{
+    static volatile LONG follow_ids;
+    UINT count = 0;
+    IddPeer peers[ASB_DISPLAY_MAX];
+    ULONGLONG now = GetTickCount64();
+    /* A question asked too soon after the last one waits, so a drag that
+       ended still gets its answer. */
+    if (d->follow_pending || now < d->follow_next_at) return;
+    d->follow_after_drag = FALSE;
+    if (d->stop || !d->engaged) return;
+    AcquireSRWLockShared(&g_peer_lock);
+    for (UINT i = 0; i < IDD_MAX_PEERS && count < ASB_DISPLAY_MAX; ++i)
+        if (g_peers[i].hwnd && g_peers[i].hwnd != d->hwnd && g_peers[i].group == d->peer_group)
+            peers[count++] = g_peers[i];
+    ReleaseSRWLockShared(&g_peer_lock);
+    if (!count) return;
+    d->follow_next_at = now + 50;
+    d->follow_count = 0;
+    AcquireSRWLockExclusive(&d->input_lock);
+    if (d->engaged_mouse >= INPUT_MOUSE_DISPLAY_VERSION) {
+        for (UINT i = 0; i < count; ++i) {
+            /* Bit 29 keeps these apart from the ids of the window's own
+               position query, which counts up from 1. */
+            UINT32 id = ((UINT32)InterlockedIncrement(&follow_ids) & 0x1FFFFFFFu) | 0x20000000u;
+            if (!send_input_locked(d, INPUT_MOUSE_POSITION_QUERY, id, peers[i].display_index, 0)) continue;
+            d->follow[d->follow_count].peer = peers[i];
+            d->follow[d->follow_count].id = id;
+            d->follow[d->follow_count].answered = FALSE;
+            d->follow_count++;
+        }
+    }
+    ReleaseSRWLockExclusive(&d->input_lock);
+    if (d->follow_count) {
+        d->follow_pending = TRUE;
+        d->follow_deadline = now + 250;
+    }
+}
+
+/* Takes the guest's answers; called from the window's timer. */
+static void idd_follow_poll(VmDisplayIdd *d)
+{
+    UINT open = 0;
+    BOOL found = FALSE;
+    if (!d->follow_pending) {
+        if (d->follow_after_drag && !d->mouse_buttons) idd_follow_start(d);
+        return;
+    }
+    for (UINT i = 0; i < d->follow_count; ++i) {
+        IddFollow *f = &d->follow[i];
+        InputPacket reply = {0};
+        UINT w = LOWORD(f->peer.frame_size), h = HIWORD(f->peer.frame_size);
+        if (f->answered) continue;
+        if (!asb_input_take_reply(d->input, INPUT_MOUSE_POSITION_REPLY, f->id, &reply)) {
+            ++open;
+            continue;
+        }
+        f->answered = TRUE;
+        if (found || !d->engaged || d->mouse_buttons || !w || !h ||
+            reply.param1 >= w || reply.param2 >= h) continue;
+        {
+            const RECT *r = &f->peer.picture;
+            LONG x = r->left + (LONG)(((double)reply.param1 + 0.5) * (r->right - r->left) / w);
+            LONG y = r->top + (LONG)(((double)reply.param2 + 0.5) * (r->bottom - r->top) / h);
+            if (PostMessageW(f->peer.hwnd, WM_IDD_TAKE_MOUSE, (WPARAM)(LONG_PTR)x, (LPARAM)y)) {
+                d->handoff_until = GetTickCount64() + 500;
+                found = TRUE;
+            }
+        }
+    }
+    /* The pointer is on one display only: once a window has it, answers
+       still to come are not needed. */
+    if (found || !open || GetTickCount64() > d->follow_deadline) d->follow_pending = FALSE;
 }
 
 static void idd_cancel_mouse_sync(VmDisplayIdd *d)
@@ -1286,6 +1444,31 @@ static void idd_disengage(VmDisplayIdd *d)
     idd_update_kbd_hook(d);
     idd_update_relative_mouse(d);
     PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
+}
+
+/* Engages this window at the point where another window of the VM passed the
+   pointer on, once this window is active. The hold moves to this picture
+   first, so the pointer can be placed in it. */
+static void idd_take_mouse(VmDisplayIdd *d)
+{
+    RECT rc;
+    POINT at;
+    if (!d->take_pending) return;
+    if (GetTickCount64() > d->take_deadline || d->stop) {
+        d->take_pending = FALSE;
+        return;
+    }
+    if (!idd_engage_allowed(d) || !idd_picture_screen_rect(d, &rc)) return;
+    d->take_pending = FALSE;
+    at.x = idd_clamp(d->take_point.x, rc.left, rc.right - 1);
+    at.y = idd_clamp(d->take_point.y, rc.top, rc.bottom - 1);
+    {
+        POINT client = at;
+        ScreenToClient(d->render_hwnd, &client);
+        if (!idd_engage(d, MAKELPARAM((WORD)(SHORT)client.x, (WORD)(SHORT)client.y))) return;
+    }
+    SetCursorPos(at.x, at.y);
+    idd_update_relative_mouse(d);
 }
 
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
@@ -4693,10 +4876,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         KillTimer(hwnd, IDT_PRESENT);
         if (d) idd_remove_kbd_hook(d);  /* safety net if WM_CLOSE was bypassed */
+        idd_peer_remove(hwnd);
         if (d) {
             agent_overlay_destroy(d->agent_overlay);
             d->agent_overlay = NULL;
             d->stop = TRUE;
+            d->take_pending = FALSE;
             idd_update_relative_mouse(d);
         }
         if (d) d->hwnd = NULL;
@@ -4834,6 +5019,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (!EqualRect(&want, &have)) idd_update_relative_mouse(d);
                 }
             }
+            idd_peer_publish(d);
+            if (d->engaged) idd_follow_poll(d);
+            else d->follow_pending = d->follow_after_drag = FALSE;
+            if (d->take_pending && GetTickCount64() > d->take_deadline) d->take_pending = FALSE;
             {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
                 agent_overlay_update(d->agent_overlay, d->agent_control,
@@ -4945,6 +5134,20 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) idd_disengage(d);
         return 0;
 
+    case WM_IDD_TAKE_MOUSE:
+        /* Another window of this VM, engaged, passed the pointer on at its
+           edge: this window becomes active and engages where it entered. */
+        if (d && !d->stop) {
+            d->take_point.x = (LONG)(INT_PTR)wp;
+            d->take_point.y = (LONG)lp;
+            d->take_deadline = GetTickCount64() + 1000;
+            d->take_pending = TRUE;
+            if (IsIconic(hwnd)) d->take_pending = FALSE;
+            else SetForegroundWindow(hwnd);
+            idd_take_mouse(d);
+        }
+        return 0;
+
     case WM_IDD_INPUT_READY:
         if (d && !d->stop) {
             /* A new input connection knows no position for this window: it
@@ -5024,6 +5227,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 idd_flush_mouse_buttons(d);
             }
             idd_update_relative_mouse(d);
+            if (d->input_focused) idd_take_mouse(d);
         }
         break;
 
@@ -5048,8 +5252,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                        in the picture: movement pushed outward at an edge is
                        also sent as raw movement, for games that read the
                        mouse directly. Other movement goes as positions. */
-                    RECT rc;
-                    POINT at;
+                    RECT rc = {0};
+                    POINT at = {0};
                     if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) ||
                         !GetCursorPos(&at) || !idd_picture_screen_rect(d, &rc)) {
                         dx = dy = 0;
@@ -5074,8 +5278,21 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 } else {
                     d->raw_absolute_valid = FALSE;
                 }
+                /* The pointer has been passed to another window of the VM:
+                   this one no longer moves it. */
+                if (GetTickCount64() < d->handoff_until) dx = dy = 0;
                 if (dx || dy) {
                     send_input(d, INPUT_MOUSE_RELATIVE, (UINT32)dx, (UINT32)dy, 0);
+                    /* As between monitors: movement past the edge may have
+                       taken the guest's pointer onto another display, whose
+                       window then takes the host pointer. The guest then
+                       hides the cursor on this display, which puts this
+                       window in relative mode, so it asks in that mode too:
+                       a game that hides the cursor keeps it on its own
+                       display, and no window takes it. During a drag the
+                       pointer stays in this window until the buttons are up. */
+                    if (d->mouse_buttons) d->follow_after_drag = TRUE;
+                    else idd_follow_start(d);
                 }
             }
         }
@@ -5096,7 +5313,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!d->relative_mouse && !d->cursor_visible)
                 idd_update_relative_mouse(d);
 
-            if (d->engaged && !d->relative_mouse && !d->mouse_sync_pending) {
+            /* Not while the guest is asked which display has its pointer
+               (follow_pending): a position here would bring it back. */
+            if (d->engaged && !d->relative_mouse && !d->mouse_sync_pending &&
+                !d->follow_pending && GetTickCount64() >= d->handoff_until) {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
                 send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
             }
@@ -5262,6 +5482,7 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->agent_finished = TRUE;
     d->display_index      = index;
     d->owner              = owner;
+    d->peer_group         = owner ? owner->token : d->token;
     /* Another display's window starts with display 1's Match window size. */
     if (owner) d->size_mode = owner->size_mode;
     d->control_socket     = INVALID_SOCKET;
