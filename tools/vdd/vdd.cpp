@@ -1858,7 +1858,8 @@ static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     return STATUS_SUCCESS;
 }
 
-static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status);
+static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status,
+                                BOOL removal = FALSE);
 
 /* Plugs or unplugs an extra display (index 1 or more) to match what the host
    asked for. Returns TRUE when the display is unplugged, or when this call
@@ -1866,8 +1867,9 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
 static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
 {
     if (!ctx->index) return FALSE;
-    BOOL wanted = InterlockedCompareExchange(&ctx->plugged, 0, 0) != 0;
     AcquireSRWLockExclusive(&ctx->swapLock);
+    /* A new PLUG can still cancel a queued departure up to this point. */
+    BOOL wanted = InterlockedCompareExchange(&ctx->plugged, 0, 0) != 0;
     IDDCX_MONITOR monitor = ctx->hMonitor;
     if (ctx->swapChanging || wanted == (monitor != NULL)) {
         BOOL deferred = ctx->swapChanging && wanted != (monitor != NULL);
@@ -1895,7 +1897,9 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         ReleaseSRWLockExclusive(&ctx->swapLock);
         if (!NT_SUCCESS(status) && ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
-        VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
+        /* A replacement PLUG needs its own arrival result. A departure
+           that failed left the original monitor present. */
+        VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status, TRUE);
         return TRUE;
     }
     /* Present from here: an UNPLUG that cancels the plug meanwhile does not
@@ -2635,7 +2639,8 @@ static UINT VddPluggedMask(VDD_DEVICE_CONTEXT* device)
 
 /* Sends RESULT (when type is DISPLAY_CONTROL_RESULT) and then STATE to the
    connected host, if one is connected. */
-static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status)
+static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status,
+                                BOOL removal)
 {
     DisplayControlPacket packet[2] = {};
     int count = 0;
@@ -2657,6 +2662,15 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     AcquireSRWLockExclusive(&device->controlSendLock);
     UINT present, intent;
     VddStateMasks(device, &present, &intent);
+    /* RESULT identifies only the slot. Do not let an old departure answer
+       a successor's PLUG. If departure failed the monitor is still there. */
+    if (removal && (intent & (1u << index))) {
+        if (present & (1u << index)) packet[0].status = STATUS_SUCCESS;
+        else {
+            packet[0] = packet[1];
+            count = 1;
+        }
+    }
     packet[count - 1].status = present;
     packet[count - 1].width = intent;
     if (device->hControlConn &&
@@ -2668,9 +2682,9 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     ReleaseSRWLockExclusive(&device->controlSendLock);
 }
 
-static void VddRequestPlug(VDD_DISPLAY* display, BOOL plug)
+static void VddRequestUnplug(VDD_DISPLAY* display)
 {
-    InterlockedExchange(&display->plugged, plug ? 1 : 0);
+    InterlockedExchange(&display->plugged, 0);
     if (display->hDisplayWork) WdfWorkItemEnqueue(display->hDisplayWork);
 }
 
@@ -2685,7 +2699,7 @@ static void VddUnplugExtras(VDD_DEVICE_CONTEXT* device)
         /* Wanted, or still present after a failed departure. */
         if (InterlockedCompareExchange(&display->plugged, 0, 0) || present) {
             VddLog("Control: host gone, unplugging display %u", i);
-            VddRequestPlug(&device->display[i], FALSE);
+            VddRequestUnplug(&device->display[i]);
         }
     }
 }
@@ -2703,18 +2717,18 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         return;
     }
     VDD_DISPLAY* display = &device->display[index];
-    BOOL present = (VddPluggedMask(device) & (1u << index)) != 0;
     if (packet->type == DISPLAY_CONTROL_UNPLUG) {
+        BOOL present = (VddPluggedMask(device) & (1u << index)) != 0;
         VddLog("Control: unplug display %u", index);
         if (!present) {
             /* Not there: this also ends a plug still being retried. The
                display work still runs (after any run under way), so a
                monitor a plug in progress attaches is removed again. */
-            VddRequestPlug(display, FALSE);
+            VddRequestUnplug(display);
             VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
             return;
         }
-        VddRequestPlug(display, FALSE);
+        VddRequestUnplug(display);
         return;
     }
     UINT refresh = packet->refresh ? packet->refresh : 60;
@@ -2743,16 +2757,14 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
     display->plugWidth = packet->width;
     display->plugHeight = packet->height;
     display->plugRefresh = refresh;
+    /* Publish intent with the mode and test the actual monitor under the
+       same lock used to commit departure. A departing handle is not reusable. */
+    InterlockedExchange(&display->plugged, 1);
+    BOOL ready = display->hMonitor && !display->departing && !display->arriving;
     ReleaseSRWLockExclusive(&display->swapLock);
-    if (present) {
-        /* Already there (perhaps a removal still being retried): keep it,
-           which ends that removal. The display work still runs, so a
-           departure already under way is followed by a new plug. */
-        VddRequestPlug(display, TRUE);
+    WdfWorkItemEnqueue(display->hDisplayWork);
+    if (ready)
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
-        return;
-    }
-    VddRequestPlug(display, TRUE);
 }
 
 /* Reads one host's control packets until it disconnects or the driver stops. */

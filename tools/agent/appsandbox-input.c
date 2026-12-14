@@ -339,10 +339,11 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         if (pkt->param2 && !pointer_placed(mouse_version, map)) { map->withheld = TRUE; return; }
         if (pkt->param2) map->move_failed = FALSE;
         result = SendInput(1, &inp, sizeof(INPUT));
-        if (result == 0)
+        if (result == 0) {
+            map->withheld = TRUE;
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
                        pkt->param1, pkt->param2, GetLastError());
-        else if (pkt->param2) map->buttons |= 1u << pkt->param1;
+        } else if (pkt->param2) map->buttons |= 1u << pkt->param1;
         else map->buttons &= ~(1u << pkt->param1);
         break;
     }
@@ -353,9 +354,11 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
         inp.mi.mouseData = (DWORD)(INT32)pkt->param1;
         result = SendInput(1, &inp, sizeof(INPUT));
-        if (result == 0)
+        if (result == 0) {
+            map->withheld = TRUE;
             input_log("SendInput(MOUSE_WHEEL delta=%d) failed: %lu",
                        (INT32)pkt->param1, GetLastError());
+        }
         break;
     }
     case INPUT_KEY: {
@@ -574,7 +577,23 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                inherited from the previous connection. */
             release_mouse_buttons(&displays, *pending_buttons);
             *pending_buttons &= displays.buttons;
-            if (*pending_buttons) { displays.withheld = TRUE; continue; }
+            if (*pending_buttons) {
+                if (pkt.type == INPUT_MOUSE_MOVE) {
+                    /* A click sends its press before the next barrier. Retry
+                       this position once the inherited release succeeds. */
+                    displays.last_move = pkt;
+                    displays.pointer_unplaced = TRUE;
+                    displays.moved_relative = FALSE;
+                    displays.move_failed = TRUE;
+                } else {
+                    if (pkt.type == INPUT_MOUSE_RELATIVE) {
+                        displays.pointer_unplaced = TRUE;
+                        displays.moved_relative = TRUE;
+                    }
+                    displays.withheld = TRUE;
+                }
+                continue;
+            }
         }
         if (pkt.type == INPUT_MOUSE_CAPABILITIES) {
             supports_withheld = (pkt.param1 & INPUT_MOUSE_REPLY_WITHHELD) != 0;
