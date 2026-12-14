@@ -299,11 +299,20 @@ static void VddCloseConn(AsbConn* volatile* pc)
 
 /* One-shot transport backend selection (PC AF_HYPERV vs Mac ivshmem). Done off the loader lock
    (in the network thread, never in DllMain) since the ivshmem probe enumerates device interfaces. */
-static volatile LONG g_transportInited = 0;
+static INIT_ONCE g_transportInit = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK VddTransportInitOnce(PINIT_ONCE once, PVOID parameter, PVOID* context)
+{
+    UNREFERENCED_PARAMETER(once);
+    UNREFERENCED_PARAMETER(parameter);
+    UNREFERENCED_PARAMETER(context);
+    asb_transport_init();   /* selects ivshmem if the host published the directory, else AF_HYPERV */
+    return TRUE;
+}
+/* Every caller, the network and control threads alike, returns only once the
+   backend is selected. */
 static void VddEnsureTransportInit(void)
 {
-    if (InterlockedCompareExchange(&g_transportInited, 1, 0) == 0)
-        asb_transport_init();   /* selects ivshmem if the host published the directory, else AF_HYPERV */
+    InitOnceExecuteOnce(&g_transportInit, VddTransportInitOnce, NULL, NULL);
 }
 
 static DWORD WINAPI VddNetworkThread(LPVOID lpParameter)
@@ -1893,13 +1902,15 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_STATE, 0, STATUS_SUCCESS);
         return TRUE;
     }
+    /* The mode of one PLUG, written together under this lock. */
+    UINT plugWidth = ctx->plugWidth, plugHeight = ctx->plugHeight, plugRefresh = ctx->plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
-    NTSTATUS status = VddCreateMonitor(ctx, ctx->plugWidth, ctx->plugHeight, FALSE, ctx->plugRefresh);
+    NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh);
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->arriving = FALSE;
     ReleaseSRWLockExclusive(&ctx->swapLock);
     VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
-           ctx->plugWidth, ctx->plugHeight, ctx->plugRefresh, status);
+           plugWidth, plugHeight, plugRefresh, status);
     if (!NT_SUCCESS(status)) {
         /* Keep the request and try again; the host hears of the first failure
            only, then of the success. An UNPLUG from the host ends the tries.
@@ -2715,9 +2726,11 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
+    AcquireSRWLockExclusive(&display->swapLock);
     display->plugWidth = packet->width;
     display->plugHeight = packet->height;
     display->plugRefresh = refresh;
+    ReleaseSRWLockExclusive(&display->swapLock);
     if (present) {
         /* Already there (perhaps a removal still being retried): keep it,
            which ends that removal. The display work still runs, so a

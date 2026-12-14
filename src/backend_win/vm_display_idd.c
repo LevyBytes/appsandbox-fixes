@@ -388,7 +388,7 @@ struct VmDisplayIdd {
     volatile LONG  requested_count;       /* count asked for by the VM list, not yet applied; 0 = none */
     SRWLOCK        request_lock;          /* orders requested_count's hand over with the close-time save */
     BOOL           request_closed;        /* display 1 takes no more counts; the VM list saves them */
-    BOOL           placement_hold;        /* a saved place was restored: the first guest size does not resize */
+    BOOL           placement_hold;        /* a saved place, or display 1's window size, was taken: the first guest size does not resize */
     ULONGLONG      extra_retry_at[ASB_DISPLAY_MAX]; /* display 1: no new window for that display before this tick */
     DWORD          extra_backoff[ASB_DISPLAY_MAX];  /* display 1: the next wait after a failed open, in ms */
 };
@@ -647,18 +647,16 @@ static DWORD send_input_error_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT3
         (d->display_index || InterlockedCompareExchange(&d->extras_seen,0,0)))
         return ERROR_NOT_SUPPORTED;
     InputPacket packet={INPUT_MAGIC,type,p1,p2,p3};
+    /* A release ends this window's own press only, on whichever connection
+       is current, or is kept and sent before any other input (an older
+       guest helper does not release a button when its connection ends). */
+    if (release) return asb_input_release_for(d->input,(UINT32)d->token,p1);
     /* Mouse input goes only on the connection the window engaged on, while
        control has not changed hands since: otherwise the guest knows no
        position for it, so it is dropped and the window disengages, to be
        engaged again by a click, which sends one. */
-    DWORD error=mouse ? asb_input_send_on(d->input,d->engaged_socket,d->engaged_generation,&packet) :
+    DWORD error=mouse ? asb_input_send_on(d->input,d->engaged_socket,d->engaged_generation,(UINT32)d->token,&packet) :
         asb_input_send(d->input,FALSE,0,&packet);
-    /* A release the engaged connection can no longer carry goes on the
-       current one, as the user's input: an older guest helper does not
-       release a button when its connection ends. The router refuses it
-       while the agent has control, whose hand over released the buttons. */
-    if (release && error==ERROR_NOT_READY)
-        error=asb_input_send(d->input,FALSE,0,&packet);
     if (mouse && error==ERROR_NOT_READY && d->engaged && d->hwnd)
         PostMessageW(d->hwnd,WM_IDD_RELEASE_MOUSE,0,0);
     return error;
@@ -818,15 +816,10 @@ static void idd_flush_mouse_buttons(VmDisplayIdd *d)
 {
     for (UINT button = INPUT_BTN_LEFT; button <= INPUT_BTN_MIDDLE; button++) {
         if (d->mouse_buttons & (1u << button)) {
-            DWORD error;
+            /* The session keeps a release no connection can carry yet
+               (asb_input_release_for). */
             AcquireSRWLockExclusive(&d->input_lock);
-            error = send_input_error_locked(d, INPUT_MOUSE_BUTTON, button, 0, 0);
-            /* No connection could carry it: the VM's input session sends it
-               before any other input from any window or the agent, since an
-               older guest helper does not release it when its connection
-               ends. Refused while the agent has control, it is not kept:
-               that hand over released the buttons. */
-            if (error && error != ERROR_ACCESS_DENIED && d->input) asb_input_defer_release(d->input, button);
+            send_input_error_locked(d, INPUT_MOUSE_BUTTON, button, 0, 0);
             ReleaseSRWLockExclusive(&d->input_lock);
         }
     }
@@ -3628,8 +3621,22 @@ static BOOL idd_control_send(SOCKET s, UINT type, UINT index, UINT width, UINT h
         packet.height = height;
         packet.refresh = refresh;
     }
+    /* The socket does not block: a guest that stops reading fails the send
+       after a second, so display 1's close never waits on it unbounded. */
+    ULONGLONG deadline = GetTickCount64() + 1000;
     while (remaining > 0) {
         int n = send(s, p, remaining, 0);
+        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set writable;
+            ULONGLONG now = GetTickCount64();
+            struct timeval wait = {0, 0};
+            if (now >= deadline) return FALSE;
+            wait.tv_usec = (long)(deadline - now) * 1000;
+            FD_ZERO(&writable);
+            FD_SET(s, &writable);
+            if (select(0, NULL, &writable, NULL, &wait) <= 0) return FALSE;
+            continue;
+        }
         if (n <= 0) return FALSE;
         p += n;
         remaining -= n;
@@ -3692,6 +3699,7 @@ static void idd_await_extras_gone(VmDisplayIdd *d, SOCKET s, DisplayControlPacke
         if (n == SOCKET_ERROR) break;
         if (!n) continue;
         n = recv(s, (char *)packet + *have, (int)sizeof(*packet) - *have, 0);
+        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
         if (n <= 0) break;
         *have += n;
         if (*have < (int)sizeof(*packet)) continue;
@@ -3747,6 +3755,12 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         }
         d->control_socket = s;
         LeaveCriticalSection(&d->frame_cs);
+        {
+            /* Sends wait at most a second (idd_control_send); reads follow
+               select, as before. */
+            u_long nonblocking = 1;
+            ioctlsocket(s, FIONBIO, &nonblocking);
+        }
         ok = idd_control_send(s, DISPLAY_CONTROL_HELLO, 0, 0, 0, 0);
         hello_at = GetTickCount64();
         while (ok && !d->stop) {
@@ -3820,6 +3834,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
             if (n == SOCKET_ERROR) break;
             if (!n) continue;
             n = recv(s, (char *)&packet + have, (int)sizeof(packet) - have, 0);
+            if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
             if (n <= 0) break;
             have += n;
             if (have < (int)sizeof(packet)) continue;
@@ -4067,12 +4082,14 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
         IddPlacement place;
         BOOL placed = idd_placement_load(d, &place);
+        BOOL inherited = FALSE;
         /* Another display's window opens at display 1's window size. */
         if (d->owner && d->owner->hwnd) {
             RECT owner_client;
             if (GetClientRect(d->owner->hwnd, &owner_client) && owner_client.right > 0 && owner_client.bottom > 0) {
                 wr.right = owner_client.right;
                 wr.bottom = owner_client.bottom;
+                inherited = TRUE;
             }
         }
         AdjustWindowRectEx(&wr, style, FALSE, exstyle);
@@ -4097,6 +4114,9 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
             placement.rcNormalPosition = place.normal;
             d->placement_hold = SetWindowPlacement(d->hwnd, &placement);
         }
+        /* Display 1's window size, like a saved place, is kept by the first
+           guest size; later ones resize the window as before. */
+        else if (d->hwnd && inherited) d->placement_hold = TRUE;
     }
 
     if (!d->hwnd) {
@@ -4560,9 +4580,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             /* Display 1 closes the VM's other display windows. The guest
                unplugs their monitors once the control connection is gone. */
             if (!d->display_index) {
-                /* The control thread sees stop within 200 ms, sends UNPLUG
-                   for the extras, waits up to 2 seconds for the guest to
-                   show them gone, and ends. */
+                /* The control thread sees stop within a second (a send
+                   gives up after one), sends UNPLUG for the extras, waits up
+                   to 2 seconds for the guest to show them gone, and ends:
+                   a guest that stops reading cannot hold the close. */
                 if (d->control_thread) {
                     idd_join_thread(d->control_thread);
                     CloseHandle(d->control_thread);
@@ -4740,6 +4761,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 idd_update_display_size(d, FALSE);
             idd_poll_mouse_position(d);
             if (!d->display_index) idd_retry_extras(d);
+            /* A count request whose notification could not be posted is
+               applied here, in order with closes as WM_IDD_SET_DISPLAYS does. */
+            if (!d->display_index && !d->stop && InterlockedCompareExchange(&d->requested_count, 0, 0))
+                idd_apply_requested_count(d);
             if (d->engaged && !d->input_sizing) {
                 /* Windows can drop the hold (another program's ClipCursor,
                    a display change); restore it while engaged. */
@@ -5300,6 +5325,7 @@ BOOL vm_display_idd_set_display_count(VmDisplayIdd *display, int count)
        made; later ones come after it (idd_save_requested_count). */
     InterlockedOr(&display->closed_before, InterlockedExchange(&display->user_closed, 0));
     hwnd = *(HWND volatile *)&display->hwnd;
+    /* If the post fails, display 1's timer applies the request. */
     if (hwnd) PostMessageW(hwnd, WM_IDD_SET_DISPLAYS, 0, 0);
     ReleaseSRWLockExclusive(&display->request_lock);
     return TRUE;

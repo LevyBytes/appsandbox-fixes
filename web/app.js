@@ -1311,11 +1311,31 @@ function makeCell(text, title) {
 /* Add Display: the number of displays the VM shows, with buttons to remove
  * and add one. On a running VM the open display window plugs or unplugs a
  * monitor; with the VM off it sets how many it starts with. */
+/* The count each VM was last asked for, until the host's list shows it (or
+ * 5 seconds pass): clicks before that refresh count from it, not from the
+ * row's older count. */
+var displayCountPending = {};
+
 function makeDisplayCell(vm, bld) {
-    var count = vm.displayCount || 1, max = vm.displayMax || 1;
+    var max = vm.displayMax || 1;
+    var pending = displayCountPending[vm.id];
+    if (pending && (pending.count === (vm.displayCount || 1) || Date.now() - pending.at > 5000)) {
+        delete displayCountPending[vm.id];
+        pending = null;
+    }
+    var count = pending ? pending.count : vm.displayCount || 1;
     var unsupported = vm.running && vm.displaysState === 'unsupported';
     var td = document.createElement('td');
     td.className = 'display-cell';
+    function change(delta) {
+        var now = displayCountPending[vm.id];
+        var base = now ? now.count : count;
+        var next = Math.max(1, Math.min(max, base + delta));
+        if (next === base) return;
+        displayCountPending[vm.id] = {count: next, at: Date.now()};
+        shown.textContent = next;
+        sendCmd('setDisplayCount', {vmId: vm.id, count: next});
+    }
     function button(cls, label, text, active, next, title) {
         var btn = document.createElement('button');
         btn.className = 'icon-btn ' + cls + (active ? '' : ' inactive');
@@ -1324,7 +1344,7 @@ function makeDisplayCell(vm, bld) {
         btn.dataset.menuLabel = label;
         btn.setAttribute('aria-label', label);
         btn.title = title;
-        if (active) btn.onclick = function() { sendCmd('setDisplayCount', {vmId: vm.id, count: next}); };
+        if (active) btn.onclick = function() { change(next > count ? 1 : -1); };
         else btn.disabled = true;
         return btn;
     }

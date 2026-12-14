@@ -229,6 +229,10 @@ uint32_t asb_mac_input_send(AsbMacInput *s,int agent,uint32_t lease,const InputP
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
     uint32_t error=s->retired?ASB_NOT_READY:asb_input_router_send(&s->router,agent,lease,packet);
+    /* An agent's input that could not all be written ends the connection:
+       the guest's helper then starts afresh, so a press it held back is not
+       reported to the next batch's barrier. */
+    if (error==ASB_WRITE && agent && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     pthread_mutex_unlock(&s->lock);return error;
 }
 
@@ -242,7 +246,7 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
     if (!error) {
         id=(++s->router.sequence)|0x80000000u;
         InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,id,0};
-        if (!emit(s,&packet)) error=ASB_WRITE;
+        if (!emit(s,&packet)) { error=ASB_WRITE;if (s->fd>=0) shutdown(s->fd,SHUT_RDWR); }
     }
     uint64_t deadline=asb_mac_milliseconds()+timeout;
     while (!error && s->barrier_done!=id && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);

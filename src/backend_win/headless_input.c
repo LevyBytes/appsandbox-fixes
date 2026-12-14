@@ -20,11 +20,17 @@ struct AsbInputSession {
     BOOL several;   /* the guest has had more than one display (display 1's window says) */
     BOOL several_unconfirmed;  /* display 1 closed before the guest showed its extras gone */
     ULONGLONG next_check;      /* when the guest's displays may be asked again */
-    UINT pending_releases;     /* button releases a viewer window could not send: sent before any other input */
+    UINT pending_releases;     /* button releases not sent yet: sent before any other input */
+    UINT32 press_owner[3];     /* who made each button's latest press: a window's token, ASB_PRESS_AGENT, or 0 */
+    UINT32 pending_owner[3];   /* the press each pending release ends */
+    unsigned episodes;         /* viewer windows attached so far */
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
 };
+
+/* The agent's presses; a window's token is odd, so never this. */
+#define ASB_PRESS_AGENT 2u
 
 static SRWLOCK registry_lock=SRWLOCK_INIT;
 static AsbInputSession *sessions[ASB_MAX_VMS];
@@ -149,6 +155,14 @@ static DWORD WINAPI worker(void *context)
         }
         AcquireSRWLockExclusive(&s->lock);
         s->connection=INVALID_SOCKET;s->keyboard=1;s->mouse=0;
+        /* An older guest helper keeps a button down when its connection
+           ends: each press still held is released on the next connection,
+           before any other input, unless a newer press replaces it. */
+        for (uint32_t button=0;button<3;++button)
+            if (s->press_owner[button]) {
+                s->pending_releases|=1u<<button;
+                s->pending_owner[button]=s->press_owner[button];
+            }
         asb_input_router_disconnect(&s->router);
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
@@ -223,7 +237,7 @@ ASB_API void asb_input_viewer(AsbInputSession *s,BOOL attached)
 {
     if (!s) return;
     AcquireSRWLockExclusive(&s->lock);
-    if (attached) ++s->viewers;
+    if (attached) { ++s->viewers;++s->episodes; }
     else if (s->viewers) --s->viewers;
     ReleaseSRWLockExclusive(&s->lock);
 }
@@ -337,32 +351,50 @@ static BOOL guest_extras_gone(const AsbHeadlessTarget *target)
 static void confirm_single_display(AsbInputSession *s)
 {
     AsbHeadlessTarget target;
+    unsigned episode;
     AcquireSRWLockShared(&s->lock);
     BOOL ask=s->several && s->several_unconfirmed && !s->viewers && GetTickCount64()>=s->next_check;
     target=s->target;
+    episode=s->episodes;
     ReleaseSRWLockShared(&s->lock);
     if (!ask) return;
     BOOL gone=guest_extras_gone(&target);
     AcquireSRWLockExclusive(&s->lock);
     s->next_check=GetTickCount64()+2000;
-    if (gone && s->several_unconfirmed && !s->viewers) s->several=s->several_unconfirmed=FALSE;
+    /* Only for the hold it asked about: a window that opened meanwhile, even
+       one closed again, may have added displays since. */
+    if (gone && s->several_unconfirmed && !s->viewers && s->episodes==episode) s->several=s->several_unconfirmed=FALSE;
     ReleaseSRWLockExclusive(&s->lock);
 }
 
-/* Under the session lock: sends the button releases a viewer window could
-   not, before any other input, so none of them can end a newer press.
-   ERROR_NOT_READY when no connection can carry them yet. */
+/* Under the session lock: sends the button releases not sent yet, before any
+   other input. Each ends one press; a newer press of that button cancels it,
+   so it never ends a press made after it. ERROR_NOT_READY when no connection
+   can carry them yet. */
 static DWORD send_pending_releases(AsbInputSession *s)
 {
     for (uint32_t button=0;s->pending_releases && button<3;++button) {
         InputPacket release={INPUT_MAGIC,INPUT_MOUSE_BUTTON,button,0,0};
         if (!(s->pending_releases&(1u<<button))) continue;
+        if (s->press_owner[button]!=s->pending_owner[button]) { s->pending_releases&=~(1u<<button);continue; }
         if (s->connection==INVALID_SOCKET) return ERROR_NOT_READY;
         if (!emit(s,&release)) return ERROR_WRITE_FAULT;
         asb_input_router_observe(&s->router,0,&release);
+        s->press_owner[button]=0;
         s->pending_releases&=~(1u<<button);
     }
     return 0;
+}
+
+/* Under the session lock, after `p` was sent: records who made a button's
+   latest press, which replaces any release still pending for that button. */
+static void note_press(AsbInputSession *s,UINT32 owner,const InputPacket *p)
+{
+    if (p->type!=INPUT_MOUSE_BUTTON || p->param1>=3) return;
+    if (p->param2) {
+        s->press_owner[p->param1]=owner;
+        s->pending_releases&=~(1u<<p->param1);
+    } else if (s->press_owner[p->param1]==owner) s->press_owner[p->param1]=0;
 }
 
 ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const InputPacket *p)
@@ -387,6 +419,12 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
             asb_input_router_release(&s->router)?ASB_WITHHELD:ASB_WITHHELD_UNRELEASED;
     }
     if (!error) error=asb_input_router_send(&s->router,agent,lease,p);
+    if (!error && agent) note_press(s,ASB_PRESS_AGENT,p);
+    /* An agent's input that could not all be written ends the connection:
+       the guest's helper then starts afresh, so a press it held back is not
+       reported to the next batch's barrier, and it releases what it
+       injected. */
+    if (error==ERROR_WRITE_FAULT && agent && s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }
@@ -409,14 +447,32 @@ ASB_API void asb_input_several_unconfirmed(AsbInputSession *s)
     ReleaseSRWLockExclusive(&s->lock);
 }
 
-/* A release a viewer window could not send; see send_pending_releases. */
-ASB_API void asb_input_defer_release(AsbInputSession *s,UINT32 button)
+/* A viewer window's button release. It ends only that window's own press,
+   and only while that press is the button's latest: otherwise there is
+   nothing of its own to end, and 0. On the current connection, whichever it
+   is; kept and sent before any other input when none can carry it.
+   ERROR_ACCESS_DENIED while the agent has control, whose hand over released
+   the buttons. The decision and the send are one step under the lock, so no
+   newer input comes between them. */
+ASB_API DWORD asb_input_release_for(AsbInputSession *s,UINT32 owner,UINT32 button)
 {
-    if (!s || button>=3) return;
+    InputPacket release={INPUT_MAGIC,INPUT_MOUSE_BUTTON,button,0,0};
+    DWORD error=0;
+    if (!s || button>=3) return ERROR_INVALID_PARAMETER;
     AcquireSRWLockExclusive(&s->lock);
-    s->pending_releases|=1u<<button;
-    if (s->connection!=INVALID_SOCKET) send_pending_releases(s);
+    if (s->press_owner[button]!=owner) error=0;
+    else if (s->router.transition || s->router.owner==ASB_CONTROL_AGENT) {
+        s->press_owner[button]=0;
+        error=ERROR_ACCESS_DENIED;
+    } else if (s->retired || send_pending_releases(s) || !emit(s,&release)) {
+        s->pending_releases|=1u<<button;
+        s->pending_owner[button]=owner;
+    } else {
+        asb_input_router_observe(&s->router,0,&release);
+        s->press_owner[button]=0;
+    }
     ReleaseSRWLockExclusive(&s->lock);
+    return error;
 }
 
 ASB_API BOOL asb_input_several_displays(AsbInputSession *s)
@@ -429,13 +485,14 @@ ASB_API BOOL asb_input_several_displays(AsbInputSession *s)
     return several;
 }
 
-ASB_API DWORD asb_input_send_on(AsbInputSession *s,SOCKET connection,UINT32 generation,const InputPacket *p)
+ASB_API DWORD asb_input_send_on(AsbInputSession *s,SOCKET connection,UINT32 generation,UINT32 owner,const InputPacket *p)
 {
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired || s->connection!=connection || s->router.generation!=generation?ERROR_NOT_READY:
         send_pending_releases(s);
     if (!error) error=asb_input_router_send(&s->router,FALSE,0,p);
+    if (!error) note_press(s,owner,p);
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }
@@ -471,7 +528,12 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
     if (!error) {
         id=((++s->router.sequence)&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER;
         InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,id,0};
-        if (!emit(s,&packet)) error=ERROR_WRITE_FAULT;
+        /* Unsent, it would leave a held-back press to the next batch's
+           barrier: the connection ends instead, as in asb_input_send. */
+        if (!emit(s,&packet)) {
+            error=ERROR_WRITE_FAULT;
+            if (s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
+        }
     }
     ULONGLONG deadline=GetTickCount64()+timeout;
     while (!error && s->barrier_done!=id && GetTickCount64()<deadline && s->router.generation==lease)
