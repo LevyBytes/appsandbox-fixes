@@ -1312,14 +1312,15 @@ function makeCell(text, title) {
  * and add one. On a running VM the open display window plugs or unplugs a
  * monitor; with the VM off it sets how many it starts with. */
 /* The count each VM was last asked for, until the host's list shows it (or
- * 5 seconds pass): clicks before that refresh count from it, not from the
- * row's older count. */
+ * 5 seconds pass, timed for each click on its own, since the row is rebuilt
+ * only when the host's fields change): clicks before that refresh count from
+ * it, not from the row's older count. */
 var displayCountPending = {};
 
 function makeDisplayCell(vm, bld) {
     var max = vm.displayMax || 1;
     var pending = displayCountPending[vm.id];
-    if (pending && (pending.count === (vm.displayCount || 1) || Date.now() - pending.at > 5000)) {
+    if (pending && pending.count === (vm.displayCount || 1)) {
         delete displayCountPending[vm.id];
         pending = null;
     }
@@ -1332,9 +1333,18 @@ function makeDisplayCell(vm, bld) {
         var base = now ? now.count : count;
         var next = Math.max(1, Math.min(max, base + delta));
         if (next === base) return;
-        displayCountPending[vm.id] = {count: next, at: Date.now()};
+        var entry = {count: next};
+        displayCountPending[vm.id] = entry;
         shown.textContent = next;
         sendCmd('setDisplayCount', {vmId: vm.id, count: next});
+        /* Not shown by the host in time: the row shows the host's count
+         * again, rebuilt though the host's fields have not changed. */
+        setTimeout(function() {
+            if (displayCountPending[vm.id] !== entry) return;
+            delete displayCountPending[vm.id];
+            delete rowSigCache[vm.id];
+            renderVmTable();
+        }, 5000);
     }
     function button(cls, label, text, active, next, title) {
         var btn = document.createElement('button');
