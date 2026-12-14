@@ -378,6 +378,7 @@ struct VmDisplayIdd {
     volatile LONG  wanted_mask;           /* displays the host wants; bit 0 always */
     volatile LONG  plugged_mask;          /* displays the guest has, from its STATE */
     volatile LONG  ready_mask;            /* stable displays available to new windows */
+    volatile LONG  reconcile_pending;     /* consumed by the window message or timer */
     volatile LONG  intent_mask;           /* displays the guest is asked to have, from its STATE */
     volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
@@ -3740,6 +3741,14 @@ static void idd_set_displays_state(VmDisplayIdd *d, LONG state)
     if (InterlockedExchange(&d->displays_state, state) != state) asb_events_changed();
 }
 
+static void idd_notify_displays(VmDisplayIdd *d)
+{
+    /* The message only wakes the window thread. A full queue leaves the
+       change pending for its timer, even if no further STATE arrives. */
+    if (!InterlockedExchange(&d->reconcile_pending, 1))
+        PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
+}
+
 static DWORD WINAPI idd_control_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -3879,7 +3888,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 LONG ready = plugged & (LONG)packet.width & ~(LONG)packet.height;
                 LONG previous = InterlockedExchange(&d->ready_mask, ready);
                 if (InterlockedExchange(&d->plugged_mask, plugged) != plugged || previous != ready)
-                    PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
+                    idd_notify_displays(d);
             } else if (packet.type == DISPLAY_CONTROL_RESULT && packet.index < ASB_DISPLAY_MAX) {
                 LONG bit = (LONG)(1u << packet.index);
                 if (packet.status == DISPLAY_CONTROL_ADOPTED && (plugs_out & bit))
@@ -3933,7 +3942,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         InterlockedExchange(&d->intent_mask, 1);
         InterlockedExchange(&d->ready_mask, 0);
         if (InterlockedExchange(&d->plugged_mask, 1) != 1)
-            PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
+            idd_notify_displays(d);
         for (int wait = 0; wait < 1000 && !d->stop; wait += 500) Sleep(500);
     }
     /* Display 1 closed without a control connection to ask: the session
@@ -4003,6 +4012,10 @@ static void idd_extra_failed(VmDisplayIdd *d, UINT index)
 /* Display 1's timer: opens windows whose wait after a failed open is over. */
 static void idd_retry_extras(VmDisplayIdd *d)
 {
+    if (InterlockedExchange(&d->reconcile_pending, 0)) {
+        idd_reconcile_extras(d);
+        return;
+    }
     ULONGLONG now = GetTickCount64();
     for (UINT i = 1; i < ASB_DISPLAY_MAX; ++i) {
         if (!d->extra[i] && d->extra_retry_at[i] && now >= d->extra_retry_at[i]) {
@@ -4838,7 +4851,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_IDD_DISPLAYS_CHANGED:
-        if (d && !d->display_index) idd_reconcile_extras(d);
+        if (d && !d->display_index && InterlockedExchange(&d->reconcile_pending, 0))
+            idd_reconcile_extras(d);
         return 0;
 
     case WM_IDD_EXTRA_FAILED:
