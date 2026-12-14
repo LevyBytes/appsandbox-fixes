@@ -362,6 +362,7 @@ struct MonitorContextWrapper
     VDD_DISPLAY* pContext;
     ResolutionEntry modes[VDD_MAX_MODES];
     UINT modeCount;
+    BOOL initialPlug;
     BOOL matchWindow;
     BOOL hdr;
     BOOL directRefresh;

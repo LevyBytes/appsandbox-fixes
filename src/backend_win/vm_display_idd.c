@@ -249,6 +249,7 @@ struct VmDisplayIdd {
     volatile LONG           gpu_refresh_requested;
     CONDITION_VARIABLE      gpu_refresh_done;
     volatile LONG           rendered_size;
+    UINT                    plug_size;  /* frame_cs: first and later frames of this stream only */
     BOOL                    title_muted;
     ID3D11RenderTargetView  *rtv;
     ID3D11Texture2D         *frame_tex;
@@ -379,6 +380,7 @@ struct VmDisplayIdd {
     volatile LONG  intent_mask;           /* displays the guest is asked to have, from its STATE */
     volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
+    PVOID volatile missed_close[ASB_DISPLAY_MAX]; /* window tokens for failed close posts */
     volatile LONG  closed_before;         /* display 1: such closes made before the pending count request */
     volatile LONG  extras_seen;           /* display 1: the guest had an extra display at its last STATE; kept across disconnects */
     BOOL           extras_known;          /* display 1, under input_lock: a STATE has set extras_seen */
@@ -2724,6 +2726,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
 
     if (frame_uploaded && d->hwnd) {
         LONG size = MAKELONG(d->frame_width, d->frame_height);
+        if (shared) d->plug_size = (UINT)size;
         if (InterlockedExchange(&d->rendered_size, size) != size ||
             d->title_muted != idd_root(d)->audio_muted) {
             d->title_muted = idd_root(d)->audio_muted;
@@ -3118,6 +3121,7 @@ startup_failed:
             break;
         }
         d->frame_socket = s;
+        d->plug_size = 0;
         d->shared_offered = FALSE;
         d->shared_rejected = FALSE;
         d->shared_session = 0;
@@ -3429,6 +3433,7 @@ startup_failed:
             }
 
             d->frame_dirty = TRUE;
+            d->plug_size = (UINT)MAKELONG(d->frame_width, d->frame_height);
             if (d->display_width != d->frame_width || d->display_height != d->frame_height) {
                 d->display_width = d->frame_width;
                 d->display_height = d->frame_height;
@@ -3455,11 +3460,12 @@ startup_failed:
         if (d->shared_ready && !d->shared_disabled)
             d->size_reconnect_until = GetTickCount64() + 10000;
         d->frame_socket = INVALID_SOCKET;
+        d->plug_size = 0;
+        d->frame_connected = FALSE;
         idd_shared_release(d);
         LeaveCriticalSection(&d->frame_cs);
         asb_gpu_broker_close(broker);
         broker = NULL;
-        d->frame_connected = FALSE;
         d->cursor_visible = TRUE;
         PostMessageW(d->hwnd, WM_IDD_CURSOR_CHANGED, 0, 0);
         closesocket(s);
@@ -3808,30 +3814,28 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 LONG wanted = InterlockedCompareExchange(&d->wanted_mask, 0, 0);
                 LONG plugged = InterlockedCompareExchange(&d->plugged_mask, 0, 0);
                 LONG intent = InterlockedCompareExchange(&d->intent_mask, 0, 0);
-                /* A new display takes display 1's mode: its resolution and
-                   refresh rate. Plugs wait for display 1's first frame. */
-                UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-                UINT width = LOWORD(size), height = HIWORD(size);
-                UINT refresh = d->shared_refresh && d->shared_refresh_rate ? d->shared_refresh_rate : 60;
-                /* Display 1's mode is one the guest's driver already uses
-                   (its own list may go below the window bounds); the driver
-                   checks the size again. */
-                BOOL mode = width && height && width <= DISPLAY_MAX_WIDTH && height <= DISPLAY_MAX_HEIGHT;
-                if (refresh < DISPLAY_MIN_REFRESH) refresh = DISPLAY_MIN_REFRESH;
-                if (refresh > DISPLAY_MAX_REFRESH) refresh = DISPLAY_MAX_REFRESH;
                 for (UINT i = 1; ok && i < ASB_DISPLAY_MAX; ++i) {
                     LONG bit = (LONG)(1u << i);
                     /* An older input helper connected after the displays
                        were added: they are unplugged until a helper that
                        places by display returns; the count stays saved. */
                     UINT type = (wanted & bit) && !older ?
-                        ((intent & bit) || helper < INPUT_MOUSE_DISPLAY_VERSION || !mode ? 0 : DISPLAY_CONTROL_PLUG) :
+                        ((intent & bit) || helper < INPUT_MOUSE_DISPLAY_VERSION ? 0 : DISPLAY_CONTROL_PLUG) :
                         (((intent | plugged) & bit) ? DISPLAY_CONTROL_UNPLUG : 0);
                     if (type && !((pending | awaiting_state) & bit)) {
-                        /* From here the display may appear before a STATE
-                           shows it: input is held to a helper that places
-                           by display. */
+                        UINT width = 0, height = 0, refresh = 0;
                         if (type == DISPLAY_CONTROL_PLUG) {
+                            /* A previous send may have waited across a reconnect.
+                               Only PLUG needs a frame from the current stream. */
+                            EnterCriticalSection(&d->frame_cs);
+                            UINT size = d->frame_connected ? d->plug_size : 0;
+                            refresh = d->shared_refresh && d->shared_refresh_rate ? d->shared_refresh_rate : 60;
+                            LeaveCriticalSection(&d->frame_cs);
+                            width = LOWORD(size);
+                            height = HIWORD(size);
+                            if (!width || !height || width > DISPLAY_MAX_WIDTH || height > DISPLAY_MAX_HEIGHT) continue;
+                            if (refresh < DISPLAY_MIN_REFRESH) refresh = DISPLAY_MIN_REFRESH;
+                            if (refresh > DISPLAY_MAX_REFRESH) refresh = DISPLAY_MAX_REFRESH;
                             plugs_out |= bit;
                             idd_set_extras(d, TRUE);
                         }
@@ -4654,8 +4658,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             /* Closing another display's window unplugs that display. */
-            if (user_initiated && d->owner && d->owner->hwnd)
-                PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_CLOSED, (WPARAM)d->display_index, (LPARAM)d->token);
+            if (user_initiated && d->owner && d->owner->hwnd &&
+                !PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_CLOSED, (WPARAM)d->display_index, (LPARAM)d->token))
+                InterlockedExchangePointer(&d->owner->missed_close[d->display_index], (PVOID)d->token);
 
             /* Notify main UI only if user closed the window */
             if (user_initiated && d->main_hwnd && d->vm_id)
@@ -4787,6 +4792,15 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                applied here, in order with closes as WM_IDD_SET_DISPLAYS does. */
             if (!d->display_index && !d->stop && InterlockedCompareExchange(&d->requested_count, 0, 0))
                 idd_apply_requested_count(d);
+            /* The primary's own thread can deliver a failed post directly.
+               Use the same ordering and token checks as a queued close. */
+            if (!d->display_index && !d->stop) {
+                for (UINT i = 1; i < ASB_DISPLAY_MAX; ++i) {
+                    if (!d->missed_close[i]) continue;
+                    PVOID token = InterlockedExchangePointer(&d->missed_close[i], NULL);
+                    if (token) SendMessageW(hwnd, WM_IDD_EXTRA_CLOSED, i, (LPARAM)token);
+                }
+            }
             if (d->engaged && !d->input_sizing) {
                 /* Windows can drop the hold (another program's ClipCursor,
                    a display change); restore it while engaged. */

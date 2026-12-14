@@ -485,7 +485,7 @@ static void release_physical_keys(PhysicalKeyState *keys)
 
 /* Releases the buttons a connection pressed, when it ends: its host can no
    longer send their releases, and a newer connection's are not its own. */
-static void release_mouse_buttons(DisplayMap *map)
+static void release_mouse_buttons(DisplayMap *map, UINT mask)
 {
     static const DWORD up[3] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
     UINT button;
@@ -493,7 +493,7 @@ static void release_mouse_buttons(DisplayMap *map)
     switch_to_input_desktop();
     for (button = 0; button < 3; button++) {
         INPUT inp;
-        if (!(map->buttons & (1u << button))) continue;
+        if (!(map->buttons & mask & (1u << button))) continue;
         ZeroMemory(&inp, sizeof(inp));
         inp.type = INPUT_MOUSE;
         inp.mi.dwFlags = up[button];
@@ -541,9 +541,9 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
     UINT pkt_count = 0;
     UINT32 ready = INPUT_READY_MAGIC;
     DisplayMap displays = {0};
-    BOOL explicit_handoff = FALSE;
+    BOOL supports_withheld = FALSE;
     displays.buttons = *pending_buttons;
-    if (displays.buttons) release_mouse_buttons(&displays);
+    if (displays.buttons) release_mouse_buttons(&displays, *pending_buttons);
     *pending_buttons = displays.buttons;
 
     /* Tell the host we're ready to receive input. */
@@ -568,23 +568,34 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
         if (pkt_count == 1)
             input_log("First packet: type=%u p1=%u p2=%u p3=%u",
                        pkt.type, pkt.param1, pkt.param2, pkt.param3);
+        if (*pending_buttons && (pkt.type == INPUT_MOUSE_MOVE || pkt.type == INPUT_MOUSE_RELATIVE ||
+            (pkt.type == INPUT_MOUSE_BUTTON && pkt.param2) || pkt.type == INPUT_MOUSE_WHEEL)) {
+            /* Wheel placement can retry a move too. Only finish presses
+               inherited from the previous connection. */
+            release_mouse_buttons(&displays, *pending_buttons);
+            *pending_buttons &= displays.buttons;
+            if (*pending_buttons) { displays.withheld = TRUE; continue; }
+        }
+        if (pkt.type == INPUT_MOUSE_CAPABILITIES) {
+            supports_withheld = (pkt.param1 & INPUT_MOUSE_REPLY_WITHHELD) != 0;
+            continue;
+        }
         if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
             /* A hand over of control (a viewer or automation takes over): a
                position the last sender could not place is not held for the
                next. A barrier between automation actions keeps it. */
-            if ((pkt.param2 & (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) ==
+            if ((pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION || supports_withheld) &&
+                (pkt.param2 & (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) ==
                 (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) {
-                /* A legacy Mac's initial negotiation uses a random id. */
-                if (mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION) explicit_handoff = TRUE;
                 displays.pointer_unplaced = FALSE;
                 displays.target = 0;
                 displays.moved_relative = FALSE;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
             } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) && (displays.withheld || displays.move_failed)) {
                 /* Legacy hosts count any matching barrier reply as success. */
-                if (pkt.param1 < INPUT_MOUSE_DISPLAY_VERSION && !explicit_handoff) break;
+                if (pkt.param1 < INPUT_MOUSE_DISPLAY_VERSION && !supports_withheld) break;
                 reply.param3 = INPUT_MOUSE_REPLY_WITHHELD;
             }
             displays.withheld = FALSE;
@@ -644,17 +655,12 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
         } else if (pkt.type == INPUT_UNICODE) {
             inject_unicode(&pkt);
         } else {
-            if (*pending_buttons && pkt.type == INPUT_MOUSE_BUTTON && pkt.param2) {
-                release_mouse_buttons(&displays);
-                *pending_buttons &= displays.buttons;
-                if (*pending_buttons) { displays.withheld = TRUE; continue; }
-            }
             inject_input(&pkt, mouse_version, &displays);
             *pending_buttons &= displays.buttons;
         }
     }
     release_physical_keys(&keys);
-    release_mouse_buttons(&displays);
+    release_mouse_buttons(&displays, displays.buttons);
     *pending_buttons = displays.buttons;
 }
 

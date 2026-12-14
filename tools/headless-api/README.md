@@ -465,20 +465,18 @@ the guest's output to verify the result. On `409 input_withheld`, the Windows
 guest input helper could not place the pointer or finish an earlier button release and withheld an action's
 move, press or scroll, and the batch stopped after that action. Actions before it
 ran. The response also carries `handledActions`, the number of actions that
-ran before the one that stopped, which is that action's index. The keys and
-buttons the batch held are released when it stops, so a `key` held down by an
-earlier action is up again. Take a new screenshot, then send only the
-remaining actions, starting with a `click` or a `move` at fresh coordinates
-from that screenshot; first press again any key or button the remaining
-actions expect held, and do not repeat completed clicks or text. When earlier
-effects cannot be told apart in a screenshot, send one action per request.
+ran before the one that stopped, which is that action's index.
+
+The host attempts to send releases for held keys and buttons. The helper does
+not confirm whether Windows accepted them. Disconnect cleanup can also fail.
+Check the guest for held modifiers and buttons and clear them before resuming.
+Take a new screenshot and use fresh coordinates for the remaining actions.
+Do not repeat completed clicks or text. When earlier effects cannot be told
+apart in a screenshot, send one action per request.
 An older Windows guest input helper also answers every mouse move, press and
 scroll `409 input_withheld` while the guest has extra displays; update the
-guest's input helper to send mouse input there. When the message says some
-releases could not be sent yet, they are sent before any further input, and
-a guest input helper of this version also releases the keys and buttons it
-injected when that connection ends; an older helper does not. The guest's
-input helper does not report whether Windows accepted them.
+guest's input helper to send mouse input there. If releases remain unsent,
+the router retries them before new input on the same connection.
 
 ## SSH and key deployment
 

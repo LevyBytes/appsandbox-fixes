@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -91,6 +92,12 @@ static void *input_worker(void *context)
         if (s->retired) { pthread_mutex_unlock(&s->lock);close(fd);break; }
         s->fd=fd;pthread_mutex_unlock(&s->lock);
         int good=asb_mac_input_versions(fd,input_stopped,s,&keyboard,&mouse);
+        /* A legacy version 2 router can set the handover bit by counting.
+           Advertise refusal handling separately, before any input. */
+        if (good && mouse==INPUT_MOUSE_NORMALIZED_VERSION && !strcasecmp(s->target.os_type,"Windows")) {
+            InputPacket caps={INPUT_MAGIC,INPUT_MOUSE_CAPABILITIES,INPUT_MOUSE_REPLY_WITHHELD,0,0};
+            good=send(fd,&caps,sizeof(caps),0)==(ssize_t)sizeof(caps);
+        }
         if (!good) {
             pthread_mutex_lock(&s->lock);s->fd=-1;pthread_mutex_unlock(&s->lock);
             close(fd);usleep(100000);continue;

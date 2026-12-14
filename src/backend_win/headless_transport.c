@@ -1,5 +1,6 @@
 #include "headless_vm.h"
 #include "hcs_vm.h"
+#include "../../tools/transport/asb_transport.h"
 
 static INIT_ONCE startup=INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK start_winsock(PINIT_ONCE once,void *parameter,void **context)
@@ -19,7 +20,7 @@ SOCKET asb_channel_connect(const AsbHeadlessTarget *target,unsigned channel,DWOR
     SOCKET s=socket(34,SOCK_STREAM,1);
     if (s==INVALID_SOCKET) return s;
     u_long mode=1;
-    ioctlsocket(s,FIONBIO,&mode);
+    if (ioctlsocket(s,FIONBIO,&mode)) goto fail;
     if (connect(s,(struct sockaddr *)&address,sizeof(address))) {
         if (WSAGetLastError()!=WSAEWOULDBLOCK) goto fail;
         fd_set write_set,error_set;
@@ -28,6 +29,8 @@ SOCKET asb_channel_connect(const AsbHeadlessTarget *target,unsigned channel,DWOR
         struct timeval wait={(long)(timeout/1000),(long)(timeout%1000)*1000};
         if (select(0,NULL,&write_set,&error_set,&wait)<=0 || FD_ISSET(s,&error_set)) goto fail;
     }
+    /* Display recovery uses one deadline for all reads and writes. */
+    if (channel==ASB_CH_DISPLAY_CONTROL) return s;
     mode=0;
     ioctlsocket(s,FIONBIO,&mode);
     timeout=12000;

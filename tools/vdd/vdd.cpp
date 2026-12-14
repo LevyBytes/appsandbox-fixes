@@ -240,6 +240,12 @@ static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
     UINT count = 0;
     for (UINT i = 0; i < context->modeCount; ++i) {
         ResolutionEntry mode = context->modes[i];
+        /* The first mode is the validated PLUG tuple in the new monitor's
+           EDID. It must be available before a swap chain can report GPU support. */
+        if (!i && context->initialPlug) {
+            modes[count++] = mode;
+            continue;
+        }
         if (!gpu && mode.refresh > 60) continue;
         if (full || (mode.width <= VDD_WIDTH && mode.height <= VDD_HEIGHT))
             modes[count++] = mode;
@@ -1767,7 +1773,7 @@ static void VddFinishInit(VDD_DEVICE_CONTEXT* ctx)
 
 static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     UINT width = VDD_WIDTH, UINT height = VDD_HEIGHT, BOOL matchWindow = FALSE, UINT refresh = 60,
-    BOOL hdr = FALSE, BOOL directRefresh = FALSE)
+    BOOL hdr = FALSE, BOOL directRefresh = FALSE, BOOL initialPlug = FALSE)
 {
     VddLog("CreateMonitor: entered (display=%u, adapter=%p)", ctx->index, (void*)ctx->pDevice->hAdapter);
 
@@ -1825,6 +1831,7 @@ static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     MonitorContextWrapper* pMonCtx = WdfObjectGet_MonitorContextWrapper(createOut.MonitorObject);
     pMonCtx->pContext = ctx;
     pMonCtx->modeCount = modeCount;
+    pMonCtx->initialPlug = initialPlug && ctx->index != 0;
     pMonCtx->matchWindow = matchWindow;
     pMonCtx->hdr = hdr;
     pMonCtx->directRefresh = directRefresh;
@@ -1905,7 +1912,7 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     /* The mode of one PLUG, written together under this lock. */
     UINT plugWidth = ctx->plugWidth, plugHeight = ctx->plugHeight, plugRefresh = ctx->plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
-    NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh);
+    NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh, FALSE, FALSE, TRUE);
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->arriving = FALSE;
     ReleaseSRWLockExclusive(&ctx->swapLock);
@@ -1985,9 +1992,9 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         refresh = matchWindow && request.handle ? (UINT)request.handle : 60;
         recreate = refresh != mon->modes[0].refresh || matchWindow != mon->matchWindow ||
             (matchWindow && (width != mon->modes[0].width || height != mon->modes[0].height));
-    } else if ((!memory && !available && (mon->matchWindow || refresh > 60)) || (!fullModes &&
+    } else if (!mon->initialPlug && ((!memory && !available && (mon->matchWindow || refresh > 60)) || (!fullModes &&
         ((proc && (proc->width > VDD_WIDTH || proc->height > VDD_HEIGHT)) ||
-         (!proc && (width > VDD_WIDTH || height > VDD_HEIGHT))))) {
+         (!proc && (width > VDD_WIDTH || height > VDD_HEIGHT)))))) {
         matchWindow = FALSE;
         width = VDD_WIDTH;
         height = VDD_HEIGHT;
@@ -1995,6 +2002,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         recreate = TRUE;
     }
     ResolutionEntry previous = mon->modes[0];
+    BOOL initialPlug = mon->initialPlug;
     BOOL previousMatch = mon->matchWindow;
     BOOL previousHdr = mon->hdr;
     BOOL previousDirectRefresh = mon->directRefresh;
@@ -2024,7 +2032,9 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
             return;
         }
-        status = VddCreateMonitor(ctx, width, height, matchWindow, refresh, hdr, directRefresh);
+        status = VddCreateMonitor(ctx, width, height, matchWindow, refresh, hdr, directRefresh,
+                                  initialPlug && !matchWindow && previous.width == width &&
+                                  previous.height == height && previous.refresh == refresh);
         if (!NT_SUCCESS(status)) {
             VddLog("Display: resize failed 0x%08X; restoring monitor", status);
             status = VddCreateMonitor(ctx, available ? previous.width : VDD_WIDTH,

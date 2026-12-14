@@ -312,31 +312,68 @@ ASB_API DWORD asb_input_control(AsbInputSession *s,UINT32 command,UINT32 work)
     return error;
 }
 
-/* Under the session lock: whether the guest may have extra displays. */
+/* Under the session lock. A viewer that opened and closed during recovery
+   may have changed the display set even though no viewer remains. */
+static BOOL recovery_allowed(AsbInputSession *s,UINT32 lease,unsigned episode)
+{
+    return !s->retired && s->several && s->several_unconfirmed && !s->viewers &&
+        s->episodes==episode && !s->router.cancelled && s->router.working &&
+        !s->router.transition && s->router.owner==ASB_CONTROL_AGENT && s->router.generation==lease;
+}
+
+static BOOL recovery_send(AsbInputSession *s,UINT32 lease,unsigned episode,SOCKET fd,
+                          const DisplayControlPacket *packet,ULONGLONG deadline)
+{
+    int sent=0;
+    while (sent<(int)sizeof(*packet)) {
+        /* Only the nonblocking write shares the lock with viewer attachment
+           and control changes. Recheck after every wait or partial write. */
+        if (!TryAcquireSRWLockShared(&s->lock)) return FALSE;
+        if (!recovery_allowed(s,lease,episode) || GetTickCount64()>=deadline) {
+            ReleaseSRWLockShared(&s->lock);
+            return FALSE;
+        }
+        int n=send(fd,(const char *)packet+sent,(int)sizeof(*packet)-sent,0);
+        int error=n==SOCKET_ERROR?WSAGetLastError():0;
+        ReleaseSRWLockShared(&s->lock);
+        if (n>0) { sent+=n;continue; }
+        if (error!=WSAEWOULDBLOCK) return FALSE;
+        ULONGLONG now=GetTickCount64();
+        if (now>=deadline) return FALSE;
+        fd_set writes;FD_ZERO(&writes);FD_SET(fd,&writes);
+        struct timeval wait={0,(long)min(deadline-now,100)*1000};
+        if (select(0,NULL,&writes,NULL,&wait)==SOCKET_ERROR) return FALSE;
+    }
+    return TRUE;
+}
+
 /* Asks the guest's display driver which displays it has, as display 1's
    window would, and unplugs the extras it shows: with no window open none is
    wanted. TRUE once a STATE taken after those UNPLUGs were handled shows no
    extra display present or asked for. An UNPLUG for display 0, which the
    driver refuses at once, marks that point. */
-static BOOL guest_extras_gone(const AsbHeadlessTarget *target)
+static BOOL guest_extras_gone(AsbInputSession *s,const AsbHeadlessTarget *target,UINT32 lease,unsigned episode)
 {
     const uint32_t extras=(1u<<ASB_DISPLAY_MAX)-2u;
     DisplayControlPacket packet={0},sent;
     int have=0;
     BOOL unplugged=FALSE,marked=FALSE,gone=FALSE;
+    ULONGLONG deadline=GetTickCount64()+3000;
     SOCKET fd=asb_channel_connect(target,ASB_CH_DISPLAY_CONTROL,1000);
     if (fd==INVALID_SOCKET) return FALSE;
-    ULONGLONG deadline=GetTickCount64()+3000;
     memset(&sent,0,sizeof(sent));
     sent.magic=DISPLAY_CONTROL_MAGIC;sent.version=DISPLAY_CONTROL_VERSION;sent.type=DISPLAY_CONTROL_HELLO;
-    BOOL ok=send(fd,(const char *)&sent,sizeof(sent),0)==sizeof(sent);
-    while (ok && !gone && GetTickCount64()<deadline) {
+    BOOL ok=recovery_send(s,lease,episode,fd,&sent,deadline);
+    while (ok && !gone) {
+        ULONGLONG now=GetTickCount64();
+        if (now>=deadline) break;
         fd_set reads;FD_ZERO(&reads);FD_SET(fd,&reads);
-        struct timeval wait={0,100000};
+        struct timeval wait={0,(long)min(deadline-now,100)*1000};
         int n=select(0,&reads,NULL,NULL,&wait);
         if (n==SOCKET_ERROR) break;
         if (!n) continue;
         n=recv(fd,(char *)&packet+have,(int)sizeof(packet)-have,0);
+        if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) continue;
         if (n<=0) break;
         have+=n;
         if (have<(int)sizeof(packet)) continue;
@@ -352,10 +389,10 @@ static BOOL guest_extras_gone(const AsbHeadlessTarget *target)
         for (uint32_t i=1;ok && i<ASB_DISPLAY_MAX;++i)
             if ((packet.status|packet.width)&(1u<<i)) {
                 sent.type=DISPLAY_CONTROL_UNPLUG;sent.index=i;
-                ok=send(fd,(const char *)&sent,sizeof(sent),0)==sizeof(sent);
+                ok=recovery_send(s,lease,episode,fd,&sent,deadline);
             }
         sent.type=DISPLAY_CONTROL_UNPLUG;sent.index=0;
-        if (ok) ok=send(fd,(const char *)&sent,sizeof(sent),0)==sizeof(sent);
+        if (ok) ok=recovery_send(s,lease,episode,fd,&sent,deadline);
     }
     closesocket(fd);
     return gone;
@@ -364,22 +401,22 @@ static BOOL guest_extras_gone(const AsbHeadlessTarget *target)
 /* An agent's mouse input while display 1 closed without seeing its extras
    gone: the guest is asked again (every 2 seconds at most, with no window
    open to ask it), and the hold ends once it shows them gone. */
-static void confirm_single_display(AsbInputSession *s)
+static void confirm_single_display(AsbInputSession *s,UINT32 lease)
 {
     AsbHeadlessTarget target;
     unsigned episode;
     AcquireSRWLockShared(&s->lock);
-    BOOL ask=s->several && s->several_unconfirmed && !s->viewers && GetTickCount64()>=s->next_check;
     target=s->target;
     episode=s->episodes;
+    BOOL ask=recovery_allowed(s,lease,episode) && GetTickCount64()>=s->next_check;
     ReleaseSRWLockShared(&s->lock);
     if (!ask) return;
-    BOOL gone=guest_extras_gone(&target);
+    BOOL gone=guest_extras_gone(s,&target,lease,episode);
     AcquireSRWLockExclusive(&s->lock);
-    s->next_check=GetTickCount64()+2000;
-    /* Only for the hold it asked about: a window that opened meanwhile, even
-       one closed again, may have added displays since. */
-    if (gone && s->several_unconfirmed && !s->viewers && s->episodes==episode) s->several=s->several_unconfirmed=FALSE;
+    if (recovery_allowed(s,lease,episode)) {
+        s->next_check=GetTickCount64()+2000;
+        if (gone) s->several=s->several_unconfirmed=FALSE;
+    }
     ReleaseSRWLockExclusive(&s->lock);
 }
 
@@ -415,8 +452,8 @@ static void note_press(AsbInputSession *s,UINT32 owner,const InputPacket *p)
 ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const InputPacket *p)
 {
     if (!s) return ERROR_INVALID_HANDLE;
-    if (agent && (p->type==INPUT_MOUSE_MOVE || p->type==INPUT_MOUSE_BUTTON || p->type==INPUT_MOUSE_WHEEL))
-        confirm_single_display(s);
+    if (agent && (p->type==INPUT_MOUSE_MOVE || (p->type==INPUT_MOUSE_BUTTON && p->param2) || p->type==INPUT_MOUSE_WHEEL))
+        confirm_single_display(s,lease);
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired?ERROR_NOT_READY:send_pending_releases(s);
     /* With more than one display, an agent's mouse input needs a helper that

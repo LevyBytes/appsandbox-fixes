@@ -19,6 +19,7 @@
 #define INPUT_MOUSE_POSITION_QUERY 10
 #define INPUT_MOUSE_POSITION_REPLY 11
 #define INPUT_UNICODE          12
+#define INPUT_MOUSE_CAPABILITIES 13 /* host to Windows helper, param1 = supported reply flags, no reply */
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
 #define INPUT_MOUSE_DISPLAY_VERSION 3
@@ -29,7 +30,7 @@
 #define INPUT_MOUSE_QUERY_ROUTER  0x80000000u
 #define INPUT_MOUSE_QUERY_HANDOFF 0x40000000u
 #define INPUT_MOUSE_QUERY_SEQUENCE 0x3FFFFFFFu
-/* Version 3 or a version 2 router with explicit HANDOFF understands this
+/* Version 3 or a version 2 router advertising this capability understands this
    barrier reply flag in param3. A legacy router ignores it, so the helper
    ends that connection instead of acknowledging a withheld action. */
 #define INPUT_MOUSE_REPLY_WITHHELD 1u

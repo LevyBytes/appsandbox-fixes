@@ -1299,7 +1299,7 @@ static void handle_webview2_message(const wchar_t *json)
         int idx; if (json_vm_index(json, &idx)) do_connect_vm(idx);
     } else if (wcscmp(action, L"setDisplayCount") == 0) {
         int idx, count = 0;
-        if (json_vm_index(json, &idx) && json_get_int(json, L"count", &count)) {
+        if (json_vm_index(json, &idx) && api_json_get_int(json, L"count", &count)) {
             AsbVm vm = asb_vm_get(idx);
             VmInstance *inst = asb_vm_instance(vm);
             int previous = asb_vm_display_count(vm);
