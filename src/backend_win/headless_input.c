@@ -56,7 +56,17 @@ static int emit(void *context,const InputPacket *packet)
     AsbInputSession *s=context;
     if (s->connection==INVALID_SOCKET) return 0;
     int n=send(s->connection,(const char *)packet,sizeof(*packet),0);
-    if (n==sizeof(*packet)) return 1;
+    if (n==sizeof(*packet)) {
+        /* A hand over or batch cleanup can send a release the window
+           queued. Only a complete write ends the press, even if the
+           router resets its buttons before the worker disconnects. */
+        if (packet->type==INPUT_MOUSE_BUTTON && packet->param1<3 && !packet->param2) {
+            UINT32 button=packet->param1;
+            s->press_owner[button]=s->pending_owner[button]=0;
+            s->pending_releases&=~(1u<<button);
+        }
+        return 1;
+    }
     if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
     shutdown(s->connection,SD_BOTH);
     return 0;
@@ -157,16 +167,12 @@ static DWORD WINAPI worker(void *context)
         s->connection=INVALID_SOCKET;s->keyboard=1;s->mouse=0;
         /* An older guest helper keeps a button down when its connection
            ends: each press still held is released on the next connection,
-           before any other input, unless a newer press replaces it. Held
-           means the router still records it: one its hand over or a batch's
-           cleanup released is over, and gets no second release. */
-        for (uint32_t button=0;button<3;++button) {
-            uint32_t bit=1u<<button;
-            if (s->press_owner[button] && ((s->router.buttons&bit) || (s->pending_releases&bit))) {
-                s->pending_releases|=bit;
+           before any other input, unless a newer press replaces it. */
+        for (uint32_t button=0;button<3;++button)
+            if (s->press_owner[button]) {
+                s->pending_releases|=1u<<button;
                 s->pending_owner[button]=s->press_owner[button];
-            } else s->press_owner[button]=0;
-        }
+            }
         asb_input_router_disconnect(&s->router);
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
@@ -267,9 +273,8 @@ ASB_API DWORD asb_input_claim(AsbInputSession *s,const AsbInputStatus *labels)
             s->labels=*labels;
         }
         error=asb_input_router_request(&s->router,work);
-        /* A hand over whose releases could not be sent forgot them: the
-           connection ends, so the guest's helper releases what it injected
-           before anyone sends more input. */
+        /* End a failed hand over's connection. The worker retries unsent
+           button releases for older helpers on the next connection. */
         if (error==ERROR_WRITE_FAULT && s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
     }
     while (!error && !s->retired && s->router.transition && GetTickCount64()<deadline)
@@ -384,8 +389,6 @@ static DWORD send_pending_releases(AsbInputSession *s)
         if (s->connection==INVALID_SOCKET) return ERROR_NOT_READY;
         if (!emit(s,&release)) return ERROR_WRITE_FAULT;
         asb_input_router_observe(&s->router,0,&release);
-        s->press_owner[button]=0;
-        s->pending_releases&=~(1u<<button);
     }
     return 0;
 }
@@ -398,7 +401,7 @@ static void note_press(AsbInputSession *s,UINT32 owner,const InputPacket *p)
     if (p->param2) {
         s->press_owner[p->param1]=owner;
         s->pending_releases&=~(1u<<p->param1);
-    } else if (s->press_owner[p->param1]==owner) s->press_owner[p->param1]=0;
+    }
 }
 
 ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const InputPacket *p)
@@ -465,8 +468,6 @@ ASB_API DWORD asb_input_release_for(AsbInputSession *s,UINT32 owner,UINT32 butto
     if (!s || button>=3) return ERROR_INVALID_PARAMETER;
     AcquireSRWLockExclusive(&s->lock);
     if (s->press_owner[button]!=owner || (s->pending_releases&(1u<<button))) error=0;
-    /* Already released by the router (a hand over, a batch's cleanup). */
-    else if (!(s->router.buttons&(1u<<button))) s->press_owner[button]=0;
     else if (s->router.transition || s->router.owner==ASB_CONTROL_AGENT) {
         s->press_owner[button]=0;
         error=ERROR_ACCESS_DENIED;
@@ -475,7 +476,6 @@ ASB_API DWORD asb_input_release_for(AsbInputSession *s,UINT32 owner,UINT32 butto
         s->pending_owner[button]=owner;
     } else {
         asb_input_router_observe(&s->router,0,&release);
-        s->press_owner[button]=0;
     }
     ReleaseSRWLockExclusive(&s->lock);
     return error;
