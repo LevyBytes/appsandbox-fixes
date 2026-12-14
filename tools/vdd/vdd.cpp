@@ -1861,6 +1861,21 @@ static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
 static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status,
                                 BOOL removal = FALSE);
 
+/* A resize can finish with the old monitor, a replacement or no monitor.
+   Neither retained nor resized monitors were created by the waiting PLUG. */
+static void VddFinishRecreation(VDD_DISPLAY* ctx, NTSTATUS status)
+{
+    AcquireSRWLockExclusive(&ctx->swapLock);
+    ctx->departing = FALSE;
+    BOOL reply = ctx->plugReplyPending;
+    ctx->plugReplyPending = FALSE;
+    if (ctx->hMonitor) status = DISPLAY_CONTROL_ADOPTED;
+    ReleaseSRWLockExclusive(&ctx->swapLock);
+    if (ctx->index)
+        VddSendControlState(ctx->pDevice, reply ? DISPLAY_CONTROL_RESULT : DISPLAY_CONTROL_STATE,
+                            ctx->index, status);
+}
+
 /* Plugs or unplugs an extra display (index 1 or more) to match what the host
    asked for. Returns TRUE when the display is unplugged, or when this call
    plugged it in; the caller then does nothing more for it. */
@@ -1894,6 +1909,7 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         AcquireSRWLockExclusive(&ctx->swapLock);
         if (!NT_SUCCESS(status) && !ctx->hMonitor) ctx->hMonitor = monitor;
         ctx->departing = FALSE;
+        if (ctx->hMonitor) ctx->plugReplyPending = FALSE;
         ReleaseSRWLockExclusive(&ctx->swapLock);
         if (!NT_SUCCESS(status) && ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
@@ -1919,6 +1935,9 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh, FALSE, FALSE, TRUE);
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->arriving = FALSE;
+    BOOL requested = ctx->plugReplyPending;
+    ctx->plugReplyPending = FALSE;
+    BOOL sameMode = ctx->plugWidth == plugWidth && ctx->plugHeight == plugHeight && ctx->plugRefresh == plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
     VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
            plugWidth, plugHeight, plugRefresh, status);
@@ -1927,14 +1946,15 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
            only, then of the success. An UNPLUG from the host ends the tries.
            Every failed try still sends a STATE: the display, shown arriving
            meanwhile, is absent again. */
-        BOOL first = !ctx->plugRetrying;
+        BOOL first = requested || !ctx->plugRetrying;
         ctx->plugRetrying = TRUE;
         if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
         VddSendControlState(ctx->pDevice, first ? DISPLAY_CONTROL_RESULT : DISPLAY_CONTROL_STATE, ctx->index, status);
         return TRUE;
     }
     ctx->plugRetrying = FALSE;
-    VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, status);
+    VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index,
+                        sameMode ? STATUS_SUCCESS : DISPLAY_CONTROL_ADOPTED);
     return TRUE;
 }
 
@@ -2029,9 +2049,9 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         if (!NT_SUCCESS(status)) {
             AcquireSRWLockExclusive(&ctx->swapLock);
             ctx->hMonitor = monitor;
-            ctx->departing = FALSE;
             InterlockedExchange(&ctx->reconfiguring, 0);
             ReleaseSRWLockExclusive(&ctx->swapLock);
+            VddFinishRecreation(ctx, status);
             VddLog("Display: monitor departure failed 0x%08X", status);
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
             return;
@@ -2046,9 +2066,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
                 available && (!memory || directRefresh) ? previous.refresh : 60,
                 memory && hdr && previousHdr, directRefresh && previousDirectRefresh);
         }
-        AcquireSRWLockExclusive(&ctx->swapLock);
-        ctx->departing = FALSE;
-        ReleaseSRWLockExclusive(&ctx->swapLock);
+        VddFinishRecreation(ctx, status);
         if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(NT_SUCCESS(status) ? 5 : 2));
     } else if (modesChanged) {
@@ -2610,14 +2628,16 @@ NTSTATUS VddMonitorSetGammaRamp(
    each display's pair read under its lock: a plug marks its display arriving
    and checks the request again under that lock, so a display is never seen
    neither present nor asked for while its monitor is being attached. */
-static void VddStateMasks(VDD_DEVICE_CONTEXT* device, UINT* present, UINT* intent)
+static void VddStateMasks(VDD_DEVICE_CONTEXT* device, UINT* present, UINT* intent, UINT* changing)
 {
     *present = 0;
     *intent = 1;
+    *changing = 0;
     for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
         VDD_DISPLAY* display = &device->display[i];
         AcquireSRWLockShared(&display->swapLock);
         if (display->hMonitor || display->departing || display->arriving) *present |= 1u << i;
+        if (display->departing || display->arriving) *changing |= 1u << i;
         if (i && InterlockedCompareExchange(&display->plugged, 0, 0)) *intent |= 1u << i;
         ReleaseSRWLockShared(&display->swapLock);
     }
@@ -2660,12 +2680,12 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     /* Sampled under the send lock, so STATE packets go out in the order
        they were taken. */
     AcquireSRWLockExclusive(&device->controlSendLock);
-    UINT present, intent;
-    VddStateMasks(device, &present, &intent);
+    UINT present, intent, changing;
+    VddStateMasks(device, &present, &intent, &changing);
     /* RESULT identifies only the slot. Do not let an old departure answer
        a successor's PLUG. If departure failed the monitor is still there. */
     if (removal && (intent & (1u << index))) {
-        if (present & (1u << index)) packet[0].status = STATUS_SUCCESS;
+        if (present & (1u << index)) packet[0].status = DISPLAY_CONTROL_ADOPTED;
         else {
             packet[0] = packet[1];
             count = 1;
@@ -2673,6 +2693,7 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     }
     packet[count - 1].status = present;
     packet[count - 1].width = intent;
+    packet[count - 1].height = changing;
     if (device->hControlConn &&
         VddSendAll(device->hControlConn, (const char*)packet, count * (int)sizeof(packet[0])) != 0) {
         unsigned long long s = asb_conn_socket_u64(device->hControlConn);
@@ -2684,7 +2705,10 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
 
 static void VddRequestUnplug(VDD_DISPLAY* display)
 {
+    AcquireSRWLockExclusive(&display->swapLock);
+    display->plugReplyPending = FALSE;
     InterlockedExchange(&display->plugged, 0);
+    ReleaseSRWLockExclusive(&display->swapLock);
     if (display->hDisplayWork) WdfWorkItemEnqueue(display->hDisplayWork);
 }
 
@@ -2761,10 +2785,11 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
        same lock used to commit departure. A departing handle is not reusable. */
     InterlockedExchange(&display->plugged, 1);
     BOOL ready = display->hMonitor && !display->departing && !display->arriving;
+    display->plugReplyPending = !ready;
     ReleaseSRWLockExclusive(&display->swapLock);
-    WdfWorkItemEnqueue(display->hDisplayWork);
     if (ready)
-        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
+        VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, DISPLAY_CONTROL_ADOPTED);
+    WdfWorkItemEnqueue(display->hDisplayWork);
 }
 
 /* Reads one host's control packets until it disconnects or the driver stops. */

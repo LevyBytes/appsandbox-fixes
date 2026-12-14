@@ -255,11 +255,18 @@ uint32_t asb_mac_input_control(AsbMacInput *s,uint32_t command,uint32_t work)
     pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);return error;
 }
 
+static uint32_t flush_releases_locked(AsbMacInput *s,uint32_t lease,unsigned timeout);
+
 uint32_t asb_mac_input_send(AsbMacInput *s,int agent,uint32_t lease,const InputPacket *packet)
 {
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
-    uint32_t error=s->retired?ASB_NOT_READY:asb_input_router_send(&s->router,agent,lease,packet);
+    uint32_t error=s->retired?ASB_NOT_READY:0;
+    if (!error && agent && s->router.unreleased && !s->router.cancelled &&
+        !s->router.transition && s->router.owner==ASB_CONTROL_AGENT &&
+        s->router.generation==lease && s->router.working)
+        error=flush_releases_locked(s,lease,10000);
+    if (!error) error=asb_input_router_send(&s->router,agent,lease,packet);
     /* An agent's input that could not all be written ends the connection:
        the guest's helper then starts afresh, so a press it held back is not
        reported to the next batch's barrier. */
@@ -267,10 +274,8 @@ uint32_t asb_mac_input_send(AsbMacInput *s,int agent,uint32_t lease,const InputP
     pthread_mutex_unlock(&s->lock);return error;
 }
 
-uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
+static uint32_t barrier_locked(AsbMacInput *s,uint32_t lease,unsigned timeout)
 {
-    if (!s) return ASB_NOT_READY;
-    pthread_mutex_lock(&s->lock);
     uint32_t error=s->retired?ASB_NOT_READY:s->router.cancelled?ASB_CANCELLED:
         s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ASB_DENIED:0;
     uint32_t id=0;
@@ -283,10 +288,29 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
     while (!error && s->barrier_done!=id && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
     if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:
         s->barrier_done!=id?ASB_TIMEOUT:s->barrier_withheld?ASB_WITHHELD:0;
-    /* A press the guest held back stops the batch: release what it held. */
-    /* Still a withheld press, said apart; what could not be released is
-       sent before the next input. */
-    if (error==ASB_WITHHELD && !asb_input_router_release(&s->router)) error=ASB_WITHHELD_UNRELEASED;
+    return error;
+}
+
+/* Keep cleanup replies separate from the next batch, as on Windows. */
+static uint32_t flush_releases_locked(AsbMacInput *s,uint32_t lease,unsigned timeout)
+{
+    uint32_t buttons=s->router.buttons;
+    s->router.write_blocked=0;
+    uint32_t error=asb_input_router_release(&s->router)?0:
+        s->router.write_blocked>0?ASB_BUSY:ASB_WRITE;
+    if (buttons!=s->router.buttons) {
+        uint32_t reply=barrier_locked(s,lease,timeout);
+        if (reply) return reply==ASB_WITHHELD?ASB_BUSY:reply;
+    }
+    return error;
+}
+
+uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
+{
+    if (!s) return ASB_NOT_READY;
+    pthread_mutex_lock(&s->lock);
+    uint32_t error=barrier_locked(s,lease,timeout);
+    if (error==ASB_WITHHELD && flush_releases_locked(s,lease,timeout)) error=ASB_WITHHELD_UNRELEASED;
     pthread_mutex_unlock(&s->lock);return error;
 }
 

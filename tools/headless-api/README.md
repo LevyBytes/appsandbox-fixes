@@ -469,8 +469,10 @@ Earlier actions passed their barriers. That does not confirm their effects in
 the guest. Part of the stopping action may have run, such as a press whose
 release failed. Check the guest before deciding which actions to retry.
 
-The host attempts to send releases for held keys and buttons. The helper does
-not confirm whether Windows accepted them. Disconnect cleanup can also fail.
+The host attempts to release held keys and buttons. A separate barrier checks
+button cleanup for reported failures before the request ends. A missing reply
+or rejected release is reported with the original stopping index. The helper
+does not confirm every key release. Disconnect cleanup can also fail.
 Check the guest for held modifiers and buttons and clear them before resuming.
 Take a new screenshot and use fresh coordinates for the remaining actions.
 Do not repeat completed clicks or text. When earlier effects cannot be told

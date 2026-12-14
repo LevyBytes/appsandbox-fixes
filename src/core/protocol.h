@@ -103,9 +103,12 @@ typedef struct {
  * answers STATE (index = number of displays it supports, status = bit mask of
  * the display indexes that are plugged in, width = bit mask of the display
  * indexes it is asked to have, which differs from status while a plug or a
- * removal is still being retried). PLUG asks for display `index`
+ * removal is still being retried). STATE height marks slots in transition:
+ * keep tracking their presence but wait to open new windows for them.
+ * PLUG asks for display `index`
  * (1 or more; display 0 is always there) at width x height @ refresh; UNPLUG
- * takes it away. The driver answers each with RESULT (status 0 or an NTSTATUS)
+ * takes it away. RESULT reports creation or removal (0), adoption at the
+ * existing mode (DISPLAY_CONTROL_ADOPTED), or a failing NTSTATUS,
  * and then a fresh STATE. The open connection is the host's presence: when it
  * closes, the driver unplugs every extra display after a short grace period. */
 #define DISPLAY_CONTROL_MAGIC   0x43445341u /* ASDC */
@@ -115,6 +118,7 @@ typedef struct {
 #define DISPLAY_CONTROL_PLUG    3u
 #define DISPLAY_CONTROL_UNPLUG  4u
 #define DISPLAY_CONTROL_RESULT  5u
+#define DISPLAY_CONTROL_ADOPTED 1u
 
 #pragma pack(push, 1)
 typedef struct {

@@ -449,6 +449,8 @@ static void note_press(AsbInputSession *s,UINT32 owner,const InputPacket *p)
     }
 }
 
+static DWORD flush_releases_locked(AsbInputSession *s,UINT32 lease,DWORD timeout);
+
 ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const InputPacket *p)
 {
     if (!s) return ERROR_INVALID_HANDLE;
@@ -456,6 +458,10 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
         confirm_single_display(s,lease);
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired?ERROR_NOT_READY:send_pending_releases(s);
+    if (!error && agent && s->router.unreleased && !s->router.cancelled &&
+        !s->router.transition && s->router.owner==ASB_CONTROL_AGENT &&
+        s->router.generation==lease && s->router.working)
+        error=flush_releases_locked(s,lease,10000);
     /* With more than one display, an agent's mouse input needs a helper that
        places it by display (mouse version 3); an older one would put a
        click meant for display 1 on whichever monitor is primary. A button
@@ -468,7 +474,7 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
         error=s->router.cancelled?ERROR_CANCELLED:
             s->router.transition || s->router.owner!=ASB_CONTROL_AGENT ||
             lease!=s->router.generation || !s->router.working?ERROR_ACCESS_DENIED:
-            asb_input_router_release(&s->router)?ASB_WITHHELD:ASB_WITHHELD_UNRELEASED;
+            flush_releases_locked(s,lease,10000)?ASB_WITHHELD_UNRELEASED:ASB_WITHHELD;
     }
     if (!error) error=asb_input_router_send(&s->router,agent,lease,p);
     if (!error && agent) note_press(s,ASB_PRESS_AGENT,p);
@@ -569,10 +575,8 @@ ASB_API BOOL asb_input_take_reply(AsbInputSession *s,UINT32 type,UINT32 id,Input
     return result;
 }
 
-ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
+static DWORD barrier_locked(AsbInputSession *s,UINT32 lease,DWORD timeout)
 {
-    if (!s) return ERROR_INVALID_HANDLE;
-    AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired?ERROR_NOT_READY:s->router.cancelled?ERROR_CANCELLED:
         s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ERROR_ACCESS_DENIED:0;
     UINT32 id=0;
@@ -592,11 +596,30 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
     if (!error) error=s->router.cancelled?ERROR_CANCELLED:s->router.generation!=lease?ERROR_ACCESS_DENIED:
         s->barrier_done!=id?ERROR_TIMEOUT:
         s->barrier_withheld?ASB_WITHHELD:0;  /* the guest held back a press: not delivered */
-    /* The batch stops here: keys and buttons it held are released, not left
-       down for whatever input comes next. */
-    /* A release that could not all be sent is still a withheld press, said
-       apart: what was not sent is sent before the next input. */
-    if (error==ASB_WITHHELD && !asb_input_router_release(&s->router)) error=ASB_WITHHELD_UNRELEASED;
+    return error;
+}
+
+/* Drain even a partially written set of releases. A rejected cleanup
+   button belongs to this batch, never to the next action's barrier. */
+static DWORD flush_releases_locked(AsbInputSession *s,UINT32 lease,DWORD timeout)
+{
+    UINT32 buttons=s->router.buttons;
+    s->router.write_blocked=0;
+    DWORD error=asb_input_router_release(&s->router)?0:
+        s->router.write_blocked>0?ASB_BUSY:ASB_WRITE;
+    if (buttons!=s->router.buttons) {
+        DWORD reply=barrier_locked(s,lease,timeout);
+        if (reply) return reply==ASB_WITHHELD?ASB_BUSY:reply;
+    }
+    return error;
+}
+
+ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
+{
+    if (!s) return ERROR_INVALID_HANDLE;
+    AcquireSRWLockExclusive(&s->lock);
+    DWORD error=barrier_locked(s,lease,timeout);
+    if (error==ASB_WITHHELD && flush_releases_locked(s,lease,timeout)) error=ASB_WITHHELD_UNRELEASED;
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

@@ -293,6 +293,7 @@ typedef struct _VDD_DISPLAY {
     UINT                plugHeight;
     UINT                plugRefresh;
     BOOL                plugRetrying;       /* a plug failed and is being retried; only its first failure is reported */
+    BOOL                plugReplyPending;   /* under swapLock: PLUG awaiting a stable monitor */
     IDDCX_MONITOR       hMonitor;
     BOOL                departing;          /* under swapLock: its monitor's departure is under way; still present */
     BOOL                arriving;           /* under swapLock: its monitor is being attached; present already */

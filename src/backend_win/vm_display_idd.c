@@ -377,6 +377,7 @@ struct VmDisplayIdd {
     SOCKET         control_socket;        /* under frame_cs */
     volatile LONG  wanted_mask;           /* displays the host wants; bit 0 always */
     volatile LONG  plugged_mask;          /* displays the guest has, from its STATE */
+    volatile LONG  ready_mask;            /* stable displays available to new windows */
     volatile LONG  intent_mask;           /* displays the guest is asked to have, from its STATE */
     volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
@@ -3875,10 +3876,14 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                    asked to have and no PLUG unanswered: a disconnect does
                    not mean the guest has removed its extra displays. */
                 idd_set_extras(d, ((plugged | InterlockedCompareExchange(&d->intent_mask, 0, 0) | plugs_out) & ~1L) != 0);
-                if (InterlockedExchange(&d->plugged_mask, plugged) != plugged)
+                LONG ready = plugged & (LONG)packet.width & ~(LONG)packet.height;
+                LONG previous = InterlockedExchange(&d->ready_mask, ready);
+                if (InterlockedExchange(&d->plugged_mask, plugged) != plugged || previous != ready)
                     PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
             } else if (packet.type == DISPLAY_CONTROL_RESULT && packet.index < ASB_DISPLAY_MAX) {
                 LONG bit = (LONG)(1u << packet.index);
+                if (packet.status == DISPLAY_CONTROL_ADOPTED && (plugs_out & bit))
+                    ui_log(L"IDD: \"%s\" kept display %u at its existing mode.", d->vm_name, packet.index + 1);
                 if ((LONG)packet.status >= 0 && (plugs_out & bit))
                     awaiting_state |= bit;
                 else {
@@ -3926,6 +3931,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         idd_set_displays_state(d, !answered && d->frame_connected && ++failures >= 3 ?
                                IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_UNKNOWN);
         InterlockedExchange(&d->intent_mask, 1);
+        InterlockedExchange(&d->ready_mask, 0);
         if (InterlockedExchange(&d->plugged_mask, 1) != 1)
             PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
         for (int wait = 0; wait < 1000 && !d->stop; wait += 500) Sleep(500);
@@ -3961,6 +3967,7 @@ static void idd_reconcile_extras(VmDisplayIdd *d)
     for (UINT i = 1; i < ASB_DISPLAY_MAX; ++i) {
         BOOL show = !d->stop && (shown & (LONG)(1u << i)) != 0;
         if (show && !d->extra[i]) {
+            if (!(InterlockedCompareExchange(&d->ready_mask, 0, 0) & (LONG)(1u << i))) continue;
             VmInstance *vm = asb_find_vm_by_id(d->vm_id);
             if (vm && vm->running && now >= d->extra_retry_at[i]) {
                 d->extra[i] = idd_create(vm, d->hInstance, NULL, d, i);
