@@ -9,6 +9,8 @@ typedef struct {
     uint32_t generation,work_id,cancelled_work,owner,working,paused,cancelled;
     uint32_t cursor_x,cursor_y,buttons,transition,transition_id,sequence;
     uint32_t unreleased;  /* a release could not all be sent: sent again before the next input */
+    uint32_t mouse_offer; /* same version as negotiation and barriers */
+    int write_blocked;    /* 1 for backpressure, -1 if any write in this retry broke the stream */
     uint8_t scan[2][256],vk[2][256],legacy[256];
     AsbInputEmit emit;
     void *context;

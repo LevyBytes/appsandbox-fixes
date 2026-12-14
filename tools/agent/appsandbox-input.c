@@ -40,6 +40,7 @@ typedef struct {
     InputPacket last_move;  /* that position, tried again before a click */
     UINT target;            /* 1 + the display of the last placed position, 0 for none */
     BOOL withheld;          /* a press or wheel turn was held back since the last query */
+    BOOL move_failed;       /* a compound click may still retry before its barrier */
     BOOL moved_relative;    /* relative movement came after the last placed position */
     UINT buttons;           /* buttons this connection pressed and has not released */
 } DisplayMap;
@@ -231,8 +232,8 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
             int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            LONG x = rect.left + (LONG)((UINT64)pkt->param1 * (UINT32)(rect.right - rect.left - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
-            LONG y = rect.top + (LONG)((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) / INPUT_MOUSE_ABSOLUTE_MAX);
+            LONG x = rect.left + (LONG)(((UINT64)pkt->param1 * (UINT32)(rect.right - rect.left - 1) + INPUT_MOUSE_ABSOLUTE_MAX / 2) / INPUT_MOUSE_ABSOLUTE_MAX);
+            LONG y = rect.top + (LONG)(((UINT64)pkt->param2 * (UINT32)(rect.bottom - rect.top - 1) + INPUT_MOUSE_ABSOLUTE_MAX / 2) / INPUT_MOUSE_ABSOLUTE_MAX);
             if (vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx + vw || y >= vy + vh) {
                 map->pointer_unplaced = TRUE;
                 map->target = display + 1;
@@ -316,7 +317,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
 
     switch (pkt->type) {
     case INPUT_MOUSE_MOVE:
-        inject_move(pkt, mouse_version, map);
+        map->move_failed = !inject_move(pkt, mouse_version, map);
         break;
     case INPUT_MOUSE_BUTTON: {
         inp.type = INPUT_MOUSE;
@@ -336,6 +337,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         /* A press waits for a placed pointer; a release always goes, so no
            button is left held. */
         if (pkt->param2 && !pointer_placed(mouse_version, map)) { map->withheld = TRUE; return; }
+        if (pkt->param2) map->move_failed = FALSE;
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0)
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
@@ -347,6 +349,7 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
     case INPUT_MOUSE_WHEEL: {
         inp.type = INPUT_MOUSE;
         if (!pointer_placed(mouse_version, map)) { map->withheld = TRUE; return; }
+        map->move_failed = FALSE;
         inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
         inp.mi.mouseData = (DWORD)(INT32)pkt->param1;
         result = SendInput(1, &inp, sizeof(INPUT));
@@ -496,8 +499,9 @@ static void release_mouse_buttons(DisplayMap *map)
         inp.mi.dwFlags = up[button];
         if (SendInput(1, &inp, sizeof(inp)) == 0)
             input_log("SendInput(button release) failed: %lu", GetLastError());
+        else
+            map->buttons &= ~(1u << button);
     }
-    map->buttons = 0;
 }
 
 /* ---- Receive exactly len bytes (transport may deliver partial reads) ---- */
@@ -528,7 +532,7 @@ static int send_full(AsbConn *c, const void *buf, int len)
 
 /* ---- Handle one host connection ---- */
 
-static void handle_conn(AsbConn *c)
+static void handle_conn(AsbConn *c, UINT *pending_buttons)
 {
     InputPacket pkt;
     PhysicalKeyState keys = {0};
@@ -537,6 +541,10 @@ static void handle_conn(AsbConn *c)
     UINT pkt_count = 0;
     UINT32 ready = INPUT_READY_MAGIC;
     DisplayMap displays = {0};
+    BOOL explicit_handoff = FALSE;
+    displays.buttons = *pending_buttons;
+    if (displays.buttons) release_mouse_buttons(&displays);
+    *pending_buttons = displays.buttons;
 
     /* Tell the host we're ready to receive input. */
     if (asb_send(c, &ready, sizeof(ready)) != (int)sizeof(ready)) {
@@ -568,15 +576,19 @@ static void handle_conn(AsbConn *c)
                next. A barrier between automation actions keeps it. */
             if ((pkt.param2 & (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) ==
                 (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) {
+                /* A legacy Mac's initial negotiation uses a random id. */
+                if (mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION) explicit_handoff = TRUE;
                 displays.pointer_unplaced = FALSE;
                 displays.target = 0;
                 displays.moved_relative = FALSE;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
-            } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) && displays.withheld) {
-                /* A barrier: tell its sender a press it sent was held back. */
+            } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) && (displays.withheld || displays.move_failed)) {
+                /* Legacy hosts count any matching barrier reply as success. */
+                if (pkt.param1 < INPUT_MOUSE_DISPLAY_VERSION && !explicit_handoff) break;
                 reply.param3 = INPUT_MOUSE_REPLY_WITHHELD;
             }
             displays.withheld = FALSE;
+            displays.move_failed = FALSE;
             if (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION)
                 reply.param1 = INPUT_MOUSE_DISPLAY_VERSION;
             else if (pkt.param1 >= INPUT_MOUSE_NORMALIZED_VERSION)
@@ -632,11 +644,18 @@ static void handle_conn(AsbConn *c)
         } else if (pkt.type == INPUT_UNICODE) {
             inject_unicode(&pkt);
         } else {
+            if (*pending_buttons && pkt.type == INPUT_MOUSE_BUTTON && pkt.param2) {
+                release_mouse_buttons(&displays);
+                *pending_buttons &= displays.buttons;
+                if (*pending_buttons) { displays.withheld = TRUE; continue; }
+            }
             inject_input(&pkt, mouse_version, &displays);
+            *pending_buttons &= displays.buttons;
         }
     }
     release_physical_keys(&keys);
     release_mouse_buttons(&displays);
+    *pending_buttons = displays.buttons;
 }
 
 /* ---- Main: listen on the input channel, accept connections ---- */
@@ -644,6 +663,7 @@ static void handle_conn(AsbConn *c)
 int main(void)
 {
     AsbListener *l;
+    UINT pending_buttons = 0;
 
     if (!initialize_dpi_awareness()) return 1;
 
@@ -672,7 +692,7 @@ int main(void)
             continue;
         }
         input_log("Host connected.");
-        handle_conn(c);
+        handle_conn(c, &pending_buttons);
         asb_close(c);
     }
 }

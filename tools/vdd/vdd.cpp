@@ -2650,8 +2650,11 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     packet[count - 1].status = present;
     packet[count - 1].width = intent;
     if (device->hControlConn &&
-        VddSendAll(device->hControlConn, (const char*)packet, count * (int)sizeof(packet[0])) != 0)
+        VddSendAll(device->hControlConn, (const char*)packet, count * (int)sizeof(packet[0])) != 0) {
+        unsigned long long s = asb_conn_socket_u64(device->hControlConn);
+        if (s != ~0ull) shutdown((SOCKET)s, SD_BOTH);
         VddLog("Control: send failed");
+    }
     ReleaseSRWLockExclusive(&device->controlSendLock);
 }
 

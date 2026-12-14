@@ -462,8 +462,8 @@ The acknowledgement is `injector_processed` for the guest input-helper path
 or `virtual_device_dispatched` for native macOS. It reports input dispatch,
 not completion of the guest application's response; inspect a screenshot or
 the guest's output to verify the result. On `409 input_withheld`, the Windows
-guest input helper could not place the pointer and did not deliver an action's
-press or scroll, and the batch stopped after that action; actions before it
+guest input helper could not place the pointer or finish an earlier button release and withheld an action's
+move, press or scroll, and the batch stopped after that action. Actions before it
 ran. The response also carries `handledActions`, the number of actions that
 ran before the one that stopped, which is that action's index. The keys and
 buttons the batch held are released when it stops, so a `key` held down by an

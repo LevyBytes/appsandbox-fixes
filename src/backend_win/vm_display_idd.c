@@ -407,7 +407,7 @@ static void d3d_render_frame(VmDisplayIdd *d);
 static void d3d_recover(VmDisplayIdd *d);
 static void d3d_refresh_gpu(VmDisplayIdd *d);
 static void idd_request_render(VmDisplayIdd *d, BOOL resize);
-static void idd_update_relative_mouse(VmDisplayIdd *d);
+static BOOL idd_update_relative_mouse(VmDisplayIdd *d);
 static void idd_flush_mouse_buttons(VmDisplayIdd *d);
 static void idd_update_kbd_hook(VmDisplayIdd *d);
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply);
@@ -746,7 +746,7 @@ static BOOL idd_engage_allowed(VmDisplayIdd *d)
    mouse modes: absolute positions while the guest shows its cursor, relative
    raw movement while a guest program hides it. Ends the engaged state when the
    window may no longer be engaged, which frees the pointer. */
-static void idd_update_relative_mouse(VmDisplayIdd *d)
+static BOOL idd_update_relative_mouse(VmDisplayIdd *d)
 {
     POINT pt = {0};
     BOOL hold, active, capture, sync_absolute = FALSE;
@@ -771,8 +771,10 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
         }
         /* Clipped only while this window owns the capture, so the release
            that clears the owner also frees the pointer. */
-        if (g_mouse_capture_hwnd == d->hwnd) idd_clip_mouse(d);
-    } else if (g_mouse_capture_hwnd == d->hwnd) {
+        if (g_mouse_capture_hwnd != d->hwnd || !idd_clip_mouse(d))
+            hold = active = capture = FALSE;
+    }
+    if (!hold && g_mouse_capture_hwnd == d->hwnd) {
         RAWINPUTDEVICE mouse = { 0x01, 0x02, RIDEV_REMOVE, NULL };
         RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
         ClipCursor(NULL);
@@ -790,6 +792,14 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
         d->raw_absolute_valid = FALSE;
     }
     ReleaseSRWLockExclusive(&g_mouse_capture_lock);
+    if (d->engaged && !d->input_sizing && !hold) {
+        d->engaged = FALSE;
+        idd_cancel_mouse_sync(d);
+        idd_flush_mouse_buttons(d);
+        idd_update_kbd_hook(d);
+        PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
+        return FALSE;
+    }
     if (sync_absolute && d->frame_width && d->frame_height) {
         if (d->mouse_version >= INPUT_MOUSE_VERSION) {
             static volatile LONG sync_ids;
@@ -805,11 +815,12 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
             ReleaseSRWLockExclusive(&d->input_lock);
             if (d->mouse_sync_pending) {
                 SetCursor(NULL);
-                return;
+                return hold;
             }
         }
         idd_resume_absolute_mouse(d, NULL);
     }
+    return hold;
 }
 
 static void idd_flush_mouse_buttons(VmDisplayIdd *d)
@@ -1215,7 +1226,7 @@ static void idd_disengage(VmDisplayIdd *d);
 static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
 {
     if (d->engaged) return TRUE;
-    if (!idd_engage_allowed(d)) return FALSE;
+    if (d->input_sizing || !idd_engage_allowed(d)) return FALSE;
     /* Before the first frame no position can be sent, so the click would
        land wherever the guest's pointer is. */
     if (!InterlockedCompareExchange(&d->rendered_size, 0, 0)) return FALSE;
@@ -1231,7 +1242,10 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
     ReleaseSRWLockExclusive(&d->input_lock);
     d->engaged = TRUE;
     idd_update_kbd_hook(d);
-    idd_update_relative_mouse(d);
+    if (!d->kbd_hook || !idd_update_relative_mouse(d)) {
+        idd_disengage(d);
+        return FALSE;
+    }
     /* With more than one display the guest's pointer may be on another one,
        so even in relative mode the position names this window's display. A
        helper that places by display (mouse version 3) always gets it: an
@@ -3730,7 +3744,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         DisplayControlPacket packet;
         int have = 0;
         LONG pending = 0;
-        LONG plugs_out = 0;  /* PLUGs sent and not yet answered */
+        LONG plugs_out = 0, awaiting_state = 0;
         ULONGLONG sent_at = 0, hello_at;
         BOOL ok, answered = FALSE;
         LONG helper = 0;
@@ -3813,7 +3827,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                     UINT type = (wanted & bit) && !older ?
                         ((intent & bit) || helper < INPUT_MOUSE_DISPLAY_VERSION || !mode ? 0 : DISPLAY_CONTROL_PLUG) :
                         (((intent | plugged) & bit) ? DISPLAY_CONTROL_UNPLUG : 0);
-                    if (type && !(pending & bit)) {
+                    if (type && !((pending | awaiting_state) & bit)) {
                         /* From here the display may appear before a STATE
                            shows it: input is held to a helper that places
                            by display. */
@@ -3849,6 +3863,10 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 idd_set_displays_state(d, older ? IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
+                /* The driver sends RESULT and its STATE under one send lock. */
+                plugs_out &= ~awaiting_state;
+                pending &= ~awaiting_state;
+                awaiting_state = 0;
                 /* Kept until a STATE shows none present, none the guest is
                    asked to have and no PLUG unanswered: a disconnect does
                    not mean the guest has removed its extra displays. */
@@ -3857,8 +3875,12 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                     PostMessageW(d->hwnd, WM_IDD_DISPLAYS_CHANGED, 0, 0);
             } else if (packet.type == DISPLAY_CONTROL_RESULT && packet.index < ASB_DISPLAY_MAX) {
                 LONG bit = (LONG)(1u << packet.index);
-                pending &= ~bit;
-                plugs_out &= ~bit;
+                if ((LONG)packet.status >= 0 && (plugs_out & bit))
+                    awaiting_state |= bit;
+                else {
+                    pending &= ~bit;
+                    plugs_out &= ~bit;
+                }
                 if ((LONG)packet.status < 0) {
                     /* The guest keeps retrying a refused plug itself when
                        its STATE still asks for the display; a plug it did
@@ -4068,7 +4090,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     ensure_idd_class(d->hInstance);
 
     if (d->display_index)
-        swprintf_s(title, 300, L"%s - Display %u", d->vm_name, d->display_index + 1);
+        swprintf_s(title, 300, L"%s Display %u", d->vm_name, d->display_index + 1);
     else
         swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
 
@@ -4815,11 +4837,16 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
            cannot be saved, the display stays wanted and its window reopens. */
         if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX) {
             LONG bit = (LONG)(1u << wp);
-            BOOL current = d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp;
-            BOOL recorded;
-            /* Under the lock that moves a close from one mask to the other,
-               so the close is found in one of them. */
-            AcquireSRWLockExclusive(&d->request_lock);
+            /* Applying the count can destroy the window. Check the token
+               afterwards and keep closes predating the request accounted for. */
+            BOOL recorded, current;
+            for (;;) {
+                idd_apply_requested_count(d);
+                AcquireSRWLockExclusive(&d->request_lock);
+                if (!d->requested_count) break;
+                ReleaseSRWLockExclusive(&d->request_lock);
+            }
+            current = d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp;
             recorded = ((InterlockedAnd(&d->user_closed, ~bit) |
                          InterlockedAnd(&d->closed_before, ~bit)) & bit) != 0;
             ReleaseSRWLockExclusive(&d->request_lock);

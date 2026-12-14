@@ -21,6 +21,7 @@ struct AsbMacInput {
     AsbMacInputStatus labels;
     int fd,viewer,claiming,retired,connected;
     uint32_t keyboard,mouse,barrier_done,barrier_withheld;
+    uint32_t held_buttons; /* successful writes, independent of router resets */
 };
 
 static pthread_mutex_t registry_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -45,8 +46,18 @@ static int emit(void *context,const InputPacket *packet)
     AsbMacInput *s=context;
     if (s->fd<0 || !s->connected) return 0;
     ssize_t n=send(s->fd,packet,sizeof(*packet),0);
-    if (n==(ssize_t)sizeof(*packet)) return 1;
-    if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    if (n==(ssize_t)sizeof(*packet)) {
+        if (packet->type==INPUT_MOUSE_BUTTON && packet->param1<3) {
+            if (packet->param2) s->held_buttons|=1u<<packet->param1;
+            else s->held_buttons&=~(1u<<packet->param1);
+        }
+        return 1;
+    }
+    if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+        if (s->router.write_blocked>=0) s->router.write_blocked=1;
+        return 0;
+    }
+    s->router.write_blocked=-1;
     shutdown(s->fd,SHUT_RDWR);return 0;
 }
 
@@ -69,7 +80,7 @@ static void *input_worker(void *context)
     AsbMacInput *s=context;
     while (!atomic_load(&s->stop)) {
         pthread_mutex_lock(&s->lock);
-        int needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
+        int needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition || s->held_buttons;
         if (!needed) wait_changed(s,100);
         pthread_mutex_unlock(&s->lock);
         if (!needed) continue;
@@ -87,6 +98,19 @@ static void *input_worker(void *context)
         fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);
         pthread_mutex_lock(&s->lock);
         s->fd=fd;s->connected=1;s->keyboard=keyboard;s->mouse=mouse;
+        /* Before publishing this connection, finish presses left down in
+           older helpers. A failed write leaves the remaining bits intact. */
+        for (uint32_t button=0;button<3;++button) {
+            InputPacket up={INPUT_MAGIC,INPUT_MOUSE_BUTTON,button,0,0};
+            if ((s->held_buttons&(1u<<button)) && !emit(s,&up)) {
+                s->connected=0;s->fd=-1;
+                break;
+            }
+        }
+        if (!s->connected) {
+            pthread_mutex_unlock(&s->lock);
+            close(fd);usleep(100000);continue;
+        }
         pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
         InputPacket response;size_t count=0;
         while (!atomic_load(&s->stop)) {
@@ -155,6 +179,7 @@ AsbMacInput *asb_mac_input_session(const AsbMacHeadlessTarget *target)
             pthread_mutex_init(&result->lock,NULL);pthread_mutex_init(&result->actions,NULL);pthread_cond_init(&result->changed,NULL);
             result->target=*target;asb_mac_channel_retain(target->channel);
             asb_input_router_init(&result->router,emit,result);
+            result->router.mouse_offer=INPUT_MOUSE_NORMALIZED_VERSION;
             if (pthread_create(&result->thread,NULL,input_worker,result)) { asb_mac_input_release(result);result=NULL; }
             else sessions[empty]=result;
         }
@@ -200,8 +225,7 @@ uint32_t asb_mac_input_claim(AsbMacInput *s,const AsbMacInputStatus *labels)
             s->labels.width=width;s->labels.height=height;
         }
         error=asb_input_router_request(&s->router,work);
-        /* A hand over whose releases could not be sent forgot them: the
-           connection ends, so the guest's helper releases what it injected. */
+        /* Reset the stream. The worker retries outstanding button releases. */
         if (error==ASB_WRITE && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     }
     while (!error && !s->retired && s->router.transition && asb_mac_milliseconds()<deadline) wait_changed(s,100);
@@ -244,8 +268,8 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
         s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ASB_DENIED:0;
     uint32_t id=0;
     if (!error) {
-        id=(++s->router.sequence)|0x80000000u;
-        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,id,0};
+        id=((++s->router.sequence)&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER;
+        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,s->router.mouse_offer,id,0};
         if (!emit(s,&packet)) { error=ASB_WRITE;if (s->fd>=0) shutdown(s->fd,SHUT_RDWR); }
     }
     uint64_t deadline=asb_mac_milliseconds()+timeout;

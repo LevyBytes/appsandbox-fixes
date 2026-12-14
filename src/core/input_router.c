@@ -46,7 +46,7 @@ static uint32_t transfer(AsbInputRouter *r,uint32_t owner)
     r->transition=owner+1;
     if (!++r->sequence) ++r->sequence;
     r->transition_id=(r->sequence&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER|INPUT_MOUSE_QUERY_HANDOFF;
-    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,r->transition_id,0)) {
+    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,r->mouse_offer,r->transition_id,0)) {
         asb_input_router_disconnect(r);
         return 29;
     }
@@ -57,6 +57,7 @@ void asb_input_router_init(AsbInputRouter *r,AsbInputEmit callback,void *context
 {
     memset(r,0,sizeof(*r));
     r->generation=1;
+    r->mouse_offer=INPUT_MOUSE_DISPLAY_VERSION;
     r->cursor_x=r->cursor_y=UINT32_MAX;
     r->emit=callback;
     r->context=context;
@@ -107,7 +108,8 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
     if (r->transition || (agent?(r->owner!=ASB_CONTROL_AGENT || lease!=r->generation || !r->working):r->owner==ASB_CONTROL_AGENT)) return 5;
     /* Keys and buttons a failed release left down go up before new input. */
     if (r->unreleased) {
-        if (!release(r)) return 29;
+        r->write_blocked=0;
+        if (!release(r)) return r->write_blocked>0?ASB_BUSY:ASB_WRITE;
         r->unreleased=0;
     }
     if (!emit(r,p->type,p->param1,p->param2,p->param3)) return 29;

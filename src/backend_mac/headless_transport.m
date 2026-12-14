@@ -96,7 +96,7 @@ uint32_t asb_mac_channel_write(int fd,const void *data,size_t size) { return asb
 int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *keyboardVersion,int *mouseVersion) {
     InputPacket queries[] = {
         { INPUT_MAGIC, INPUT_KEYBOARD_QUERY, INPUT_KEYBOARD_VERSION, arc4random() | 1u, 0 },
-        { INPUT_MAGIC, INPUT_MOUSE_QUERY, INPUT_MOUSE_NORMALIZED_VERSION, arc4random() | 1u, 0 }
+        { INPUT_MAGIC, INPUT_MOUSE_QUERY, INPUT_MOUSE_NORMALIZED_VERSION, (arc4random() & INPUT_MOUSE_QUERY_SEQUENCE) | 1u, 0 }
     };
     uint8_t received[sizeof(uint32_t) + sizeof(InputPacket)];
     size_t sent = 0, count = 0;

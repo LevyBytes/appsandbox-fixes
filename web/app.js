@@ -1284,6 +1284,8 @@ function renderVmTable() {
             selectVm(vmIndexById(vm.id));
         };
 
+        var focused = document.activeElement;
+        var action = focused && tr.contains(focused) && focused.dataset.vmAction;
         var cells = buildRowCells(vm, i, statusTd);
 
         for (var c = 0; c < cells.length; c++) {
@@ -1297,6 +1299,10 @@ function renderVmTable() {
 
         if (tbody.children[i] !== tr) {
             tbody.insertBefore(tr, tbody.children[i] || null);
+        }
+        if (action === 'add-display' || action === 'remove-display') {
+            var replacement = tr.querySelector('[data-vm-action="' + action + '"]');
+            if (replacement && !replacement.disabled) replacement.focus({preventScroll: true});
         }
     });
 }
@@ -1335,7 +1341,7 @@ function makeDisplayCell(vm, bld) {
         if (next === base) return;
         var entry = {count: next};
         displayCountPending[vm.id] = entry;
-        shown.textContent = next;
+        update(next);
         sendCmd('setDisplayCount', {vmId: vm.id, count: next});
         /* Not shown by the host in time: the row shows the host's count
          * again, rebuilt though the host's fields have not changed. */
@@ -1346,31 +1352,39 @@ function makeDisplayCell(vm, bld) {
             renderVmTable();
         }, 5000);
     }
-    function button(cls, label, text, active, next, title) {
+    function button(cls, label, text, delta, title) {
         var btn = document.createElement('button');
-        btn.className = 'icon-btn ' + cls + (active ? '' : ' inactive');
+        btn.className = 'icon-btn ' + cls;
         btn.textContent = text;
         btn.dataset.vmAction = cls;
         btn.dataset.menuLabel = label;
         btn.setAttribute('aria-label', label);
         btn.title = title;
-        if (active) btn.onclick = function() { change(next > count ? 1 : -1); };
-        else btn.disabled = true;
+        btn.onclick = function() { change(delta); };
         return btn;
+    }
+    function update(value) {
+        shown.textContent = value;
+        remove.disabled = bld || value <= 1;
+        add.disabled = bld || unsupported || value >= max;
+        remove.classList.toggle('inactive', remove.disabled);
+        add.classList.toggle('inactive', add.disabled);
     }
     var shown = document.createElement('span');
     shown.className = 'display-count';
-    shown.textContent = count;
     td.title = unsupported
         ? 'This VM\'s display driver or input helper cannot add displays. Update the VM\'s driver and helpers, then restart the VM.'
         : max > 1 ? 'Displays this VM shows (up to ' + max + ')' : 'This VM shows one display';
     /* With live display control unsupported the saved count can still be
        lowered; only adding waits for an updated guest. */
-    td.appendChild(button('remove-display', 'Remove Display', '\u2212', !bld && count > 1, count - 1,
-        'Remove a display (unplugs the highest-numbered display)'));
+    var remove = button('remove-display', 'Remove Display', '\u2212', -1,
+        'Remove a display (unplugs the highest-numbered display)');
+    var add = button('add-display', 'Add Display', '+', 1,
+        'Add a display (plugs in another monitor; each opens in its own window)');
+    update(count);
+    td.appendChild(remove);
     td.appendChild(shown);
-    td.appendChild(button('add-display', 'Add Display', '+', !bld && !unsupported && max > 1 && count < max, count + 1,
-        'Add a display (plugs in another monitor; each opens in its own window)'));
+    td.appendChild(add);
     return td;
 }
 

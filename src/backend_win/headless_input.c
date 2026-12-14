@@ -67,7 +67,11 @@ static int emit(void *context,const InputPacket *packet)
         }
         return 1;
     }
-    if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
+    if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) {
+        if (s->router.write_blocked>=0) s->router.write_blocked=1;
+        return 0;
+    }
+    s->router.write_blocked=-1;
     shutdown(s->connection,SD_BOTH);
     return 0;
 }
@@ -80,7 +84,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     u_long nonblock=1;DWORD timeout=0;
     setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,(char *)&timeout,sizeof(timeout));
     if (ioctlsocket(fd,FIONBIO,&nonblock)) return FALSE;
-    UINT32 request=(UINT32)InterlockedIncrement(&request_id);
+    UINT32 request=(UINT32)InterlockedIncrement(&request_id)&INPUT_MOUSE_QUERY_SEQUENCE;
     InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_VERSION,request,0},
         {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_DISPLAY_VERSION,request,0}};
     if (send(fd,(const char *)queries,sizeof(queries),0)!=sizeof(queries)) return FALSE;
@@ -120,7 +124,7 @@ static DWORD WINAPI worker(void *context)
     AsbInputSession *s=context;
     while (WaitForSingleObject(s->stop,0)!=WAIT_OBJECT_0) {
         AcquireSRWLockShared(&s->lock);
-        BOOL needed=s->viewers || s->claiming || s->router.working || s->router.transition;
+        BOOL needed=s->viewers || s->claiming || s->router.working || s->router.transition || s->pending_releases;
         ReleaseSRWLockShared(&s->lock);
         if (!needed) { WaitForSingleObject(s->stop,100);continue; }
         SOCKET fd=asb_channel_connect(&s->target,3,1000);
@@ -139,9 +143,12 @@ static DWORD WINAPI worker(void *context)
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
         while (WaitForSingleObject(s->stop,0)!=WAIT_OBJECT_0) {
-            AcquireSRWLockShared(&s->lock);
-            needed=s->viewers || s->claiming || s->router.working || s->router.transition;
-            ReleaseSRWLockShared(&s->lock);
+            /* Retry on the receive loop's next tick even if no further
+               input arrives. The owner check and send share the lock. */
+            AcquireSRWLockExclusive(&s->lock);
+            if (s->pending_releases) send_pending_releases(s);
+            needed=s->viewers || s->claiming || s->router.working || s->router.transition || s->pending_releases;
+            ReleaseSRWLockExclusive(&s->lock);
             if (!needed) break;
             int n=recv(fd,(char *)&packet+count,sizeof(packet)-count,0);
             if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) { WaitForSingleObject(s->stop,5);continue; }
@@ -387,7 +394,8 @@ static DWORD send_pending_releases(AsbInputSession *s)
         if (!(s->pending_releases&(1u<<button))) continue;
         if (s->press_owner[button]!=s->pending_owner[button]) { s->pending_releases&=~(1u<<button);continue; }
         if (s->connection==INVALID_SOCKET) return ERROR_NOT_READY;
-        if (!emit(s,&release)) return ERROR_WRITE_FAULT;
+        s->router.write_blocked=0;
+        if (!emit(s,&release)) return s->router.write_blocked>0?ASB_BUSY:ERROR_WRITE_FAULT;
         asb_input_router_observe(&s->router,0,&release);
     }
     return 0;

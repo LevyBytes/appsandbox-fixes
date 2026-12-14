@@ -29,8 +29,9 @@
 #define INPUT_MOUSE_QUERY_ROUTER  0x80000000u
 #define INPUT_MOUSE_QUERY_HANDOFF 0x40000000u
 #define INPUT_MOUSE_QUERY_SEQUENCE 0x3FFFFFFFu
-/* In the reply (param3) to a router query that is not a hand over: a press
-   or wheel turn was held back since the last query, the pointer not placed. */
+/* Version 3 or a version 2 router with explicit HANDOFF understands this
+   barrier reply flag in param3. A legacy router ignores it, so the helper
+   ends that connection instead of acknowledging a withheld action. */
 #define INPUT_MOUSE_REPLY_WITHHELD 1u
 #define INPUT_MOUSE_NORMALIZED 1u
 #define INPUT_MOUSE_ABSOLUTE_MAX 65535u
