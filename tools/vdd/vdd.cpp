@@ -1899,6 +1899,8 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         ctx->hMonitor = NULL;
         ctx->pSwapProc = NULL;
         ctx->departing = TRUE;
+        /* The RESULT below answers an UNPLUG that waited for the arrival. */
+        ctx->unplugReplyPending = FALSE;
         ReleaseSRWLockExclusive(&ctx->swapLock);
         if (ctx->hRecoveryTimer) WdfTimerStop(ctx->hRecoveryTimer, FALSE);
         VddDestroySwapProc(proc);
@@ -1937,10 +1939,21 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     BOOL requested = ctx->plugReplyPending;
     UINT64 revision = ctx->plugRevision;
     ctx->plugReplyPending = FALSE;
+    /* An UNPLUG that came during a failed arrival: no monitor is left to
+       remove, so it is answered now. A successful arrival leaves it to the
+       departure, which the UNPLUG's work item runs next. */
+    BOOL unplugged = !NT_SUCCESS(status) && ctx->unplugReplyPending;
+    if (unplugged) ctx->unplugReplyPending = FALSE;
     BOOL sameMode = ctx->plugWidth == plugWidth && ctx->plugHeight == plugHeight && ctx->plugRefresh == plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
     VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
            plugWidth, plugHeight, plugRefresh, status);
+    if (unplugged) {
+        /* As an UNPLUG of an absent display is answered: success. A newer
+           PLUG for the slot drops this RESULT (removal). */
+        VddSendControlState(ctx->pDevice, DISPLAY_CONTROL_RESULT, ctx->index, STATUS_SUCCESS, TRUE);
+        return TRUE;
+    }
     if (!NT_SUCCESS(status)) {
         /* Keep trying. Only a pending PLUG needs a RESULT. Automatic
            retries still report STATE, including the eventual arrival. */
@@ -2705,12 +2718,15 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
     ReleaseSRWLockExclusive(&device->controlSendLock);
 }
 
-static void VddRequestUnplug(VDD_DISPLAY* display)
+/* `reply`: the UNPLUG's RESULT is still owed, by the departure or by a
+   failed arrival of the monitor it removes. */
+static void VddRequestUnplug(VDD_DISPLAY* display, BOOL reply)
 {
     AcquireSRWLockExclusive(&display->pDevice->controlSendLock);
     AcquireSRWLockExclusive(&display->swapLock);
     ++display->plugRevision;
     display->plugReplyPending = FALSE;
+    display->unplugReplyPending = reply;
     InterlockedExchange(&display->plugged, 0);
     ReleaseSRWLockExclusive(&display->swapLock);
     ReleaseSRWLockExclusive(&display->pDevice->controlSendLock);
@@ -2728,7 +2744,7 @@ static void VddUnplugExtras(VDD_DEVICE_CONTEXT* device)
         /* Wanted, or still present after a failed departure. */
         if (InterlockedCompareExchange(&display->plugged, 0, 0) || present) {
             VddLog("Control: host gone, unplugging display %u", i);
-            VddRequestUnplug(&device->display[i]);
+            VddRequestUnplug(&device->display[i], FALSE);
         }
     }
 }
@@ -2753,11 +2769,13 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
             /* Not there: this also ends a plug still being retried. The
                display work still runs (after any run under way), so a
                monitor a plug in progress attaches is removed again. */
-            VddRequestUnplug(display);
+            VddRequestUnplug(display, FALSE);
             VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_SUCCESS);
             return;
         }
-        VddRequestUnplug(display);
+        /* Present or arriving: the departure answers, or the arrival if it
+           fails and leaves nothing to remove. */
+        VddRequestUnplug(display, TRUE);
         return;
     }
     UINT refresh = packet->refresh ? packet->refresh : 60;
@@ -2793,6 +2811,8 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
     InterlockedExchange(&display->plugged, 1);
     BOOL ready = display->hMonitor && !display->departing && !display->arriving;
     display->plugReplyPending = !ready;
+    /* This PLUG supersedes an UNPLUG still waiting for its RESULT. */
+    display->unplugReplyPending = FALSE;
     ReleaseSRWLockExclusive(&display->swapLock);
     ReleaseSRWLockExclusive(&device->controlSendLock);
     if (ready)
@@ -2862,6 +2882,7 @@ static DWORD WINAPI VddControlThread(LPVOID parameter)
                 AcquireSRWLockExclusive(&display->swapLock);
                 ++display->plugRevision;
                 display->plugReplyPending = FALSE;
+                display->unplugReplyPending = FALSE;
                 ReleaseSRWLockExclusive(&display->swapLock);
             }
             device->hControlConn = connection;

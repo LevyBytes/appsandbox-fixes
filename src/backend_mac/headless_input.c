@@ -21,7 +21,7 @@ struct AsbMacInput {
     AsbInputRouter router;
     AsbMacInputStatus labels;
     int fd,viewer,claiming,retired,connected;
-    uint32_t keyboard,mouse,barrier_done,barrier_withheld;
+    uint32_t keyboard,mouse,barrier_done,barrier_withheld,barrier_unreleased;
     uint32_t held_buttons; /* successful writes, independent of router resets */
 };
 
@@ -95,7 +95,7 @@ static void *input_worker(void *context)
         /* A legacy version 2 router can set the handover bit by counting.
            Advertise refusal handling separately, before any input. */
         if (good && mouse==INPUT_MOUSE_NORMALIZED_VERSION && !strcasecmp(s->target.os_type,"Windows")) {
-            InputPacket caps={INPUT_MAGIC,INPUT_MOUSE_CAPABILITIES,INPUT_MOUSE_REPLY_WITHHELD,0,0};
+            InputPacket caps={INPUT_MAGIC,INPUT_MOUSE_CAPABILITIES,INPUT_MOUSE_REPLY_WITHHELD|INPUT_MOUSE_REPLY_UNRELEASED,0,0};
             good=send(fd,&caps,sizeof(caps),0)==(ssize_t)sizeof(caps);
         }
         if (!good) {
@@ -141,6 +141,7 @@ static void *input_worker(void *context)
             asb_input_router_reply(&s->router,&response);
             if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) {
                 s->barrier_withheld=response.param3&INPUT_MOUSE_REPLY_WITHHELD;
+                s->barrier_unreleased=(response.param3&INPUT_MOUSE_REPLY_UNRELEASED)!=0;
                 s->barrier_done=response.param2;
             }
             else if (s->viewer>=0 && send(s->viewer,&response,sizeof(response),0)!=(ssize_t)sizeof(response))
@@ -287,7 +288,9 @@ static uint32_t barrier_locked(AsbMacInput *s,uint32_t lease,unsigned timeout)
     uint64_t deadline=asb_mac_milliseconds()+timeout;
     while (!error && s->barrier_done!=id && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
     if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:
-        s->barrier_done!=id?ASB_TIMEOUT:s->barrier_withheld?ASB_WITHHELD:0;
+        s->barrier_done!=id?ASB_TIMEOUT:s->barrier_withheld?(s->barrier_unreleased?ASB_WITHHELD_UNRELEASED:ASB_WITHHELD):0;
+    /* A withheld move's recorded position is not known to be the pointer's. */
+    if (error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) s->router.cursor_x=s->router.cursor_y=UINT32_MAX;
     return error;
 }
 
@@ -310,7 +313,8 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
     uint32_t error=barrier_locked(s,lease,timeout);
-    if (error==ASB_WITHHELD && flush_releases_locked(s,lease,timeout)) error=ASB_WITHHELD_UNRELEASED;
+    if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && flush_releases_locked(s,lease,timeout))
+        error=ASB_WITHHELD_UNRELEASED;
     pthread_mutex_unlock(&s->lock);return error;
 }
 

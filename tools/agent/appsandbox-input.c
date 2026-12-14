@@ -43,6 +43,8 @@ typedef struct {
     BOOL move_failed;       /* a compound click may still retry before its barrier */
     BOOL moved_relative;    /* relative movement came after the last placed position */
     UINT buttons;           /* buttons this connection pressed and has not released */
+    UINT rejected_ups;      /* of those, buttons whose release SendInput refused: tried again
+                               before new pointer input and at each barrier */
 } DisplayMap;
 
 static void desktop_layout(RECT *desktop, int *monitors)
@@ -341,10 +343,17 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version, DisplayMap 
         result = SendInput(1, &inp, sizeof(INPUT));
         if (result == 0) {
             map->withheld = TRUE;
+            /* A refused release leaves the button down: it is not a held
+               button the host meant to keep. */
+            if (!pkt->param2 && (map->buttons & (1u << pkt->param1)))
+                map->rejected_ups |= 1u << pkt->param1;
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
                        pkt->param1, pkt->param2, GetLastError());
         } else if (pkt->param2) map->buttons |= 1u << pkt->param1;
-        else map->buttons &= ~(1u << pkt->param1);
+        else {
+            map->buttons &= ~(1u << pkt->param1);
+            map->rejected_ups &= ~(1u << pkt->param1);
+        }
         break;
     }
     case INPUT_MOUSE_WHEEL: {
@@ -505,6 +514,7 @@ static void release_mouse_buttons(DisplayMap *map, UINT mask)
         else
             map->buttons &= ~(1u << button);
     }
+    map->rejected_ups &= map->buttons;
 }
 
 /* ---- Receive exactly len bytes (transport may deliver partial reads) ---- */
@@ -545,6 +555,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
     UINT32 ready = INPUT_READY_MAGIC;
     DisplayMap displays = {0};
     BOOL supports_withheld = FALSE;
+    BOOL supports_unreleased = FALSE;
     displays.buttons = *pending_buttons;
     if (displays.buttons) release_mouse_buttons(&displays, *pending_buttons);
     *pending_buttons = displays.buttons;
@@ -571,13 +582,16 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
         if (pkt_count == 1)
             input_log("First packet: type=%u p1=%u p2=%u p3=%u",
                        pkt.type, pkt.param1, pkt.param2, pkt.param3);
-        if (*pending_buttons && (pkt.type == INPUT_MOUSE_MOVE || pkt.type == INPUT_MOUSE_RELATIVE ||
-            (pkt.type == INPUT_MOUSE_BUTTON && pkt.param2) || pkt.type == INPUT_MOUSE_WHEEL)) {
+        if ((*pending_buttons || displays.rejected_ups) &&
+            (pkt.type == INPUT_MOUSE_MOVE || pkt.type == INPUT_MOUSE_RELATIVE ||
+             (pkt.type == INPUT_MOUSE_BUTTON && pkt.param2) || pkt.type == INPUT_MOUSE_WHEEL)) {
             /* Wheel placement can retry a move too. Only finish presses
-               inherited from the previous connection. */
-            release_mouse_buttons(&displays, *pending_buttons);
+               inherited from the previous connection, and releases this
+               connection sent that the guest refused: the pointer does not
+               move with a button the host has let go still down. */
+            release_mouse_buttons(&displays, *pending_buttons | displays.rejected_ups);
             *pending_buttons &= displays.buttons;
-            if (*pending_buttons) {
+            if (*pending_buttons || displays.rejected_ups) {
                 if (pkt.type == INPUT_MOUSE_MOVE) {
                     /* A click sends its press before the next barrier. Retry
                        this position once the inherited release succeeds. */
@@ -597,11 +611,14 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
         }
         if (pkt.type == INPUT_MOUSE_CAPABILITIES) {
             supports_withheld = (pkt.param1 & INPUT_MOUSE_REPLY_WITHHELD) != 0;
+            supports_unreleased = (pkt.param1 & INPUT_MOUSE_REPLY_UNRELEASED) != 0;
             continue;
         }
         if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
+            /* A release the guest refused is tried again before any answer. */
+            if (displays.rejected_ups) release_mouse_buttons(&displays, displays.rejected_ups);
             /* A hand over of control (a viewer or automation takes over): a
                position the last sender could not place is not held for the
                next. A barrier between automation actions keeps it. */
@@ -612,10 +629,15 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 displays.target = 0;
                 displays.moved_relative = FALSE;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
-            } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) && (displays.withheld || displays.move_failed)) {
+            } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) &&
+                       (displays.withheld || displays.move_failed || displays.rejected_ups)) {
                 /* Legacy hosts count any matching barrier reply as success. */
                 if (pkt.param1 < INPUT_MOUSE_DISPLAY_VERSION && !supports_withheld) break;
                 reply.param3 = INPUT_MOUSE_REPLY_WITHHELD;
+                /* Still refused after the retry: the button may be down. */
+                if (displays.rejected_ups &&
+                    (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION || supports_unreleased))
+                    reply.param3 |= INPUT_MOUSE_REPLY_UNRELEASED;
             }
             displays.withheld = FALSE;
             displays.move_failed = FALSE;
@@ -642,14 +664,16 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_POSITION_REPLY,
                                  (UINT32)INT32_MIN, (UINT32)INT32_MIN, pkt.param1};
             RECT rect = {0};
-            if (mouse_version < INPUT_MOUSE_VERSION || pkt.param3 ||
-                (pkt.param2 && (mouse_version < INPUT_MOUSE_DISPLAY_VERSION ||
-                                pkt.param2 >= ASB_DISPLAY_MAX))) continue;
+            BOOL exact = pkt.param3 == INPUT_MOUSE_POSITION_EXACT;
+            if (mouse_version < INPUT_MOUSE_VERSION || (pkt.param3 && !exact) ||
+                ((pkt.param2 || exact) && (mouse_version < INPUT_MOUSE_DISPLAY_VERSION ||
+                                           pkt.param2 >= ASB_DISPLAY_MAX))) continue;
             switch_to_input_desktop();
             /* Version 3: relative to the asked display. Display 1 falls back
-               to the desktop origin when the table has no entry for it. */
+               to the desktop origin when the table has no entry for it,
+               unless the host asked for that display exactly. */
             if ((mouse_version < INPUT_MOUSE_DISPLAY_VERSION ||
-                 display_rect(&displays, pkt.param2, &rect) || !pkt.param2) &&
+                 display_rect(&displays, pkt.param2, &rect) || (!pkt.param2 && !exact)) &&
                 GetPhysicalCursorPos(&point)) {
                 reply.param1 = (UINT32)(point.x - rect.left);
                 reply.param2 = (UINT32)(point.y - rect.top);

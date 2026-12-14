@@ -140,7 +140,7 @@ typedef struct AudioFrameHeader {
 #define WM_IDD_SET_DISPLAYS     (WM_USER + 113) /* display 1: wp = wanted display count */
 #define WM_IDD_EXTRA_CLOSED     (WM_USER + 114) /* display 1: wp = index of a window the user closed */
 #define WM_IDD_EXTRA_FAILED     (WM_USER + 115) /* display 1: wp = index of a window that could not open */
-#define WM_IDD_TAKE_MOUSE       (WM_USER + 116) /* wp, lp = screen point where the pointer enters this window */
+#define WM_IDD_TAKE_MOUSE       (WM_USER + 116) /* wp = hand-off id, lp = screen point where the pointer enters this window */
 
 /* Timer for Present cadence when no frames arrive */
 #define IDT_PRESENT     2001
@@ -237,6 +237,7 @@ struct VmDisplayIdd {
     HWND         hwnd;
     volatile BOOL open;
     volatile BOOL stop;
+    HANDLE       stop_event;       /* set by vm_display_idd_destroy: the window thread closes its window even if WM_CLOSE could not be posted */
     volatile LONG fullscreen;
     WINDOWPLACEMENT windowed_placement;
     LONG_PTR windowed_style;
@@ -341,19 +342,28 @@ struct VmDisplayIdd {
     /* The pointer moves between the VM's windows while engaged, as the guest
        moves it between its displays: display 1's token names the VM's
        windows; after movement past the picture's edge the window asks the
-       guest which display has the pointer (follow, until follow_deadline,
-       not again before follow_next_at, or once the buttons are up after a
-       drag); a window that passed the hold on stops edge movement until
-       handoff_until; and a window given the hold engages at take_point once
-       it is active, until take_deadline. */
+       guest which display has the pointer (a follow round, until
+       follow_deadline, covering the movement up to follow_seq of move_seq,
+       stale after later movement; not again before follow_next_at, and
+       follow_due runs it later for the same engagement, engage_serial); a
+       window that passed the hold on stops edge movement until
+       handoff_until; and a window given the hold by hand-off take_id
+       engages at take_point once it is active, while that hand-off is
+       current, until take_deadline. */
     UINT_PTR       peer_group;
     IddFollow      follow[ASB_DISPLAY_MAX];
     UINT           follow_count;
     BOOL           follow_pending;
-    BOOL           follow_after_drag;
+    BOOL           follow_stale;
+    BOOL           follow_due;
+    UINT           follow_due_serial;
+    UINT           follow_seq;
+    UINT           move_seq;
+    UINT           engage_serial;
     ULONGLONG      follow_deadline;
     ULONGLONG      follow_next_at;
     ULONGLONG      handoff_until;
+    UINT32         take_id;
     BOOL           take_pending;
     POINT          take_point;
     ULONGLONG      take_deadline;
@@ -409,6 +419,7 @@ struct VmDisplayIdd {
     volatile LONG  control_dirty;         /* wanted_mask changed: send PLUG/UNPLUG */
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
     PVOID volatile missed_close[ASB_DISPLAY_MAX]; /* window tokens for failed close posts */
+    PVOID volatile failed_open[ASB_DISPLAY_MAX];  /* display 1: tokens of extra windows that could not open, until handled */
     volatile LONG  closed_before;         /* display 1: such closes made before the pending count request */
     volatile LONG  extras_seen;           /* display 1: the guest had an extra display at its last STATE; kept across disconnects */
     BOOL           extras_known;          /* display 1, under input_lock: a STATE has set extras_seen */
@@ -470,12 +481,21 @@ static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
 static HWND g_mouse_capture_hwnd;
 
-/* Every open display window that can take the pointer (IddPeer). Each window
-   writes only its own entry, on its own thread, and another window is
-   reached only through its HWND. */
-#define IDD_MAX_PEERS 64
+/* Every open display window that can take the pointer (IddPeer), by VM: a
+   group per VM's set of windows, an entry per display. A VM whose windows are
+   closing can overlap its reopened ones, so there are two groups per VM.
+   Each window writes only its own entry, on its own thread, and another
+   window is reached only through its HWND. */
+typedef struct { UINT_PTR group; UINT used; IddPeer peer[ASB_DISPLAY_MAX]; } IddPeerGroup;
+#define IDD_PEER_GROUPS (ASB_MAX_VMS * 2)
 static SRWLOCK g_peer_lock = SRWLOCK_INIT;
-static IddPeer g_peers[IDD_MAX_PEERS];
+static IddPeerGroup g_peer_groups[IDD_PEER_GROUPS];
+
+/* One pointer hand-off at a time, between windows of one VM: the window
+   given the pointer engages only while the hand-off is current, so a release
+   (Alt+Tab) or a newer hand-off ends it. */
+static SRWLOCK g_handoff_lock = SRWLOCK_INIT;
+static struct { UINT32 id; HWND source, target; ULONGLONG deadline; } g_handoff;
 
 /* Listbox subclass — handles Ctrl+A / Ctrl+C */
 static LRESULT CALLBACK idd_log_listbox_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -757,12 +777,31 @@ static BOOL idd_clip_mouse(VmDisplayIdd *d)
     return ClipCursor(&rc);
 }
 
-static void idd_peer_remove(HWND hwnd)
+/* The group of this window's VM, adding it when `add`; called under
+   g_peer_lock. */
+static IddPeerGroup *idd_peer_group(UINT_PTR group, BOOL add)
 {
-    if (!hwnd) return;
+    IddPeerGroup *empty = NULL;
+    for (UINT i = 0; i < IDD_PEER_GROUPS; ++i) {
+        if (g_peer_groups[i].group == group) return &g_peer_groups[i];
+        if (!g_peer_groups[i].group && !empty) empty = &g_peer_groups[i];
+    }
+    if (!add || !empty) return NULL;
+    ZeroMemory(empty, sizeof(*empty));
+    empty->group = group;
+    return empty;
+}
+
+static void idd_peer_remove(VmDisplayIdd *d, HWND hwnd)
+{
+    IddPeerGroup *g;
+    if (!hwnd || d->display_index >= ASB_DISPLAY_MAX) return;
     AcquireSRWLockExclusive(&g_peer_lock);
-    for (UINT i = 0; i < IDD_MAX_PEERS; ++i)
-        if (g_peers[i].hwnd == hwnd) ZeroMemory(&g_peers[i], sizeof(g_peers[i]));
+    g = idd_peer_group(d->peer_group, FALSE);
+    if (g && g->peer[d->display_index].hwnd == hwnd) {
+        ZeroMemory(&g->peer[d->display_index], sizeof(g->peer[0]));
+        if (!--g->used) g->group = 0;
+    }
     ReleaseSRWLockExclusive(&g_peer_lock);
 }
 
@@ -772,28 +811,24 @@ static void idd_peer_publish(VmDisplayIdd *d)
 {
     RECT rc = {0};
     HWND hwnd = d->hwnd;
+    IddPeerGroup *g;
     BOOL ready = hwnd && !d->stop && d->frame_connected && IsWindowVisible(hwnd) &&
                  !IsIconic(hwnd) && InterlockedCompareExchange(&d->rendered_size, 0, 0) &&
                  idd_picture_screen_rect(d, &rc);
-    if (!ready) {
-        idd_peer_remove(hwnd);
+    if (!ready || d->display_index >= ASB_DISPLAY_MAX) {
+        idd_peer_remove(d, hwnd);
         return;
     }
     AcquireSRWLockExclusive(&g_peer_lock);
-    {
-        UINT slot = IDD_MAX_PEERS, empty = IDD_MAX_PEERS;
-        for (UINT i = 0; i < IDD_MAX_PEERS; ++i) {
-            if (g_peers[i].hwnd == hwnd) slot = i;
-            else if (!g_peers[i].hwnd && empty == IDD_MAX_PEERS) empty = i;
-        }
-        if (slot == IDD_MAX_PEERS) slot = empty;
-        if (slot < IDD_MAX_PEERS) {
-            g_peers[slot].group = d->peer_group;
-            g_peers[slot].hwnd = hwnd;
-            g_peers[slot].picture = rc;
-            g_peers[slot].display_index = d->display_index;
-            g_peers[slot].frame_size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-        }
+    g = idd_peer_group(d->peer_group, TRUE);
+    if (g) {
+        IddPeer *p = &g->peer[d->display_index];
+        if (!p->hwnd) g->used++;
+        p->group = d->peer_group;
+        p->hwnd = hwnd;
+        p->picture = rc;
+        p->display_index = d->display_index;
+        p->frame_size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
     }
     ReleaseSRWLockExclusive(&g_peer_lock);
 }
@@ -803,25 +838,88 @@ static LONG idd_clamp(LONG v, LONG lo, LONG hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+/* Ends the current hand-off when it is `id`, or (id 0) when it comes from or
+   goes to `hwnd`. */
+static void idd_handoff_cancel(UINT32 id, HWND hwnd)
+{
+    AcquireSRWLockExclusive(&g_handoff_lock);
+    if (g_handoff.id && (id ? g_handoff.id == id :
+                         (g_handoff.source == hwnd || g_handoff.target == hwnd)))
+        ZeroMemory(&g_handoff, sizeof(g_handoff));
+    ReleaseSRWLockExclusive(&g_handoff_lock);
+}
+
+/* TRUE while hand-off `id` to `target` is current, with its deadline. */
+static BOOL idd_handoff_current(UINT32 id, HWND target, ULONGLONG *deadline)
+{
+    BOOL current;
+    AcquireSRWLockShared(&g_handoff_lock);
+    current = id && g_handoff.id == id && g_handoff.target == target &&
+              GetTickCount64() <= g_handoff.deadline;
+    if (current && deadline) *deadline = g_handoff.deadline;
+    ReleaseSRWLockShared(&g_handoff_lock);
+    return current;
+}
+
+/* The source of the current hand-off, so the source's loss of activation
+   to its target does not end it. */
+static BOOL idd_handoff_to(HWND source, HWND target)
+{
+    BOOL to;
+    AcquireSRWLockShared(&g_handoff_lock);
+    to = g_handoff.id && g_handoff.source == source && g_handoff.target == target;
+    ReleaseSRWLockShared(&g_handoff_lock);
+    return to;
+}
+
+/* Passes the pointer to `target` at screen point (x, y). */
+static BOOL idd_handoff_post(VmDisplayIdd *d, HWND target, LONG x, LONG y)
+{
+    static volatile LONG handoff_ids;
+    UINT32 id = (UINT32)InterlockedIncrement(&handoff_ids);
+    if (!id) id = (UINT32)InterlockedIncrement(&handoff_ids);
+    AcquireSRWLockExclusive(&g_handoff_lock);
+    g_handoff.id = id;
+    g_handoff.source = d->hwnd;
+    g_handoff.target = target;
+    g_handoff.deadline = GetTickCount64() + 1000;
+    ReleaseSRWLockExclusive(&g_handoff_lock);
+    if (PostMessageW(target, WM_IDD_TAKE_MOUSE, (WPARAM)id,
+                     MAKELPARAM((WORD)(SHORT)x, (WORD)(SHORT)y)))
+        return TRUE;
+    idd_handoff_cancel(id, NULL);
+    return FALSE;
+}
+
 /* The guest moves its pointer between its displays by its own layout when
    movement is pushed past this picture's edge. The window then asks the
    guest where the pointer is on each other display of the VM, and the window
-   whose display has it takes the pointer at the same place. */
+   whose display has it takes the pointer at the same place. A round covers
+   the movement sent before it (move_seq): movement after it makes its answers
+   stale, and a fresh round follows. A round asked for too soon after the
+   last one, or while one is still open, is due (follow_due) and runs from
+   the timer once it may, while the same engagement holds the pointer and no
+   button is down. */
 static void idd_follow_start(VmDisplayIdd *d)
 {
     static volatile LONG follow_ids;
     UINT count = 0;
     IddPeer peers[ASB_DISPLAY_MAX];
     ULONGLONG now = GetTickCount64();
-    /* A question asked too soon after the last one waits, so a drag that
-       ended still gets its answer. */
-    if (d->follow_pending || now < d->follow_next_at) return;
-    d->follow_after_drag = FALSE;
     if (d->stop || !d->engaged) return;
+    if (d->follow_pending || now < d->follow_next_at || d->mouse_buttons) {
+        d->follow_due = TRUE;
+        d->follow_due_serial = d->engage_serial;
+        return;
+    }
+    d->follow_due = FALSE;
     AcquireSRWLockShared(&g_peer_lock);
-    for (UINT i = 0; i < IDD_MAX_PEERS && count < ASB_DISPLAY_MAX; ++i)
-        if (g_peers[i].hwnd && g_peers[i].hwnd != d->hwnd && g_peers[i].group == d->peer_group)
-            peers[count++] = g_peers[i];
+    {
+        IddPeerGroup *g = idd_peer_group(d->peer_group, FALSE);
+        for (UINT i = 0; g && i < ASB_DISPLAY_MAX; ++i)
+            if (g->peer[i].hwnd && g->peer[i].hwnd != d->hwnd)
+                peers[count++] = g->peer[i];
+    }
     ReleaseSRWLockShared(&g_peer_lock);
     if (!count) return;
     d->follow_next_at = now + 50;
@@ -830,9 +928,11 @@ static void idd_follow_start(VmDisplayIdd *d)
     if (d->engaged_mouse >= INPUT_MOUSE_DISPLAY_VERSION) {
         for (UINT i = 0; i < count; ++i) {
             /* Bit 29 keeps these apart from the ids of the window's own
-               position query, which counts up from 1. */
+               position query, which counts up from 1. EXACT: display 1
+               answers only where the guest finds it. */
             UINT32 id = ((UINT32)InterlockedIncrement(&follow_ids) & 0x1FFFFFFFu) | 0x20000000u;
-            if (!send_input_locked(d, INPUT_MOUSE_POSITION_QUERY, id, peers[i].display_index, 0)) continue;
+            if (!send_input_locked(d, INPUT_MOUSE_POSITION_QUERY, id, peers[i].display_index,
+                                   INPUT_MOUSE_POSITION_EXACT)) continue;
             d->follow[d->follow_count].peer = peers[i];
             d->follow[d->follow_count].id = id;
             d->follow[d->follow_count].answered = FALSE;
@@ -842,19 +942,43 @@ static void idd_follow_start(VmDisplayIdd *d)
     ReleaseSRWLockExclusive(&d->input_lock);
     if (d->follow_count) {
         d->follow_pending = TRUE;
+        d->follow_stale = FALSE;
+        d->follow_seq = d->move_seq;
         d->follow_deadline = now + 250;
     }
 }
 
-/* Takes the guest's answers; called from the window's timer. */
-static void idd_follow_poll(VmDisplayIdd *d)
+/* Movement past the round: its answers no longer say where the pointer is. */
+static void idd_follow_moved(VmDisplayIdd *d)
+{
+    d->move_seq++;
+    if (d->follow_pending && !d->follow_stale) {
+        d->follow_stale = TRUE;
+        d->follow_due = TRUE;
+        d->follow_due_serial = d->engage_serial;
+    }
+}
+
+/* Takes the guest's answers, from the timer and before raw movement is sent;
+   the timer also starts a due round. */
+static void idd_follow_poll(VmDisplayIdd *d, BOOL start_due)
 {
     UINT open = 0;
     BOOL found = FALSE;
+    ULONGLONG now = GetTickCount64();
     if (!d->follow_pending) {
-        if (d->follow_after_drag && !d->mouse_buttons) idd_follow_start(d);
+        if (start_due && d->follow_due && now >= d->follow_next_at && !d->mouse_buttons &&
+            d->follow_due_serial == d->engage_serial)
+            idd_follow_start(d);
         return;
     }
+    /* An expired round acts on no answer; answers still to come stay
+       queued until newer replies push them out. */
+    if (now > d->follow_deadline) {
+        d->follow_pending = FALSE;
+        return;
+    }
+    if (d->follow_seq != d->move_seq) d->follow_stale = TRUE;
     for (UINT i = 0; i < d->follow_count; ++i) {
         IddFollow *f = &d->follow[i];
         InputPacket reply = {0};
@@ -865,21 +989,23 @@ static void idd_follow_poll(VmDisplayIdd *d)
             continue;
         }
         f->answered = TRUE;
-        if (found || !d->engaged || d->mouse_buttons || !w || !h ||
+        if (found || d->follow_stale || !d->engaged || d->mouse_buttons || !w || !h ||
             reply.param1 >= w || reply.param2 >= h) continue;
         {
             const RECT *r = &f->peer.picture;
             LONG x = r->left + (LONG)(((double)reply.param1 + 0.5) * (r->right - r->left) / w);
             LONG y = r->top + (LONG)(((double)reply.param2 + 0.5) * (r->bottom - r->top) / h);
-            if (PostMessageW(f->peer.hwnd, WM_IDD_TAKE_MOUSE, (WPARAM)(LONG_PTR)x, (LPARAM)y)) {
-                d->handoff_until = GetTickCount64() + 500;
+            if (idd_handoff_post(d, f->peer.hwnd, x, y)) {
+                d->handoff_until = now + 500;
+                d->follow_due = FALSE;
                 found = TRUE;
             }
         }
     }
     /* The pointer is on one display only: once a window has it, answers
-       still to come are not needed. */
-    if (found || !open || GetTickCount64() > d->follow_deadline) d->follow_pending = FALSE;
+       still to come are not needed. A stale round waits for its answers, so
+       they do not fill the reply queue, and the next round then runs. */
+    if (found || !open) d->follow_pending = FALSE;
 }
 
 static void idd_cancel_mouse_sync(VmDisplayIdd *d)
@@ -1212,6 +1338,8 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
                        (k->flags & LLKHF_ALTDOWN) != 0;
         if (release) {
             idd_flush_held_keys(d);
+            /* A hand-off still queued no longer takes the pointer. */
+            idd_handoff_cancel(0, d->hwnd);
             PostMessageW(d->hwnd, WM_IDD_RELEASE_MOUSE, 0, 0);
         }
         if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {
@@ -1295,10 +1423,16 @@ static void idd_remove_kbd_hook(VmDisplayIdd *d)
 
 static void idd_update_kbd_hook(VmDisplayIdd *d)
 {
-    if (d->transmit_hotkeys || d->engaged || d->keyboard_version == INPUT_KEYBOARD_VERSION)
+    if (d->transmit_hotkeys || d->engaged || d->keyboard_version == INPUT_KEYBOARD_VERSION) {
         idd_install_kbd_hook(d);
-    else
+    } else {
+        /* An engagement ends (Alt+Tab, a lost frame stream, a release): keys
+           the hook sent to the guest, such as the Windows key, would have
+           their key-up taken by the host once the hook is gone, so the guest
+           gets their release first. */
+        if (d->kbd_hook) idd_flush_held_keys(d);
         idd_remove_kbd_hook(d);
+    }
 }
 
 /* Compute letterboxed/pillarboxed viewport within client rect */
@@ -1403,6 +1537,9 @@ static BOOL idd_engage(VmDisplayIdd *d, LPARAM lp)
     }
     ReleaseSRWLockExclusive(&d->input_lock);
     d->engaged = TRUE;
+    /* A new engagement: no follow round or due one of the last carries over. */
+    d->engage_serial++;
+    d->follow_pending = d->follow_due = FALSE;
     idd_update_kbd_hook(d);
     if (!d->kbd_hook || !idd_update_relative_mouse(d)) {
         idd_disengage(d);
@@ -1435,6 +1572,17 @@ static VmDisplayIdd *idd_root(VmDisplayIdd *d)
     return d->owner ? d->owner : d;
 }
 
+/* An extra display's window could not open: display 1 opens it again later.
+   The window's token is recorded before display 1 is woken, so its timer
+   handles the failure even if the message cannot be posted. */
+static void idd_report_open_failed(VmDisplayIdd *d)
+{
+    if (!d->display_index || d->display_index >= ASB_DISPLAY_MAX || !d->owner) return;
+    InterlockedExchangePointer(&d->owner->failed_open[d->display_index], (PVOID)d->token);
+    if (d->owner->hwnd)
+        PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, (LPARAM)d->token);
+}
+
 /* Ends the engaged state: frees the pointer and releases held buttons. */
 static void idd_disengage(VmDisplayIdd *d)
 {
@@ -1454,12 +1602,16 @@ static void idd_take_mouse(VmDisplayIdd *d)
     RECT rc;
     POINT at;
     if (!d->take_pending) return;
-    if (GetTickCount64() > d->take_deadline || d->stop) {
+    /* A hand-off ended by a release (Alt+Tab) or a newer one, or past the
+       deadline its sender set, engages nothing. */
+    if (GetTickCount64() > d->take_deadline || d->stop ||
+        !idd_handoff_current(d->take_id, d->hwnd, NULL)) {
         d->take_pending = FALSE;
         return;
     }
     if (!idd_engage_allowed(d) || !idd_picture_screen_rect(d, &rc)) return;
     d->take_pending = FALSE;
+    idd_handoff_cancel(d->take_id, NULL);
     at.x = idd_clamp(d->take_point.x, rc.left, rc.right - 1);
     at.y = idd_clamp(d->take_point.y, rc.top, rc.bottom - 1);
     {
@@ -3248,8 +3400,7 @@ startup_failed:
             /* Not a user close, which would unplug the display: display 1
                opens the window again later. */
             d->open = FALSE;
-            if (d->owner && d->owner->hwnd)
-                PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, (LPARAM)d->token);
+            idd_report_open_failed(d);
         }
         PostMessageW(d->hwnd, WM_CLOSE, 0, 0);
         return 1;
@@ -3943,7 +4094,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         DisplayControlPacket packet;
         int have = 0;
         LONG pending = 0;
-        LONG plugs_out = 0, awaiting_state = 0;
+        LONG plugs_out = 0, awaiting_state = 0, refused_plugs = 0;
         ULONGLONG sent_at = 0, hello_at;
         BOOL ok, answered = FALSE;
         LONG helper = 0;
@@ -4061,9 +4212,9 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 /* The driver sends RESULT and its STATE under one send lock. */
-                plugs_out &= ~awaiting_state;
+                plugs_out &= ~(awaiting_state | refused_plugs);
                 pending &= ~awaiting_state;
-                awaiting_state = 0;
+                awaiting_state = refused_plugs = 0;
                 /* Kept until a STATE shows none present, none the guest is
                    asked to have and no PLUG unanswered: a disconnect does
                    not mean the guest has removed its extra displays. */
@@ -4076,11 +4227,16 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 LONG bit = (LONG)(1u << packet.index);
                 if (packet.status == DISPLAY_CONTROL_ADOPTED && (plugs_out & bit))
                     ui_log(L"IDD: \"%s\" kept display %u at its existing mode.", d->vm_name, packet.index + 1);
-                if ((LONG)packet.status >= 0 && (plugs_out & bit))
+                if ((LONG)packet.status >= 0 && (plugs_out & bit)) {
                     awaiting_state |= bit;
-                else {
+                } else {
                     pending &= ~bit;
-                    plugs_out &= ~bit;
+                    /* A refused PLUG: the guest may still be attaching the
+                       display (it retries while its intent asks for it), so
+                       a shutdown unplugs it until the STATE sent with this
+                       RESULT shows the guest's intent. */
+                    if ((plugs_out & bit) && (LONG)packet.status < 0) refused_plugs |= bit;
+                    else plugs_out &= ~bit;
                 }
                 if ((LONG)packet.status < 0) {
                     /* The guest keeps retrying a refused plug itself when
@@ -4351,8 +4507,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     if (!d->hwnd) {
         ui_log(L"IDD: CreateWindowEx failed (0x%08X)", GetLastError());
         if (!d->display_index) idd_save_requested_count(d);
-        else if (d->owner && d->owner->hwnd)
-            PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, (LPARAM)d->token);
+        else idd_report_open_failed(d);
         d->open = FALSE;
         if (SUCCEEDED(apartment)) CoUninitialize();
         return 1;
@@ -4488,8 +4643,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d3d_cleanup(d);
         DestroyWindow(d->hwnd);
         d->hwnd = NULL;
-        if (d->display_index && d->owner && d->owner->hwnd)
-            PostMessageW(d->owner->hwnd, WM_IDD_EXTRA_FAILED, (WPARAM)d->display_index, (LPARAM)d->token);
+        if (d->display_index) idd_report_open_failed(d);
         d->open = FALSE;
         if (SUCCEEDED(apartment)) CoUninitialize();
         return 1;
@@ -4511,10 +4665,30 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     if (d->stop)
         PostMessageW(d->hwnd, WM_CLOSE, 0, 0);
 
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    /* The pump also waits for vm_display_idd_destroy's stop event: when its
+       WM_CLOSE could not be posted (a full queue), the window still closes
+       the normal way here, and the pump ends once the window is gone,
+       without waiting for WM_DESTROY's quit. */
+    {
+        BOOL closing = FALSE;
+        for (;;) {
+            DWORD waited = MsgWaitForMultipleObjectsEx(closing || !d->stop_event ? 0 : 1, &d->stop_event,
+                                                       INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (waited == WAIT_OBJECT_0 && !closing && d->stop_event) {
+                closing = TRUE;
+                if (d->hwnd && IsWindow(d->hwnd)) SendMessageW(d->hwnd, WM_CLOSE, 0, 0);
+                if (!d->hwnd) break;
+                continue;
+            }
+            if (waited == WAIT_FAILED) break;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) goto pump_done;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
     }
+pump_done:
     if (SUCCEEDED(apartment)) CoUninitialize();
     return 0;
 }
@@ -4876,8 +5050,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         KillTimer(hwnd, IDT_PRESENT);
         if (d) idd_remove_kbd_hook(d);  /* safety net if WM_CLOSE was bypassed */
-        idd_peer_remove(hwnd);
+        idd_handoff_cancel(0, hwnd);
         if (d) {
+            idd_peer_remove(d, hwnd);
             agent_overlay_destroy(d->agent_overlay);
             d->agent_overlay = NULL;
             d->stop = TRUE;
@@ -5005,6 +5180,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     PVOID token = InterlockedExchangePointer(&d->missed_close[i], NULL);
                     if (token) SendMessageW(hwnd, WM_IDD_EXTRA_CLOSED, i, (LPARAM)token);
                 }
+                /* A window that could not open and whose notice did not
+                   arrive: handled as the message would be. */
+                for (UINT i = 1; i < ASB_DISPLAY_MAX; ++i) {
+                    PVOID token = d->failed_open[i];
+                    if (token) SendMessageW(hwnd, WM_IDD_EXTRA_FAILED, i, (LPARAM)token);
+                }
             }
             if (d->engaged && !d->input_sizing) {
                 /* Windows can drop the hold (another program's ClipCursor,
@@ -5020,8 +5201,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
             idd_peer_publish(d);
-            if (d->engaged) idd_follow_poll(d);
-            else d->follow_pending = d->follow_after_drag = FALSE;
+            if (d->engaged) idd_follow_poll(d, TRUE);
+            else d->follow_pending = d->follow_due = FALSE;
             if (d->take_pending && GetTickCount64() > d->take_deadline) d->take_pending = FALSE;
             {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
@@ -5046,8 +5227,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_IDD_EXTRA_FAILED:
         /* Only from the window now in that display's slot (its token): a
-           late message from a window already replaced is ignored. */
+           late message from a window already replaced is ignored. The
+           recorded failure is taken once, here or by the timer. */
         if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX &&
+            InterlockedCompareExchangePointer(&d->failed_open[wp], NULL, (PVOID)lp) == (PVOID)lp &&
             d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp)
             idd_extra_failed(d, (UINT)wp);
         return 0;
@@ -5131,19 +5314,28 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_IDD_RELEASE_MOUSE:
+        /* A release also ends a hand-off this window started. */
+        idd_handoff_cancel(0, hwnd);
         if (d) idd_disengage(d);
         return 0;
 
     case WM_IDD_TAKE_MOUSE:
         /* Another window of this VM, engaged, passed the pointer on at its
-           edge: this window becomes active and engages where it entered. */
+           edge: this window becomes active and engages where it entered,
+           while that hand-off is current and within its sender's deadline. */
         if (d && !d->stop) {
-            d->take_point.x = (LONG)(INT_PTR)wp;
-            d->take_point.y = (LONG)lp;
-            d->take_deadline = GetTickCount64() + 1000;
+            ULONGLONG deadline = 0;
+            if (!idd_handoff_current((UINT32)wp, hwnd, &deadline)) return 0;
+            if (IsIconic(hwnd)) {
+                idd_handoff_cancel((UINT32)wp, NULL);
+                return 0;
+            }
+            d->take_id = (UINT32)wp;
+            d->take_point.x = (int)(short)LOWORD(lp);
+            d->take_point.y = (int)(short)HIWORD(lp);
+            d->take_deadline = deadline;
             d->take_pending = TRUE;
-            if (IsIconic(hwnd)) d->take_pending = FALSE;
-            else SetForegroundWindow(hwnd);
+            SetForegroundWindow(hwnd);
             idd_take_mouse(d);
         }
         return 0;
@@ -5225,6 +5417,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 agent_overlay_cancel_input(d->agent_overlay);
                 idd_flush_held_keys(d);
                 idd_flush_mouse_buttons(d);
+                /* Losing activation to anything but the window this one
+                   handed the pointer to ends that hand-off. */
+                if (!idd_handoff_to(hwnd, (HWND)lp)) idd_handoff_cancel(0, hwnd);
             }
             idd_update_relative_mouse(d);
             if (d->input_focused) idd_take_mouse(d);
@@ -5278,11 +5473,18 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 } else {
                     d->raw_absolute_valid = FALSE;
                 }
+                /* Answers already in cover the movement sent so far. */
+                idd_follow_poll(d, FALSE);
                 /* The pointer has been passed to another window of the VM:
-                   this one no longer moves it. */
-                if (GetTickCount64() < d->handoff_until) dx = dy = 0;
+                   this one no longer moves it. While the guest is asked
+                   whether the pointer left this display, outward movement at
+                   the edge waits, so the answer stays current. */
+                if (GetTickCount64() < d->handoff_until ||
+                    (!d->relative_mouse && d->follow_pending && !d->follow_stale))
+                    dx = dy = 0;
                 if (dx || dy) {
                     send_input(d, INPUT_MOUSE_RELATIVE, (UINT32)dx, (UINT32)dy, 0);
+                    idd_follow_moved(d);
                     /* As between monitors: movement past the edge may have
                        taken the guest's pointer onto another display, whose
                        window then takes the host pointer. The guest then
@@ -5290,9 +5492,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                        window in relative mode, so it asks in that mode too:
                        a game that hides the cursor keeps it on its own
                        display, and no window takes it. During a drag the
-                       pointer stays in this window until the buttons are up. */
-                    if (d->mouse_buttons) d->follow_after_drag = TRUE;
-                    else idd_follow_start(d);
+                       round is due until the buttons are up. */
+                    idd_follow_start(d);
                 }
             }
         }
@@ -5313,12 +5514,27 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!d->relative_mouse && !d->cursor_visible)
                 idd_update_relative_mouse(d);
 
-            /* Not while the guest is asked which display has its pointer
-               (follow_pending): a position here would bring it back. */
             if (d->engaged && !d->relative_mouse && !d->mouse_sync_pending &&
-                !d->follow_pending && GetTickCount64() >= d->handoff_until) {
+                GetTickCount64() >= d->handoff_until) {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-                send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
+                BOOL send = TRUE;
+                /* While the guest is asked which display has its pointer, a
+                   position on the edge would bring it back and waits. A
+                   move back inside the picture means the pointer stays:
+                   the round's answers are dropped and the position goes. */
+                if (d->follow_pending && !d->follow_stale) {
+                    RECT rc;
+                    POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
+                    if (idd_picture_rect(d, &rc) && pt.x > rc.left && pt.x < rc.right - 1 &&
+                        pt.y > rc.top && pt.y < rc.bottom - 1)
+                        d->follow_stale = TRUE;
+                    else
+                        send = FALSE;
+                }
+                if (send) {
+                    send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
+                    idd_follow_moved(d);
+                }
             }
         }
         return 0;
@@ -5483,6 +5699,8 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->display_index      = index;
     d->owner              = owner;
     d->peer_group         = owner ? owner->token : d->token;
+    /* Without it the pump still ends on a posted WM_CLOSE, as before. */
+    d->stop_event         = CreateEventW(NULL, TRUE, FALSE, NULL);
     /* Another display's window starts with display 1's Match window size. */
     if (owner) d->size_mode = owner->size_mode;
     d->control_socket     = INVALID_SOCKET;
@@ -5502,6 +5720,7 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->frame_buf    = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                          d->frame_stride * d->frame_height);
     if (!d->frame_buf) {
+        if (d->stop_event) CloseHandle(d->stop_event);
         HeapFree(GetProcessHeap(), 0, d);
         return NULL;
     }
@@ -5513,6 +5732,7 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->window_thread = CreateThread(NULL, 0, idd_window_thread_proc, d, 0, NULL);
     if (!d->window_thread) {
         ui_log(L"IDD: Failed to create window thread.");
+        if (d->stop_event) CloseHandle(d->stop_event);
         DeleteCriticalSection(&d->frame_cs);
         HeapFree(GetProcessHeap(), 0, d->frame_buf);
         HeapFree(GetProcessHeap(), 0, d);
@@ -5538,7 +5758,9 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
         shutdown(display->audio_socket, SD_BOTH);
     LeaveCriticalSection(&display->frame_cs);
 
-    /* Close the window to unblock the message pump */
+    /* Close the window to unblock the message pump; the stop event closes
+       it the same way if the post fails. */
+    if (display->stop_event) SetEvent(display->stop_event);
     if (display->hwnd && IsWindow(display->hwnd))
         PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
 
@@ -5546,6 +5768,10 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
     if (display->window_thread) {
         idd_join_thread(display->window_thread);
         CloseHandle(display->window_thread);
+    }
+    if (display->stop_event) {
+        CloseHandle(display->stop_event);
+        display->stop_event = NULL;
     }
 
     /* recv_thread is cleaned up by WM_CLOSE handler, but guard just in case */

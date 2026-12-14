@@ -16,7 +16,7 @@ struct AsbInputSession {
     AsbInputStatus labels;
     SOCKET connection,negotiating;
     HANDLE thread,stop;
-    UINT32 keyboard,mouse,barrier_done,barrier_withheld;
+    UINT32 keyboard,mouse,barrier_done,barrier_withheld,barrier_unreleased;
     BOOL several;   /* the guest has had more than one display (display 1's window says) */
     BOOL several_unconfirmed;  /* display 1 closed before the guest showed its extras gone */
     ULONGLONG next_check;      /* when the guest's displays may be asked again */
@@ -161,6 +161,7 @@ static DWORD WINAPI worker(void *context)
             asb_input_router_reply(&s->router,&packet);
             if (packet.type==INPUT_MOUSE_REPLY && (packet.param2&0x80000000u)) {
                 s->barrier_withheld=packet.param3&INPUT_MOUSE_REPLY_WITHHELD;
+                s->barrier_unreleased=(packet.param3&INPUT_MOUSE_REPLY_UNRELEASED)!=0;
                 s->barrier_done=packet.param2;
             } else {
                 /* Full: the oldest reply goes, so a fresh one is never lost. */
@@ -595,7 +596,11 @@ static DWORD barrier_locked(AsbInputSession *s,UINT32 lease,DWORD timeout)
         SleepConditionVariableSRW(&s->changed,&s->lock,50,0);
     if (!error) error=s->router.cancelled?ERROR_CANCELLED:s->router.generation!=lease?ERROR_ACCESS_DENIED:
         s->barrier_done!=id?ERROR_TIMEOUT:
-        s->barrier_withheld?ASB_WITHHELD:0;  /* the guest held back a press: not delivered */
+        s->barrier_withheld?(s->barrier_unreleased?ASB_WITHHELD_UNRELEASED:ASB_WITHHELD):0;  /* the guest held back a press: not delivered; or a release it refused is still outstanding */
+    /* The guest held something back, perhaps the move itself: the position
+       the router recorded when the move was written is not known to be the
+       pointer's, so it is reported as unknown. */
+    if (error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) s->router.cursor_x=s->router.cursor_y=UINT32_MAX;
     return error;
 }
 
@@ -619,7 +624,8 @@ ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=barrier_locked(s,lease,timeout);
-    if (error==ASB_WITHHELD && flush_releases_locked(s,lease,timeout)) error=ASB_WITHHELD_UNRELEASED;
+    if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && flush_releases_locked(s,lease,timeout))
+        error=ASB_WITHHELD_UNRELEASED;
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

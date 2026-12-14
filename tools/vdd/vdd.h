@@ -293,6 +293,7 @@ typedef struct _VDD_DISPLAY {
     UINT                plugHeight;
     UINT                plugRefresh;
     BOOL                plugReplyPending;   /* under swapLock: PLUG awaiting a stable monitor */
+    BOOL                unplugReplyPending; /* under swapLock: UNPLUG of a monitor still arriving, awaiting its RESULT */
     UINT64              plugRevision;       /* invalidated by another request or connection */
     IDDCX_MONITOR       hMonitor;
     BOOL                departing;          /* under swapLock: its monitor's departure is under way; still present */

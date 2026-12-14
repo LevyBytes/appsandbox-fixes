@@ -34,7 +34,15 @@
    barrier reply flag in param3. A legacy router ignores it, so the helper
    ends that connection instead of acknowledging a withheld action. */
 #define INPUT_MOUSE_REPLY_WITHHELD 1u
+/* With WITHHELD, to a version 3 router or one advertising this capability:
+   a button release the guest refused is still outstanding after the
+   helper's retry, so the button may still be down. */
+#define INPUT_MOUSE_REPLY_UNRELEASED 2u
 #define INPUT_MOUSE_NORMALIZED 1u
+/* POSITION_QUERY param3 (mouse version 3): the position on the asked display
+   only, INT32_MIN when the helper cannot find that display, with no fallback
+   to the desktop origin for display 1. */
+#define INPUT_MOUSE_POSITION_EXACT 1u
 #define INPUT_MOUSE_ABSOLUTE_MAX 65535u
 
 #define INPUT_BTN_LEFT        0
@@ -52,7 +60,8 @@
  * MOUSE_QUERY/REPLY: param1 = mouse version, param2 = echoed request ID, param3 = 0.
  * Without a matching mouse reply, senders retain absolute mouse movement.
  * MOUSE_RELATIVE: param1/param2 = signed int32 X/Y deltas, param3 = 0.
- * POSITION_QUERY: param1 = request ID, param2/param3 = 0.
+ * POSITION_QUERY: param1 = request ID, param2/param3 = 0 (see below for
+ * version 3's display index and INPUT_MOUSE_POSITION_EXACT).
  * POSITION_REPLY: param1/param2 = physical guest-screen X/Y, param3 = request ID.
  * Both coordinates are INT32_MIN if the cursor position cannot be read.
  * Mouse version 3 (DISPLAY) adds the display index (0 is display 1): a
