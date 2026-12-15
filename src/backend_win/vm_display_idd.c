@@ -1394,9 +1394,10 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
         BOOL release = focused && d->engaged && !up && k->vkCode == VK_TAB &&
                        (k->flags & LLKHF_ALTDOWN) != 0;
         if (release) {
-            idd_flush_held_keys(d);
-            /* A hand-off still queued no longer takes the pointer. */
+            /* A hand-off still queued no longer takes the pointer: ended
+               first, so the other window cannot take it while keys flush. */
             idd_handoff_cancel(0, d->hwnd);
+            idd_flush_held_keys(d);
             PostMessageW(d->hwnd, WM_IDD_RELEASE_MOUSE, 0, 0);
         }
         if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {

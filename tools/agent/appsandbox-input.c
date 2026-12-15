@@ -39,6 +39,7 @@ typedef struct {
     BOOL pointer_unplaced;  /* the last position could not be placed: clicks are held back */
     InputPacket last_move;  /* that position, tried again before a click */
     UINT target;            /* 1 + the display of the last placed position, 0 for none */
+    RECT target_rect;       /* that display's rectangle when the position was placed */
     BOOL withheld;          /* a press or wheel turn was held back since the last query */
     BOOL move_failed;       /* a compound click may still retry before its barrier */
     BOOL moved_relative;    /* relative movement came after the last placed position */
@@ -246,6 +247,7 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
             inp.mi.dy = absolute_coordinate((UINT32)(y - vy), (UINT32)vh);
             inp.mi.dwFlags = MOUSEEVENTF_VIRTUALDESK;
             target = display + 1;
+            map->target_rect = rect;
         } else if (display || mouse_version >= INPUT_MOUSE_DISPLAY_VERSION) {
             /* That display is not on the desktop: the pointer stays where
                it is, so the clicks meant for it are held back. Every App
@@ -284,14 +286,17 @@ static BOOL inject_move(const InputPacket *pkt, UINT mouse_version, DisplayMap *
 }
 
 /* TRUE when the pointer is on the display the last position was placed on,
-   or when that position named no display. */
+   or when that position named no display. A display that moved since the
+   position was placed has that position somewhere else: FALSE, so it is
+   placed again. After relative movement there is no position to keep. */
 static BOOL pointer_on_target(DisplayMap *map)
 {
     RECT rect;
     POINT point;
     if (!map->target) return TRUE;
     return display_rect(map, map->target - 1, &rect) &&
-           GetPhysicalCursorPos(&point) && PtInRect(&rect, point);
+           GetPhysicalCursorPos(&point) && PtInRect(&rect, point) &&
+           (map->moved_relative || EqualRect(&rect, &map->target_rect));
 }
 
 /* Before a press or the wheel: when the last position could not be placed
