@@ -112,6 +112,13 @@ static const ResolutionEntry g_SupportedResolutions[] = {
     { 5120, 1440 },
     { 5120, 2880 },
     { 7680, 4320 },
+    /* Portrait, for a display turned on its side. */
+    { 1050, 1680 },
+    { 1080, 1920 },
+    { 1200, 1920 },
+    { 1440, 2560 },
+    { 1600, 2560 },
+    { 2160, 3840 },
 };
 
 static const UINT g_NumResolutions = ARRAYSIZE(g_SupportedResolutions);

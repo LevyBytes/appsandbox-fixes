@@ -231,6 +231,12 @@ static void VddCreateMonitorMode(DISPLAYCONFIG_VIDEO_SIGNAL_INFO* sig, UINT vSyn
     sig->pixelRate                               = (UINT64)refresh * width * height;
 }
 
+/* Within the base size 1920x1080, landscape or turned to portrait. */
+static BOOL VddBaseSize(UINT width, UINT height)
+{
+    return (width <= VDD_WIDTH && height <= VDD_HEIGHT) || (width <= VDD_HEIGHT && height <= VDD_WIDTH);
+}
+
 static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
 {
     MonitorContextWrapper* context = WdfObjectGet_MonitorContextWrapper(monitor);
@@ -247,7 +253,7 @@ static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
             continue;
         }
         if (!gpu && mode.refresh > 60) continue;
-        if (full || (mode.width <= VDD_WIDTH && mode.height <= VDD_HEIGHT))
+        if (full || VddBaseSize(mode.width, mode.height))
             modes[count++] = mode;
     }
     if (!count) modes[count++] = { VDD_WIDTH, VDD_HEIGHT };
@@ -2026,8 +2032,8 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         recreate = refresh != mon->modes[0].refresh || matchWindow != mon->matchWindow ||
             (matchWindow && (width != mon->modes[0].width || height != mon->modes[0].height));
     } else if (!mon->initialPlug && ((!memory && !available && (mon->matchWindow || refresh > 60)) || (!fullModes &&
-        ((proc && (proc->width > VDD_WIDTH || proc->height > VDD_HEIGHT)) ||
-         (!proc && (width > VDD_WIDTH || height > VDD_HEIGHT)))))) {
+        ((proc && !VddBaseSize(proc->width, proc->height)) ||
+         (!proc && !VddBaseSize(width, height)))))) {
         matchWindow = FALSE;
         width = VDD_WIDTH;
         height = VDD_HEIGHT;

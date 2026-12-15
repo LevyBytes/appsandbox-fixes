@@ -18,6 +18,7 @@ A fork of [App Sandbox](https://github.com/jamesstringer90/appsandbox) by James 
 - On a running VM, Add plugs a monitor into the guest and opens its window, and Remove unplugs the highest-numbered display. On a stopped VM, the buttons set how many displays it starts with.
 - The pointer moves between a VM's windows as between monitors, following the guest's own display layout, and stays inside the VM until Alt+Tab. The window the pointer enters comes to the front.
 - A new display takes display 1's resolution, refresh rate, window size and Match window size setting. Every display's window has display 1's options and its own agent overlay. Audio and clipboard are shared across the VM's windows.
+- Every display also offers portrait resolutions (1050x1680, 1080x1920, 1200x1920, 1440x2560, 1600x2560 and 2160x3840), so a display can stand on its side and its window becomes tall.
 - Closing an extra display's window unplugs that monitor. Closing display 1 unplugs every extra display.
 - The count is kept in `vms.cfg` as `DisplayCount=`. Each window's position and maximized state are kept in `display_windows.json` in the VM's folder.
 - Multiple displays need this fork's guest display driver (`tools/vdd`) and input helper (`tools/agent/appsandbox-input.c`) inside the VM. With older guest components, display 1 works as before and Add is disabled.
