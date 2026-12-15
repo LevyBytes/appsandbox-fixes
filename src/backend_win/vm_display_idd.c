@@ -5468,20 +5468,26 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ACTIVATE:
         if (d) {
             d->input_focused = (LOWORD(wp) != WA_INACTIVE);
-            if (d->owner && d->owner->hwnd)
-                PostMessageW(d->owner->hwnd, WM_IDD_CLIPBOARD_READY, 0, 0);
-            else
-                idd_clipboard_sync(d);
             if (!d->input_focused) {
                 agent_overlay_cancel_input(d->agent_overlay);
                 idd_flush_held_keys(d);
                 idd_flush_mouse_buttons(d);
                 /* Losing activation to anything but the window this one
-                   handed the pointer to ends that hand-off. */
-                if (!idd_handoff_to(hwnd, (HWND)lp)) idd_handoff_cancel(0, hwnd);
+                   handed the pointer to ends that hand-off. The message may
+                   not name the window being activated (lp can be NULL), so
+                   the foreground window is checked as well. */
+                if (!idd_handoff_to(hwnd, (HWND)lp) &&
+                    !idd_handoff_to(hwnd, GetForegroundWindow()))
+                    idd_handoff_cancel(0, hwnd);
             }
             idd_update_relative_mouse(d);
+            /* A pointer passed on is taken first: the clipboard sync below
+               can take a while, and the pointer is free until it is taken. */
             if (d->input_focused) idd_take_mouse(d);
+            if (d->owner && d->owner->hwnd)
+                PostMessageW(d->owner->hwnd, WM_IDD_CLIPBOARD_READY, 0, 0);
+            else
+                idd_clipboard_sync(d);
         }
         break;
 
