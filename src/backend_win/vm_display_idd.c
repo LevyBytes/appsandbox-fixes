@@ -356,6 +356,8 @@ struct VmDisplayIdd {
     BOOL           follow_pending;
     BOOL           follow_stale;
     BOOL           follow_due;
+    BOOL           follow_point_valid; /* follow_point: the last position held back during a round */
+    LPARAM         follow_point;
     UINT           follow_due_serial;
     UINT           follow_seq;
     UINT           move_seq;
@@ -861,6 +863,19 @@ static BOOL idd_handoff_current(UINT32 id, HWND target, ULONGLONG *deadline)
     return current;
 }
 
+/* Takes hand-off `id` to `target` if it is still current, in one step with
+   the check, so a release cannot end it between the two. */
+static BOOL idd_handoff_claim(UINT32 id, HWND target)
+{
+    BOOL claimed;
+    AcquireSRWLockExclusive(&g_handoff_lock);
+    claimed = id && g_handoff.id == id && g_handoff.target == target &&
+              GetTickCount64() <= g_handoff.deadline;
+    if (claimed) ZeroMemory(&g_handoff, sizeof(g_handoff));
+    ReleaseSRWLockExclusive(&g_handoff_lock);
+    return claimed;
+}
+
 /* The source of the current hand-off, so the source's loss of activation
    to its target does not end it. */
 static BOOL idd_handoff_to(HWND source, HWND target)
@@ -952,11 +967,50 @@ static void idd_follow_start(VmDisplayIdd *d)
 static void idd_follow_moved(VmDisplayIdd *d)
 {
     d->move_seq++;
+    /* A position sent: none held back is newer. */
+    d->follow_point_valid = FALSE;
+    /* This window moves the pointer again (its hold on movement after a
+       hand-off has passed): newer movement wins over a hand-off it posted
+       that the other window has not taken yet. */
+    if (d->handoff_until) {
+        idd_handoff_cancel(0, d->hwnd);
+        d->handoff_until = 0;
+    }
     if (d->follow_pending && !d->follow_stale) {
         d->follow_stale = TRUE;
         d->follow_due = TRUE;
         d->follow_due_serial = d->engage_serial;
     }
+}
+
+static BOOL send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size);
+
+/* The last position held back while a round was open, sent once the round
+   ends without passing the pointer on: the guest's pointer then follows
+   movement along the edge. */
+static void idd_follow_send_held(VmDisplayIdd *d)
+{
+    if (!d->follow_point_valid) return;
+    d->follow_point_valid = FALSE;
+    if (!d->engaged || d->relative_mouse || d->mouse_sync_pending ||
+        GetTickCount64() < d->handoff_until) return;
+    send_mouse_move(d, (int)(short)LOWORD(d->follow_point), (int)(short)HIWORD(d->follow_point),
+                    (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0));
+    idd_follow_moved(d);
+}
+
+/* A press or wheel turn while a round is open: the user acts where the host
+   pointer is, so that position goes first (lp, or the one held back) and the
+   round's answers are not used. */
+static void idd_follow_settle(VmDisplayIdd *d, const LPARAM *lp)
+{
+    if (!d->follow_pending || d->follow_stale || d->relative_mouse) return;
+    d->follow_stale = TRUE;
+    if (lp) {
+        d->follow_point = *lp;
+        d->follow_point_valid = TRUE;
+    }
+    idd_follow_send_held(d);
 }
 
 /* Takes the guest's answers, from the timer and before raw movement is sent;
@@ -976,6 +1030,7 @@ static void idd_follow_poll(VmDisplayIdd *d, BOOL start_due)
        queued until newer replies push them out. */
     if (now > d->follow_deadline) {
         d->follow_pending = FALSE;
+        idd_follow_send_held(d);
         return;
     }
     if (d->follow_seq != d->move_seq) d->follow_stale = TRUE;
@@ -1006,6 +1061,8 @@ static void idd_follow_poll(VmDisplayIdd *d, BOOL start_due)
        still to come are not needed. A stale round waits for its answers, so
        they do not fill the reply queue, and the next round then runs. */
     if (found || !open) d->follow_pending = FALSE;
+    if (found) d->follow_point_valid = FALSE;
+    else if (!d->follow_pending) idd_follow_send_held(d);
 }
 
 static void idd_cancel_mouse_sync(VmDisplayIdd *d)
@@ -1611,7 +1668,9 @@ static void idd_take_mouse(VmDisplayIdd *d)
     }
     if (!idd_engage_allowed(d) || !idd_picture_screen_rect(d, &rc)) return;
     d->take_pending = FALSE;
-    idd_handoff_cancel(d->take_id, NULL);
+    /* Claimed under the lock a release takes to end it: a release before
+       this point wins and nothing is engaged. */
+    if (!idd_handoff_claim(d->take_id, d->hwnd)) return;
     at.x = idd_clamp(d->take_point.x, rc.left, rc.right - 1);
     at.y = idd_clamp(d->take_point.y, rc.top, rc.bottom - 1);
     {
@@ -5526,10 +5585,15 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     RECT rc;
                     POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
                     if (idd_picture_rect(d, &rc) && pt.x > rc.left && pt.x < rc.right - 1 &&
-                        pt.y > rc.top && pt.y < rc.bottom - 1)
+                        pt.y > rc.top && pt.y < rc.bottom - 1) {
                         d->follow_stale = TRUE;
-                    else
+                    } else {
+                        /* Along the edge: sent when the round ends without
+                           passing the pointer on, or before a click. */
+                        d->follow_point = lp;
+                        d->follow_point_valid = TRUE;
                         send = FALSE;
+                    }
                 }
                 if (send) {
                     send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
@@ -5571,6 +5635,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
         if (d && d->mouse_in && (d->engaged || idd_point_on_picture(d, lp)) && idd_engage(d, lp)) {
             if (d->render_hwnd) SetCapture(d->render_hwnd);
+            idd_follow_settle(d, &lp);
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_LEFT, 1, 0);
             d->mouse_buttons |= 1u << INPUT_BTN_LEFT;
         }
@@ -5585,6 +5650,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_RBUTTONDOWN:
         if (d && d->mouse_in && (d->engaged || idd_point_on_picture(d, lp)) && idd_engage(d, lp)) {
+            idd_follow_settle(d, &lp);
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_RIGHT, 1, 0);
             d->mouse_buttons |= 1u << INPUT_BTN_RIGHT;
         }
@@ -5598,6 +5664,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_MBUTTONDOWN:
         if (d && d->mouse_in && (d->engaged || idd_point_on_picture(d, lp)) && idd_engage(d, lp)) {
+            idd_follow_settle(d, &lp);
             send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_MIDDLE, 1, 0);
             d->mouse_buttons |= 1u << INPUT_BTN_MIDDLE;
         }
@@ -5610,7 +5677,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_MOUSEWHEEL:
-        if (d && d->mouse_in && d->engaged) send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
+        if (d && d->mouse_in && d->engaged) {
+            /* The wheel's point is in screen coordinates: the position
+               held back, if any, goes first. */
+            idd_follow_settle(d, NULL);
+            send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
+        }
         return 0;
 
     /* ---- Keyboard input forwarding (gated on window activation) ----
@@ -5699,8 +5771,14 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->display_index      = index;
     d->owner              = owner;
     d->peer_group         = owner ? owner->token : d->token;
-    /* Without it the pump still ends on a posted WM_CLOSE, as before. */
+    /* Required: without it a close whose post fails could not end the
+       window thread. Display 1 opens an extra window again later. */
     d->stop_event         = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!d->stop_event) {
+        ui_log(L"IDD: Failed to create the window's stop event (%lu).", GetLastError());
+        HeapFree(GetProcessHeap(), 0, d);
+        return NULL;
+    }
     /* Another display's window starts with display 1's Match window size. */
     if (owner) d->size_mode = owner->size_mode;
     d->control_socket     = INVALID_SOCKET;

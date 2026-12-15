@@ -599,6 +599,12 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                     displays.pointer_unplaced = TRUE;
                     displays.moved_relative = FALSE;
                     displays.move_failed = TRUE;
+                    /* The display this move names, as a placed move would
+                       record: a press after relative movement is checked
+                       against it, not against the display before. */
+                    if ((pkt.param3 & 0xFFu) == INPUT_MOUSE_NORMALIZED &&
+                        mouse_version >= INPUT_MOUSE_DISPLAY_VERSION)
+                        displays.target = (pkt.param3 >> INPUT_MOUSE_DISPLAY_SHIFT) + 1;
                 } else {
                     if (pkt.type == INPUT_MOUSE_RELATIVE) {
                         displays.pointer_unplaced = TRUE;
@@ -617,8 +623,12 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
         if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
-            /* A release the guest refused is tried again before any answer. */
-            if (displays.rejected_ups) release_mouse_buttons(&displays, displays.rejected_ups);
+            /* A release the guest refused, or one inherited from the last
+               connection, is tried again before any answer. */
+            if (displays.rejected_ups || *pending_buttons) {
+                release_mouse_buttons(&displays, displays.rejected_ups | *pending_buttons);
+                *pending_buttons &= displays.buttons;
+            }
             /* A hand over of control (a viewer or automation takes over): a
                position the last sender could not place is not held for the
                next. A barrier between automation actions keeps it. */
@@ -630,12 +640,12 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 displays.moved_relative = FALSE;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
             } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) &&
-                       (displays.withheld || displays.move_failed || displays.rejected_ups)) {
+                       (displays.withheld || displays.move_failed || displays.rejected_ups || *pending_buttons)) {
                 /* Legacy hosts count any matching barrier reply as success. */
                 if (pkt.param1 < INPUT_MOUSE_DISPLAY_VERSION && !supports_withheld) break;
                 reply.param3 = INPUT_MOUSE_REPLY_WITHHELD;
                 /* Still refused after the retry: the button may be down. */
-                if (displays.rejected_ups &&
+                if ((displays.rejected_ups || *pending_buttons) &&
                     (pkt.param1 >= INPUT_MOUSE_DISPLAY_VERSION || supports_unreleased))
                     reply.param3 |= INPUT_MOUSE_REPLY_UNRELEASED;
             }
