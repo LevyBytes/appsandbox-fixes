@@ -31,6 +31,19 @@ extern "C" {
 #define ASB_CH_SSH              7
 #define ASB_CH_9P               50001
 
+/* Extra displays of a Windows guest on a Windows host (Add Display). Kept in a
+   block of their own, clear of the channels above, which grow from 1 upward.
+   Display index 0 (display 1) always uses ASB_CH_DISPLAY; index i (1 to
+   ASB_DISPLAY_MAX - 1) uses ASB_CH_DISPLAY_CONTROL + 1 + i, so 102 to 116.
+   The display driver declares ASB_DISPLAY_MAX monitors; Windows 10.0.26100
+   accepts 16 monitors for one indirect display adapter and fails the
+   adapter's start (STATUS_INVALID_PARAMETER) at 17 to 24. */
+#define ASB_DISPLAY_MAX         16
+#define ASB_CH_DISPLAY_CONTROL  100
+#define ASB_CH_DISPLAY_LAST     (ASB_CH_DISPLAY_CONTROL + ASB_DISPLAY_MAX)
+#define ASB_DISPLAY_CHANNEL(index) \
+    ((index) ? ASB_CH_DISPLAY_CONTROL + 1 + (index) : ASB_CH_DISPLAY)
+
 /* ================================================================================
  * Shared-memory wire format (identical on guest and host; little-endian; fixed layout).
  * ================================================================================ */

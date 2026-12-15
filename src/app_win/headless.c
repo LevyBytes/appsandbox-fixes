@@ -743,7 +743,8 @@ static BOOL CALLBACK find_viewer(HWND hwnd,LPARAM parameter)
     size_t length=wcslen(p->name);
     if (!wcscmp(cls,L"AppSandboxIddDisplay") && !wcsncmp(text,p->name,length) &&
         (!wcsncmp(text+length,L" Display ",9) || !wcscmp(text+length,L" - IDD Display"))) {
-        p->open=TRUE;p->focused=GetForegroundWindow()==hwnd;
+        /* A VM can have several display windows: any one in front counts. */
+        p->open=TRUE;p->focused=p->focused || GetForegroundWindow()==hwnd;
     }
     return TRUE;
 }
@@ -938,12 +939,12 @@ static uint32_t input_execute_barrier(void *context)
 
 static void input_execute_sleep(unsigned milliseconds) { Sleep(milliseconds); }
 
-static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease)
+static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease,int *stopped_at)
 {
     DWORD error=asb_input_begin_batch(session);
     if (error) return error;
     InputExecution context={session,lease};
-    AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep};
+    AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep,stopped_at};
     error=asb_api_perform_input(actions,count,&context,&ops);
     asb_input_end_batch(session);return error;
 }
@@ -1004,7 +1005,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         asb_file_free(json);return;
     }
     ApiJson json;ApiJsonToken *tokens=calloc(4096,sizeof(*tokens));
-    Action actions[128]={0};int count=0,timeout=5000;
+    Action actions[128]={0};int count=0,timeout=5000,stopped_at=-1;
     AsbInputStatus context={0},status={0};
     DWORD error=0;AsbInputSession *session=NULL;
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
@@ -1054,7 +1055,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     else if (!wcscmp(operation,L"input")) {
         asb_input_status(session,&status);
         error=status.flags&ASB_STATUS_AGENT_CANCELLED?ERROR_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ERROR_ACCESS_DENIED:perform(session,actions,count,status.generation);
+            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ERROR_ACCESS_DENIED:perform(session,actions,count,status.generation,&stopped_at);
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
         ULONGLONG until=GetTickCount64()+timeout;
@@ -1080,6 +1081,15 @@ done:
     for (int i=0;i<count;++i) free(actions[i].text);
     free(tokens);
     if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4)); }
+    if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && stopped_at>=0 && result->json) {
+        /* Which actions ran: those before the one that stopped the batch. */
+        size_t size=strlen(result->json)+40;
+        char *withheld=malloc(size);
+        if (withheld) {
+            sprintf_s(withheld,size,"{\"handledActions\":%d,%s",stopped_at,result->json+1);
+            free(result->json);result->json=withheld;
+        }
+    }
 }
 
 typedef struct {

@@ -2824,7 +2824,6 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
 {
     HANDLE thread;
     HANDLE file_stop=NULL,file_thread=NULL;
-    BOOL listener_stopped = TRUE;
     g_display_monitor_enabled = asb_display_settings_enabled();
 
     (void)argc; (void)argv;

@@ -1,5 +1,15 @@
 # VM upgrade prompt
 
+## Rolling back a host with multiple displays
+
+Before rolling back, record each Windows VM's name, `Id` and `DisplayCount` from its `[VM]` section in `%ProgramData%\AppSandbox\vms.cfg`. An absent count means one display. An older host drops these counts when it saves the VM list.
+
+After upgrading again, match each VM by `Id` and use Add Display or Remove Display in its row while stopped to restore the recorded count. Keep the current VM list so other configuration changes survive.
+
+Use matching host and guest packages for automation. If a newer helper withholds input and the older host cannot interpret that result, the helper closes the input connection. Check the guest before retrying an interrupted batch.
+
+## Updating guest components
+
 Copy this prompt into Claude or Codex to update the guest components in an existing Windows or macOS VM.
 
 ```text

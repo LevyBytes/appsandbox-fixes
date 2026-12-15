@@ -123,6 +123,7 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *
         else if (a->type==INPUT_MOUSE_BUTTON) error=input_send(context,ops,a->type,(uint32_t)a->button,(uint32_t)a->down,0);
         else error=input_send(context,ops,a->type,(uint32_t)a->delta,0,0);
         if (!error) error=ops->barrier(context);
+        if (error && ops->stopped_at) *ops->stopped_at=i;
     }
     return error;
 }
@@ -150,6 +151,8 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
         (AsbApiOperationError){403,"permission_denied","The guest has not granted access to the requested feature."};
     case 1223:return (AsbApiOperationError){410,"agent_cancelled","The user stopped this work. Finish it and do not start it again without a new user instruction."};
     case 1460:case 258:return (AsbApiOperationError){504,"timeout","The operation timed out waiting for the guest."};
+    case 1238:return (AsbApiOperationError){409,"input_withheld","The batch stopped at a move, button event or scroll. The stopping action may have run in part. Cleanup could not be completed or confirmed. A release was unsent, rejected or missing its reply. Check the guest and clear any held inputs before resuming. Use fresh coordinates and do not repeat completed actions."};
+    case 1237:return (AsbApiOperationError){409,"input_withheld","The batch stopped at a move, button event or scroll. The stopping action may have run in part. The host sent any required key and button releases. Guest acceptance is unconfirmed. Check for held inputs before resuming. Use fresh coordinates and do not repeat completed actions."};
     case 21:case 170:return (AsbApiOperationError){409,"not_ready","The VM input channel or requested operation is not ready."};
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};

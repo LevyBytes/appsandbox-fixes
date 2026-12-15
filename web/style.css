@@ -382,6 +382,10 @@ th.icon-col, td.icon-col {
 .status-stopped { color: var(--text-dim); }
 
 .snap-cell { white-space: nowrap; }
+.display-cell { white-space: nowrap; text-align: center; }
+.display-cell .icon-btn { width: 18px; font-weight: bold; color: var(--accent); }
+.display-cell .icon-btn.inactive { color: #505050; }
+.display-count { display: inline-block; min-width: 16px; text-align: center; }
 .snap-open {
     display: block;
     max-width: 220px;

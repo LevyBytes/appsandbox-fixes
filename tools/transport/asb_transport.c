@@ -114,7 +114,9 @@ typedef struct _SOCKADDR_HV {
     GUID           VmId;
     GUID           ServiceId;
 } SOCKADDR_HV;
-static const GUID HV_GUID_WILDCARD = { 0,0,0,{0,0,0,0,0,0,0,0} };
+/* HV_GUID_PARENT (hvsocket.h): inside a VM, listening on it accepts
+   connections from the VM's host only, not from the guest's own programs. */
+static const GUID HV_GUID_PARENT = { 0xa42e7cda, 0xd03f, 0x480c, { 0x9c,0xc2,0xa4,0xde,0x20,0xab,0xb8,0x78 } };
 
 /* channel -> a5b0cafe-000N-4000-8000-000000000001 (N = channel, low 16 bits). 9P uses a different
  * template on PC (p9copy's make_vsock_guid) — TODO when the PC 9P path is wired; Mac 9P uses the region. */
@@ -443,7 +445,7 @@ AsbListener *asb_listen(int channel) {
         l->sock = socket(AF_HYPERV, SOCK_STREAM, 1);
         if (l->sock == INVALID_SOCKET) { free(l); return NULL; }
         memset(&addr, 0, sizeof(addr));
-        addr.Family = AF_HYPERV; addr.VmId = HV_GUID_WILDCARD; addr.ServiceId = hv_service_guid(channel);
+        addr.Family = AF_HYPERV; addr.VmId = HV_GUID_PARENT; addr.ServiceId = hv_service_guid(channel);
         for (tries = 0; tries < 10; tries++) {
             if (bind(l->sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) { bound = 1; break; }
             Sleep(500);

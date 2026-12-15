@@ -14,19 +14,29 @@ static int emit(AsbInputRouter *r,uint32_t type,uint32_t a,uint32_t b,uint32_t c
 
 static int release(AsbInputRouter *r)
 {
+    /* A record is cleared only once its release was sent, so a later
+       release tries an unsent one again. */
     int ok=1;
     for (uint32_t e=0;e<2;++e) for (uint32_t k=0;k<256;++k)
-        if (r->scan[e][k]) ok=emit(r,INPUT_KEY_PHYSICAL,0,k,e|INPUT_KEY_UP) && ok;
+        if (r->scan[e][k]) {
+            if (emit(r,INPUT_KEY_PHYSICAL,0,k,e|INPUT_KEY_UP)) r->scan[e][k]=0;
+            else ok=0;
+        }
     for (uint32_t e=0;e<2;++e) for (uint32_t k=0;k<256;++k)
-        if (r->vk[e][k]) ok=emit(r,INPUT_KEY_PHYSICAL,k,0,e|INPUT_KEY_UP) && ok;
+        if (r->vk[e][k]) {
+            if (emit(r,INPUT_KEY_PHYSICAL,k,0,e|INPUT_KEY_UP)) r->vk[e][k]=0;
+            else ok=0;
+        }
     for (uint32_t k=0;k<256;++k)
-        if (r->legacy[k]) ok=emit(r,INPUT_KEY,k,0,INPUT_KEY_UP) && ok;
+        if (r->legacy[k]) {
+            if (emit(r,INPUT_KEY,k,0,INPUT_KEY_UP)) r->legacy[k]=0;
+            else ok=0;
+        }
     for (uint32_t b=0;b<3;++b)
-        if (r->buttons&(1u<<b)) ok=emit(r,INPUT_MOUSE_BUTTON,b,0,0) && ok;
-    memset(r->scan,0,sizeof(r->scan));
-    memset(r->vk,0,sizeof(r->vk));
-    memset(r->legacy,0,sizeof(r->legacy));
-    r->buttons=0;
+        if (r->buttons&(1u<<b)) {
+            if (emit(r,INPUT_MOUSE_BUTTON,b,0,0)) r->buttons&=~(1u<<b);
+            else ok=0;
+        }
     return ok;
 }
 
@@ -35,8 +45,8 @@ static uint32_t transfer(AsbInputRouter *r,uint32_t owner)
     generation(r);
     r->transition=owner+1;
     if (!++r->sequence) ++r->sequence;
-    r->transition_id=r->sequence|0x80000000u;
-    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,r->transition_id,0)) {
+    r->transition_id=(r->sequence&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER|INPUT_MOUSE_QUERY_HANDOFF;
+    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,r->mouse_offer,r->transition_id,0)) {
         asb_input_router_disconnect(r);
         return 29;
     }
@@ -47,6 +57,7 @@ void asb_input_router_init(AsbInputRouter *r,AsbInputEmit callback,void *context
 {
     memset(r,0,sizeof(*r));
     r->generation=1;
+    r->mouse_offer=INPUT_MOUSE_DISPLAY_VERSION;
     r->cursor_x=r->cursor_y=UINT32_MAX;
     r->emit=callback;
     r->context=context;
@@ -95,6 +106,12 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
     if (p->type==INPUT_MOUSE_POSITION_QUERY) return emit(r,p->type,p->param1,p->param2,p->param3)?0:29;
     if (agent && r->cancelled) return 1223;
     if (r->transition || (agent?(r->owner!=ASB_CONTROL_AGENT || lease!=r->generation || !r->working):r->owner==ASB_CONTROL_AGENT)) return 5;
+    /* Keys and buttons a failed release left down go up before new input. */
+    if (r->unreleased) {
+        r->write_blocked=0;
+        if (!release(r)) return r->write_blocked>0?ASB_BUSY:ASB_WRITE;
+        r->unreleased=0;
+    }
     if (!emit(r,p->type,p->param1,p->param2,p->param3)) return 29;
     asb_input_router_observe(r,agent,p);
     return 0;
@@ -134,9 +151,15 @@ void asb_input_router_disconnect(AsbInputRouter *r)
     memset(r->scan,0,sizeof(r->scan));
     memset(r->vk,0,sizeof(r->vk));
     memset(r->legacy,0,sizeof(r->legacy));
-    r->buttons=r->transition=0;
+    r->buttons=r->transition=r->unreleased=0;
     r->owner=ASB_CONTROL_USER;
     if (r->working) r->paused=1;
+}
+
+int asb_input_router_release(AsbInputRouter *r)
+{
+    r->unreleased=!release(r);
+    return !r->unreleased;
 }
 
 uint32_t asb_input_router_flags(const AsbInputRouter *r)

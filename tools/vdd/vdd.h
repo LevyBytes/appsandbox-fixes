@@ -210,7 +210,7 @@ typedef struct _VDD_GPU_SLOT {
 } VDD_GPU_SLOT;
 
 typedef struct _VDD_SWAP_PROC {
-    struct _VDD_DEVICE_CONTEXT* pOwner;
+    struct _VDD_DISPLAY* pOwner;
     UINT                width;
     UINT                height;
     UINT                stride;
@@ -277,12 +277,27 @@ typedef struct _VDD_SWAP_PROC {
 } VDD_SWAP_PROC;
 
 /* ============================================================================
- *  Device context (heap-allocated, stored via IndirectDeviceContextWrapper)
+ *  Display: one monitor of the adapter. Display 0 is always plugged in; the
+ *  host plugs and unplugs displays 1 to VDD_MAX_DISPLAYS - 1 (Add Display).
+ *  Each has its own monitor, swap chain processor, D3D device, frame channel,
+ *  work item and recovery timer.
  * ============================================================================ */
-typedef struct _VDD_DEVICE_CONTEXT {
-    WDFDEVICE           wdfDevice;
-    IDDCX_ADAPTER       hAdapter;
+#define VDD_MAX_DISPLAYS     ASB_DISPLAY_MAX
+
+typedef struct _VDD_DISPLAY {
+    struct _VDD_DEVICE_CONTEXT* pDevice;
+    UINT                index;              /* 0 to VDD_MAX_DISPLAYS - 1; also the connector index */
+    int                 channel;            /* frame channel: ASB_DISPLAY_CHANNEL(index) */
+    volatile LONG       plugged;            /* wanted by the host; always 1 for display 0 */
+    UINT                plugWidth;          /* first mode of an extra display when plugged */
+    UINT                plugHeight;
+    UINT                plugRefresh;
+    BOOL                plugReplyPending;   /* under swapLock: PLUG awaiting a stable monitor */
+    BOOL                unplugReplyPending; /* under swapLock: UNPLUG of a monitor still arriving, awaiting its RESULT */
+    UINT64              plugRevision;       /* invalidated by another request or connection */
     IDDCX_MONITOR       hMonitor;
+    BOOL                departing;          /* under swapLock: its monitor's departure is under way; still present */
+    BOOL                arriving;           /* under swapLock: its monitor is being attached; present already */
     VDD_SWAP_PROC*      pSwapProc;          /* Active swap chain processor */
 
     /* Cached D3D11 device — persists across swap chain transitions.
@@ -301,9 +316,7 @@ typedef struct _VDD_DEVICE_CONTEXT {
     UINT64              gpuModeSession;
     volatile LONG       gpuModes;
     volatile LONG       fullModes;
-    volatile LONG       stopping;
     volatile LONG       reconfiguring;
-    BOOL                hdrSupported;
     volatile LONG       directHdrSupported;
     volatile LONG       directRefreshSupported;
     BOOL                swapChanging;
@@ -313,6 +326,26 @@ typedef struct _VDD_DEVICE_CONTEXT {
        Uses a WDF timer so the callback runs on a proper WDF thread
        (IddCx APIs crash when called from raw CreateThread threads). */
     WDFTIMER            hRecoveryTimer;
+} VDD_DISPLAY;
+
+/* ============================================================================
+ *  Device context (heap-allocated, stored via IndirectDeviceContextWrapper)
+ * ============================================================================ */
+typedef struct _VDD_DEVICE_CONTEXT {
+    WDFDEVICE           wdfDevice;
+    IDDCX_ADAPTER       hAdapter;
+    volatile LONG       stopping;
+    BOOL                hdrSupported;
+    VDD_DISPLAY         display[VDD_MAX_DISPLAYS];
+
+    /* Display control (Add Display): a listener thread on
+       ASB_CH_DISPLAY_CONTROL serves one host connection at a time. Plug and
+       unplug run on each display's work item, a WDF thread. */
+    HANDLE              hControlThread;
+    volatile LONG       controlStop;
+    AsbConn* volatile   hControlConn;
+    SRWLOCK             controlSendLock;    /* held while sending on hControlConn */
+    SRWLOCK             controlConnLock;    /* held exclusive while hControlConn is set or closed */
 } VDD_DEVICE_CONTEXT;
 
 /* ============================================================================
@@ -328,9 +361,10 @@ WDF_DECLARE_CONTEXT_TYPE(IndirectDeviceContextWrapper);
 
 struct MonitorContextWrapper
 {
-    VDD_DEVICE_CONTEXT* pContext;
+    VDD_DISPLAY* pContext;
     ResolutionEntry modes[VDD_MAX_MODES];
     UINT modeCount;
+    BOOL initialPlug;
     BOOL matchWindow;
     BOOL hdr;
     BOOL directRefresh;
@@ -340,10 +374,18 @@ WDF_DECLARE_CONTEXT_TYPE(MonitorContextWrapper);
 
 struct RecoveryTimerContext
 {
-    VDD_DEVICE_CONTEXT* pContext;
+    VDD_DISPLAY* pContext;
 };
 
 WDF_DECLARE_CONTEXT_TYPE(RecoveryTimerContext);
+
+/* Each display's work item carries its display. */
+struct DisplayWorkContext
+{
+    VDD_DISPLAY* pContext;
+};
+
+WDF_DECLARE_CONTEXT_TYPE(DisplayWorkContext);
 
 /* ============================================================================
  *  IddCx Callback declarations

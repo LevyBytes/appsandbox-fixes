@@ -23,4 +23,18 @@ BOOL vm_display_idd_set_fullscreen(VmDisplayIdd *display, BOOL enabled);
    Safe to call from any thread; the work is marshaled to the window thread. */
 void vm_display_idd_focus(VmDisplayIdd *display);
 
+/* Add Display: plug in or unplug the VM's other displays until it shows
+   `count` (1 to ASB_DISPLAY_MAX). Each extra display gets its own window,
+   owned by this one (display 1); closing one of them unplugs it, and closing
+   display 1 closes them all. While display 1 is open it alone saves the
+   count (asb_vm_set_display_count), in the order the changes happen. Returns
+   FALSE when display 1 is not open; the caller then saves the count itself.
+   Safe to call from any thread. */
+BOOL vm_display_idd_set_display_count(VmDisplayIdd *display, int count);
+
+/* "ok" when display 1's guest driver answers on the display control channel,
+   "unsupported" when the display is up but the driver never answers there,
+   "unknown" otherwise (window closed, or not decided yet). */
+const wchar_t *vm_display_idd_displays_state(VmDisplayIdd *display);
+
 #endif /* VM_DISPLAY_IDD_H */

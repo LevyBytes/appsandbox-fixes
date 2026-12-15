@@ -774,7 +774,7 @@ static uint32_t input_barrier(void *context)
 }
 static void input_sleep(unsigned ms) { usleep(ms*1000); }
 
-static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease)
+static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease,int *stopped_at)
 {
     NSString *source=json_str(body);wchar_t *wide=calloc(source.length+1,sizeof(*wide));
     ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
@@ -800,7 +800,7 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
     if (!error) {
         error=asb_mac_input_begin_batch(session);
         if (!error) {
-            InputExecution context={session,lease};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
+            InputExecution context={session,lease};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep,stopped_at};
             error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session);
         }
     }
@@ -868,7 +868,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         free(pixels);return error;
     }
     AsbMacInput *session=asb_mac_input_session(target);if (!session) return ASB_MEMORY;
-    AsbMacInputStatus status;uint32_t error=0;
+    AsbMacInputStatus status;uint32_t error=0;int stopped_at=-1;
     if (!strcmp(operation,"request_control")) {
         AsbMacInputStatus labels={0};
         if (!copy_label(body,@"identity",labels.identity,sizeof(labels.identity),80) ||
@@ -893,7 +893,9 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     else if (!strcmp(operation,"input")) {
         asb_mac_input_status(session,&status);
         error=status.flags&ASB_STATUS_AGENT_CANCELLED?ASB_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,status.generation);
+            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,status.generation,&stopped_at);
+        /* Which actions ran: those before the one that stopped the batch. */
+        if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && stopped_at>=0) *result=@{@"handledActions":@(stopped_at)};
     } else if (!strcmp(operation,"wait_control")) {
         uint64_t deadline=asb_mac_milliseconds()+(body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:30000);
         do {
@@ -988,6 +990,11 @@ static void *service_thread(void *context)
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
             if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
+            else if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && [result isKindOfClass:NSDictionary.class] && result[@"handledActions"]) {
+                AsbApiOperationError response=asb_api_operation_error(error,1);
+                send_json(call->client->fd,response.status,"Operation Failed",json_str(@{@"handledActions":result[@"handledActions"],
+                    @"error":@{@"code":@(response.code),@"message":@(response.message)}}));
+            }
             else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
             else {
                 int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");

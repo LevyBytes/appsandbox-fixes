@@ -17,6 +17,7 @@ typedef struct {
     uint32_t (*text)(void *,uint32_t);
     uint32_t (*barrier)(void *);
     void (*sleep)(unsigned);
+    int *stopped_at;    /* optional: the index of the action an error stopped the batch at */
 } AsbApiInputOps;
 uint32_t asb_api_perform_input(const AsbApiInputAction *,int,void *,const AsbApiInputOps *);
 

@@ -19,9 +19,30 @@
 #define INPUT_MOUSE_POSITION_QUERY 10
 #define INPUT_MOUSE_POSITION_REPLY 11
 #define INPUT_UNICODE          12
+#define INPUT_MOUSE_CAPABILITIES 13 /* host to Windows helper, param1 = supported reply flags, no reply */
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
+#define INPUT_MOUSE_DISPLAY_VERSION 3
+#define INPUT_MOUSE_DISPLAY_SHIFT 8
+/* Bits of a MOUSE_QUERY id (param2) from the input router: the router's
+   queries set the top bit; a hand over of control also sets HANDOFF, which a
+   barrier after an automation action leaves clear. */
+#define INPUT_MOUSE_QUERY_ROUTER  0x80000000u
+#define INPUT_MOUSE_QUERY_HANDOFF 0x40000000u
+#define INPUT_MOUSE_QUERY_SEQUENCE 0x3FFFFFFFu
+/* Version 3 or a version 2 router advertising this capability understands this
+   barrier reply flag in param3. A legacy router ignores it, so the helper
+   ends that connection instead of acknowledging a withheld action. */
+#define INPUT_MOUSE_REPLY_WITHHELD 1u
+/* With WITHHELD, to a version 3 router or one advertising this capability:
+   a button release the guest refused is still outstanding after the
+   helper's retry, so the button may still be down. */
+#define INPUT_MOUSE_REPLY_UNRELEASED 2u
 #define INPUT_MOUSE_NORMALIZED 1u
+/* POSITION_QUERY param3 (mouse version 3): the position on the asked display
+   only, INT32_MIN when the helper cannot find that display, with no fallback
+   to the desktop origin for display 1. */
+#define INPUT_MOUSE_POSITION_EXACT 1u
 #define INPUT_MOUSE_ABSOLUTE_MAX 65535u
 
 #define INPUT_BTN_LEFT        0
@@ -39,9 +60,15 @@
  * MOUSE_QUERY/REPLY: param1 = mouse version, param2 = echoed request ID, param3 = 0.
  * Without a matching mouse reply, senders retain absolute mouse movement.
  * MOUSE_RELATIVE: param1/param2 = signed int32 X/Y deltas, param3 = 0.
- * POSITION_QUERY: param1 = request ID, param2/param3 = 0.
+ * POSITION_QUERY: param1 = request ID, param2/param3 = 0 (see below for
+ * version 3's display index and INPUT_MOUSE_POSITION_EXACT).
  * POSITION_REPLY: param1/param2 = physical guest-screen X/Y, param3 = request ID.
  * Both coordinates are INT32_MIN if the cursor position cannot be read.
+ * Mouse version 3 (DISPLAY) adds the display index (0 is display 1): a
+ * normalized MOUSE_MOVE carries it in param3 bits 8 to 15, and POSITION_QUERY
+ * carries it in param2; POSITION_REPLY is then relative to that display's
+ * top left corner. Every MOUSE_QUERY sets the version, so all of a host's
+ * queries offer the same one.
  */
 #pragma pack(push, 1)
 typedef struct {
@@ -79,6 +106,41 @@ typedef struct {
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
+
+/* Display control (Add Display): host <-> guest display driver on channel
+ * ASB_CH_DISPLAY_CONTROL. The host sends HELLO on connecting; the driver
+ * answers STATE (index = number of displays it supports, status = bit mask of
+ * the display indexes that are plugged in, width = bit mask of the display
+ * indexes it is asked to have, which differs from status while a plug or a
+ * removal is still being retried). STATE height marks slots in transition:
+ * keep tracking their presence but wait to open new windows for them.
+ * PLUG asks for display `index`
+ * (1 or more; display 0 is always there) at width x height @ refresh; UNPLUG
+ * takes it away. RESULT reports creation or removal (0), adoption at the
+ * existing mode (DISPLAY_CONTROL_ADOPTED), or a failing NTSTATUS,
+ * and then a fresh STATE. The open connection is the host's presence: when it
+ * closes, the driver unplugs every extra display after a short grace period. */
+#define DISPLAY_CONTROL_MAGIC   0x43445341u /* ASDC */
+#define DISPLAY_CONTROL_VERSION 1u
+#define DISPLAY_CONTROL_HELLO   1u
+#define DISPLAY_CONTROL_STATE   2u
+#define DISPLAY_CONTROL_PLUG    3u
+#define DISPLAY_CONTROL_UNPLUG  4u
+#define DISPLAY_CONTROL_RESULT  5u
+#define DISPLAY_CONTROL_ADOPTED 1u
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint32_t type;
+    uint32_t version;
+    uint32_t index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh;
+    uint32_t status;
+} DisplayControlPacket;
+#pragma pack(pop)
 
 #pragma pack(push, 1)
 typedef struct {

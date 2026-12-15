@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -20,7 +21,8 @@ struct AsbMacInput {
     AsbInputRouter router;
     AsbMacInputStatus labels;
     int fd,viewer,claiming,retired,connected;
-    uint32_t keyboard,mouse,barrier_done;
+    uint32_t keyboard,mouse,barrier_done,barrier_withheld,barrier_unreleased;
+    uint32_t held_buttons; /* successful writes, independent of router resets */
 };
 
 static pthread_mutex_t registry_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -45,8 +47,18 @@ static int emit(void *context,const InputPacket *packet)
     AsbMacInput *s=context;
     if (s->fd<0 || !s->connected) return 0;
     ssize_t n=send(s->fd,packet,sizeof(*packet),0);
-    if (n==(ssize_t)sizeof(*packet)) return 1;
-    if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    if (n==(ssize_t)sizeof(*packet)) {
+        if (packet->type==INPUT_MOUSE_BUTTON && packet->param1<3) {
+            if (packet->param2) s->held_buttons|=1u<<packet->param1;
+            else s->held_buttons&=~(1u<<packet->param1);
+        }
+        return 1;
+    }
+    if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+        if (s->router.write_blocked>=0) s->router.write_blocked=1;
+        return 0;
+    }
+    s->router.write_blocked=-1;
     shutdown(s->fd,SHUT_RDWR);return 0;
 }
 
@@ -69,7 +81,7 @@ static void *input_worker(void *context)
     AsbMacInput *s=context;
     while (!atomic_load(&s->stop)) {
         pthread_mutex_lock(&s->lock);
-        int needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
+        int needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition || s->held_buttons;
         if (!needed) wait_changed(s,100);
         pthread_mutex_unlock(&s->lock);
         if (!needed) continue;
@@ -80,6 +92,12 @@ static void *input_worker(void *context)
         if (s->retired) { pthread_mutex_unlock(&s->lock);close(fd);break; }
         s->fd=fd;pthread_mutex_unlock(&s->lock);
         int good=asb_mac_input_versions(fd,input_stopped,s,&keyboard,&mouse);
+        /* A legacy version 2 router can set the handover bit by counting.
+           Advertise refusal handling separately, before any input. */
+        if (good && mouse==INPUT_MOUSE_NORMALIZED_VERSION && !strcasecmp(s->target.os_type,"Windows")) {
+            InputPacket caps={INPUT_MAGIC,INPUT_MOUSE_CAPABILITIES,INPUT_MOUSE_REPLY_WITHHELD|INPUT_MOUSE_REPLY_UNRELEASED,0,0};
+            good=send(fd,&caps,sizeof(caps),0)==(ssize_t)sizeof(caps);
+        }
         if (!good) {
             pthread_mutex_lock(&s->lock);s->fd=-1;pthread_mutex_unlock(&s->lock);
             close(fd);usleep(100000);continue;
@@ -87,6 +105,19 @@ static void *input_worker(void *context)
         fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);
         pthread_mutex_lock(&s->lock);
         s->fd=fd;s->connected=1;s->keyboard=keyboard;s->mouse=mouse;
+        /* Before publishing this connection, finish presses left down in
+           older helpers. A failed write leaves the remaining bits intact. */
+        for (uint32_t button=0;button<3;++button) {
+            InputPacket up={INPUT_MAGIC,INPUT_MOUSE_BUTTON,button,0,0};
+            if ((s->held_buttons&(1u<<button)) && !emit(s,&up)) {
+                s->connected=0;s->fd=-1;
+                break;
+            }
+        }
+        if (!s->connected) {
+            pthread_mutex_unlock(&s->lock);
+            close(fd);usleep(100000);continue;
+        }
         pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
         InputPacket response;size_t count=0;
         while (!atomic_load(&s->stop)) {
@@ -108,7 +139,11 @@ static void *input_worker(void *context)
             if (response.magic!=INPUT_MAGIC) break;
             pthread_mutex_lock(&s->lock);
             asb_input_router_reply(&s->router,&response);
-            if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) s->barrier_done=response.param2;
+            if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) {
+                s->barrier_withheld=response.param3&INPUT_MOUSE_REPLY_WITHHELD;
+                s->barrier_unreleased=(response.param3&INPUT_MOUSE_REPLY_UNRELEASED)!=0;
+                s->barrier_done=response.param2;
+            }
             else if (s->viewer>=0 && send(s->viewer,&response,sizeof(response),0)!=(ssize_t)sizeof(response))
                 shutdown(s->viewer,SHUT_RDWR);
             pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
@@ -152,6 +187,7 @@ AsbMacInput *asb_mac_input_session(const AsbMacHeadlessTarget *target)
             pthread_mutex_init(&result->lock,NULL);pthread_mutex_init(&result->actions,NULL);pthread_cond_init(&result->changed,NULL);
             result->target=*target;asb_mac_channel_retain(target->channel);
             asb_input_router_init(&result->router,emit,result);
+            result->router.mouse_offer=INPUT_MOUSE_NORMALIZED_VERSION;
             if (pthread_create(&result->thread,NULL,input_worker,result)) { asb_mac_input_release(result);result=NULL; }
             else sessions[empty]=result;
         }
@@ -197,6 +233,8 @@ uint32_t asb_mac_input_claim(AsbMacInput *s,const AsbMacInputStatus *labels)
             s->labels.width=width;s->labels.height=height;
         }
         error=asb_input_router_request(&s->router,work);
+        /* Reset the stream. The worker retries outstanding button releases. */
+        if (error==ASB_WRITE && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     }
     while (!error && !s->retired && s->router.transition && asb_mac_milliseconds()<deadline) wait_changed(s,100);
     if (!error && s->retired) error=ASB_NOT_READY;
@@ -212,33 +250,71 @@ uint32_t asb_mac_input_control(AsbMacInput *s,uint32_t command,uint32_t work)
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
     uint32_t error=s->retired?ASB_NOT_READY:asb_input_router_control(&s->router,command,work);
+    /* As in claiming: a failed hand over ends the connection. */
+    if (error==ASB_WRITE && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     if (error==ASB_WRITE && s->fd<0 && command!=ASB_INPUT_USER_GRANT) error=0;
     pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);return error;
 }
+
+static uint32_t flush_releases_locked(AsbMacInput *s,uint32_t lease,unsigned timeout);
 
 uint32_t asb_mac_input_send(AsbMacInput *s,int agent,uint32_t lease,const InputPacket *packet)
 {
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
-    uint32_t error=s->retired?ASB_NOT_READY:asb_input_router_send(&s->router,agent,lease,packet);
+    uint32_t error=s->retired?ASB_NOT_READY:0;
+    if (!error && agent && s->router.unreleased && !s->router.cancelled &&
+        !s->router.transition && s->router.owner==ASB_CONTROL_AGENT &&
+        s->router.generation==lease && s->router.working)
+        error=flush_releases_locked(s,lease,10000);
+    if (!error) error=asb_input_router_send(&s->router,agent,lease,packet);
+    /* An agent's input that could not all be written ends the connection:
+       the guest's helper then starts afresh, so a press it held back is not
+       reported to the next batch's barrier. */
+    if (error==ASB_WRITE && agent && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
     pthread_mutex_unlock(&s->lock);return error;
+}
+
+static uint32_t barrier_locked(AsbMacInput *s,uint32_t lease,unsigned timeout)
+{
+    uint32_t error=s->retired?ASB_NOT_READY:s->router.cancelled?ASB_CANCELLED:
+        s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ASB_DENIED:0;
+    uint32_t id=0;
+    if (!error) {
+        id=((++s->router.sequence)&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER;
+        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,s->router.mouse_offer,id,0};
+        if (!emit(s,&packet)) { error=ASB_WRITE;if (s->fd>=0) shutdown(s->fd,SHUT_RDWR); }
+    }
+    uint64_t deadline=asb_mac_milliseconds()+timeout;
+    while (!error && s->barrier_done!=id && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
+    if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:
+        s->barrier_done!=id?ASB_TIMEOUT:s->barrier_withheld?(s->barrier_unreleased?ASB_WITHHELD_UNRELEASED:ASB_WITHHELD):0;
+    /* A withheld move's recorded position is not known to be the pointer's. */
+    if (error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) s->router.cursor_x=s->router.cursor_y=UINT32_MAX;
+    return error;
+}
+
+/* Keep cleanup replies separate from the next batch, as on Windows. */
+static uint32_t flush_releases_locked(AsbMacInput *s,uint32_t lease,unsigned timeout)
+{
+    uint32_t buttons=s->router.buttons;
+    s->router.write_blocked=0;
+    uint32_t error=asb_input_router_release(&s->router)?0:
+        s->router.write_blocked>0?ASB_BUSY:ASB_WRITE;
+    if (buttons!=s->router.buttons) {
+        uint32_t reply=barrier_locked(s,lease,timeout);
+        if (reply) return reply==ASB_WITHHELD?ASB_BUSY:reply;
+    }
+    return error;
 }
 
 uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
 {
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
-    uint32_t error=s->retired?ASB_NOT_READY:s->router.cancelled?ASB_CANCELLED:
-        s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ASB_DENIED:0;
-    uint32_t id=0;
-    if (!error) {
-        id=(++s->router.sequence)|0x80000000u;
-        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,id,0};
-        if (!emit(s,&packet)) error=ASB_WRITE;
-    }
-    uint64_t deadline=asb_mac_milliseconds()+timeout;
-    while (!error && s->barrier_done!=id && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
-    if (!error) error=s->router.cancelled?ASB_CANCELLED:s->router.generation!=lease?ASB_DENIED:s->barrier_done==id?0:ASB_TIMEOUT;
+    uint32_t error=barrier_locked(s,lease,timeout);
+    if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && flush_releases_locked(s,lease,timeout))
+        error=ASB_WITHHELD_UNRELEASED;
     pthread_mutex_unlock(&s->lock);return error;
 }
 

@@ -30,6 +30,7 @@
 #include "ui.h"
 #include "../core/linux_deps.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
+#include "../../tools/transport/asb_transport.h"
 
 #include <stdio.h>
 #include <limits.h>
@@ -754,10 +755,11 @@ done:
     return error;
 }
 
-static BOOL save_vm_list(void)
+/* Writes vms.cfg from the records in memory. Called only by save_vm_list,
+   under g_save_lock. *grant_error is set when the file's access could not
+   be granted. */
+static BOOL write_vm_list(DWORD *grant_error)
 {
-    if (g_config_load_failed) return FALSE;
-    asb_events_changed();
     wchar_t path[MAX_PATH], temporary[MAX_PATH], directory[MAX_PATH];
     FILE *f;
     int i;
@@ -768,13 +770,10 @@ static BOOL save_vm_list(void)
     wchar_t *slash = wcsrchr(directory, L'\\');
     if (!slash) return FALSE;
     *slash = 0;
-    if (!GetTempFileNameW(directory, L"asb", 0, temporary)) {
-        asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
+    if (!GetTempFileNameW(directory, L"asb", 0, temporary))
         return FALSE;
-    }
     if (_wfopen_s(&f, temporary, L"w,ccs=UTF-8") != 0 || !f) {
         DeleteFileW(temporary);
-        asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
         return FALSE;
     }
 
@@ -846,6 +845,8 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"Protected=1\n");
         if (VM_AT(i).guest_isolation_off)
             fwprintf(f, L"GuestStateIsolation=0\n");
+        if (VM_AT(i).display_count > 1)
+            fwprintf(f, L"DisplayCount=%ld\n", VM_AT(i).display_count);
         if (VM_AT(i).legacy_disk_resize_supported)
             fwprintf(f, L"DiskResizeSupported=1\n");
         fwprintf(f, L"\n");
@@ -856,22 +857,67 @@ static BOOL save_vm_list(void)
     if (ok) {
         DWORD error=config_allow_user_write(temporary);
         if (error) {
-            asb_log(L"Cannot grant the current user write access to VM configuration (%lu).",error);
+            *grant_error=error;
             ok=FALSE;
         }
     }
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
     DeleteFileW(temporary);
-    asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
     return FALSE;
+}
+
+/* The configuration lock. save_vm_list holds it while it reads the records,
+   writes and replaces the file, so the last writer writes the newest records.
+   A setter holds it from changing a record to saving it (and undoing the
+   change if the save fails), so no other save can write a change that is
+   then undone. It is reentrant on one thread, for save_vm_list inside a
+   setter. */
+static SRWLOCK g_config_lock = SRWLOCK_INIT;
+static volatile LONG g_config_owner;
+static int g_config_depth;
+
+static void config_lock(void)
+{
+    LONG me = (LONG)GetCurrentThreadId();
+    if (InterlockedCompareExchange(&g_config_owner, 0, 0) == me) {
+        ++g_config_depth;
+        return;
+    }
+    AcquireSRWLockExclusive(&g_config_lock);
+    InterlockedExchange(&g_config_owner, me);
+    g_config_depth = 1;
+}
+
+static void config_unlock(void)
+{
+    if (--g_config_depth) return;
+    InterlockedExchange(&g_config_owner, 0);
+    ReleaseSRWLockExclusive(&g_config_lock);
+}
+
+/* Every writer of vms.cfg goes through here. Alerts and logs are raised
+   after its own hold of the lock ends. */
+static BOOL save_vm_list(void)
+{
+    DWORD grant_error = 0;
+    BOOL ok;
+    if (g_config_load_failed) return FALSE;
+    asb_events_changed();
+    config_lock();
+    ok = write_vm_list(&grant_error);
+    config_unlock();
+    if (grant_error)
+        asb_log(L"Cannot grant the current user write access to VM configuration (%lu).", grant_error);
+    if (!ok) asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
+    return ok;
 }
 
 /* ---- Persistence: load VM list ---- */
 
 /* A VM named "snapshots" is a normal VM folder. Only generated branch/frozen
    filenames identify a disk in the snapshots subfolder. */
-BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
+ASB_API BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
 {
     wchar_t *slash;
     BOOL branch;
@@ -1051,6 +1097,10 @@ static void load_vm_list(void)
             vm->protected_vm = (_wtoi(line + 10) != 0);
         else if (wcsncmp(line, L"GuestStateIsolation=", 20) == 0)
             vm->guest_isolation_off = (_wtoi(line + 20) == 0);
+        else if (wcsncmp(line, L"DisplayCount=", 13) == 0) {
+            int count = _wtoi(line + 13);
+            vm->display_count = count < 1 ? 1 : count > ASB_DISPLAY_MAX ? ASB_DISPLAY_MAX : count;
+        }
         else if (wcscmp(line, L"DiskResizeSupported=1") == 0) {
             vm->disk_resize_supported = TRUE;
             vm->legacy_disk_resize_supported = TRUE;
@@ -4057,6 +4107,49 @@ ASB_API void asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed)
     asb_events_changed();
 }
 
+ASB_API int asb_vm_display_max(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    return inst && !_wcsicmp(inst->os_type, L"Windows") ? ASB_DISPLAY_MAX : 1;
+}
+
+ASB_API int asb_vm_display_count(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    LONG count = inst ? InterlockedCompareExchange(&inst->display_count, 0, 0) : 1;
+    int max = asb_vm_display_max(vm);
+    return count < 1 ? 1 : count > max ? max : (int)count;
+}
+
+/* Callers: the VM list (VM off, or no display window open) and display 1's
+   window thread (every change while its window is open), so one VM's live and
+   saved counts change in one order. The configuration lock makes set, save
+   and rollback one step. */
+
+ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count)
+{
+    VmInstance *inst = vm_inst(vm);
+    HRESULT hr = S_OK;
+    if (!inst || count < 1 || count > asb_vm_display_max(vm)) return E_INVALIDARG;
+    config_lock();
+    if (asb_vm_display_count(vm) != count) {
+        LONG previous = InterlockedExchange(&inst->display_count, count);
+        if (!save_vm_list()) {
+            InterlockedExchange(&inst->display_count, previous);
+            hr = E_FAIL;
+        }
+    } else {
+        count = 0;
+    }
+    config_unlock();
+    /* The save announced the new count before writing it: announce the
+       restored one too. */
+    if (FAILED(hr)) asb_events_changed();
+    if (hr == S_OK && count)
+        asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
+    return hr;
+}
+
 ASB_API BOOL asb_vm_is_building(AsbVm vm)
 {
     VmInstance *inst = vm_inst(vm);
@@ -4173,12 +4266,15 @@ ASB_API HRESULT asb_vm_set_hardware_value(AsbVm vm, int field, const wchar_t *va
     if (wcscmp(target, next) == 0) return S_OK;
     if (field == ASB_HARDWARE_UUID && next[0] && hardware_uuid_in_use(next, &VM_AT(idx)))
         return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+    config_lock();
     wcscpy_s(previous, ARRAYSIZE(previous), target);
     wcscpy_s(target, capacity, next);
     if (!save_vm_list()) {
         wcscpy_s(target, capacity, previous);
+        config_unlock();
         return E_FAIL;
     }
+    config_unlock();
     if (next[0])
         asb_log(L"VM \"%s\": %s set to \"%s\"; used from the next start.",
                 VM_AT(idx).name, g_hardware_record_names[field], next);
@@ -4214,11 +4310,14 @@ ASB_API HRESULT asb_vm_set_guest_isolation(AsbVm vm, BOOL enabled)
     }
     if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     if (!VM_AT(idx).guest_isolation_off == !off) return S_OK;
+    config_lock();
     VM_AT(idx).guest_isolation_off = off;
     if (!save_vm_list()) {
         VM_AT(idx).guest_isolation_off = !off;
+        config_unlock();
         return E_FAIL;
     }
+    config_unlock();
     asb_log(L"VM \"%s\": guest state isolation turned %s; used from the next start.",
             VM_AT(idx).name, enabled ? L"on" : L"off");
     notify_state(vm, VM_AT(idx).running, g_state_ud);
@@ -4231,12 +4330,15 @@ ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb)
     if (idx < 0) return E_INVALIDARG;
     if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     if (asb_api_validate_ram_mb((int)ram_mb)) return E_INVALIDARG;
+    config_lock();
     DWORD previous = VM_AT(idx).ram_mb;
     VM_AT(idx).ram_mb = ram_mb;
     if (!save_vm_list()) {
         VM_AT(idx).ram_mb = previous;
+        config_unlock();
         return E_FAIL;
     }
+    config_unlock();
     notify_state(vm, VM_AT(idx).running, g_state_ud);
     return S_OK;
 }
@@ -4247,12 +4349,15 @@ ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores)
     if (idx < 0) return E_INVALIDARG;
     if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     if (cores < 1) return E_INVALIDARG;
+    config_lock();
     DWORD previous = VM_AT(idx).cpu_cores;
     VM_AT(idx).cpu_cores = cores;
     if (!save_vm_list()) {
         VM_AT(idx).cpu_cores = previous;
+        config_unlock();
         return E_FAIL;
     }
+    config_unlock();
     notify_state(vm, VM_AT(idx).running, g_state_ud);
     return S_OK;
 }
@@ -4291,6 +4396,7 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
     if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     if (asb_validate_gpu_selection(gpu_mode, gpu_id)) return E_INVALIDARG;
     VmInstance *inst = &VM_AT(idx);
+    config_lock();
     int previous_mode = inst->gpu_mode;
     wchar_t previous_id[ARRAYSIZE(inst->gpu_id)];
     wcscpy_s(previous_id, ARRAYSIZE(previous_id), inst->gpu_id);
@@ -4302,8 +4408,10 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
         inst->gpu_mode = previous_mode;
         wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), previous_id);
         update_vm_gpu_name(inst);
+        config_unlock();
         return E_FAIL;
     }
+    config_unlock();
     notify_state(vm, inst->running, g_state_ud);
     return S_OK;
 }
@@ -4320,12 +4428,16 @@ ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *
     VmInstance *inst = &VM_AT(idx);
     if (!vm_config_editable(inst)) return E_ACCESSDENIED;
     if (mode < NET_NONE || mode > NET_INTERNAL || (adapter && mode != NET_EXTERNAL)) return E_INVALIDARG;
-    int previous_mode = inst->network_mode;
+    int previous_mode;
     wchar_t previous_adapter[ARRAYSIZE(inst->net_adapter)];
     if (adapter) {
-        wcscpy_s(previous_adapter, ARRAYSIZE(previous_adapter), inst->net_adapter);
         HRESULT hr = validate_network_selection(adapter);
         if (FAILED(hr)) return hr;
+    }
+    config_lock();
+    previous_mode = inst->network_mode;
+    if (adapter) {
+        wcscpy_s(previous_adapter, ARRAYSIZE(previous_adapter), inst->net_adapter);
         wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter),
                  wcscmp(adapter, L"(Auto)") ? adapter : L"");
     }
@@ -4333,8 +4445,10 @@ ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *
     if (!save_vm_list()) {
         inst->network_mode = previous_mode;
         if (adapter) wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter), previous_adapter);
+        config_unlock();
         return E_FAIL;
     }
+    config_unlock();
     notify_state(vm, inst->running, g_state_ud);
     return S_OK;
 }

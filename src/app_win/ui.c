@@ -339,6 +339,10 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"agentOnline", v->agent_online);
     jb_bool(jb, L"protected", v->protected_vm);
     jb_bool(jb, L"guestStateIsolation", !v->guest_isolation_off);
+    jb_int(jb, L"displayCount", asb_vm_display_count(asb_vm_get(i)));
+    jb_int(jb, L"displayMax", asb_vm_display_max(asb_vm_get(i)));
+    jb_string(jb, L"displaysState", v->running && i < ASB_MAX_VMS && g_idd_displays[i]
+        ? vm_display_idd_displays_state(g_idd_displays[i]) : L"unknown");
     for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++)
         jb_string(jb, asb_hardware_field_json_name(field), asb_vm_hardware_value(asb_vm_get(i), field));
     char version[ASB_AGENT_VERSION_TEXT_SIZE];
@@ -1293,6 +1297,25 @@ static void handle_webview2_message(const wchar_t *json)
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {
         int idx; if (json_vm_index(json, &idx)) do_connect_vm(idx);
+    } else if (wcscmp(action, L"setDisplayCount") == 0) {
+        int idx, count = 0;
+        if (json_vm_index(json, &idx) && api_json_get_int(json, L"count", &count)) {
+            AsbVm vm = asb_vm_get(idx);
+            VmInstance *inst = asb_vm_instance(vm);
+            int previous = asb_vm_display_count(vm);
+            /* An open display 1 applies and saves the count itself, in order
+               with closes of its extra windows. */
+            if (inst && inst->running && g_idd_displays[idx] &&
+                vm_display_idd_set_display_count(g_idd_displays[idx], count)) {
+                ui_log(L"Display count %d sent to the open display.", count);
+            } else if (FAILED(asb_vm_set_display_count(vm, count))) {
+                ui_log(L"Could not set the display count.");
+            } else if (inst && inst->running && count > previous) {
+                /* No display open: open it, and it plugs in the new count. */
+                do_connect_vm(idx);
+            }
+            send_vm_list();
+        }
     } else if (wcscmp(action, L"sshConnect") == 0) {
         int idx;
         if (json_vm_index(json, &idx) && idx >= 0 && idx < asb_vm_count()) {
