@@ -2,8 +2,6 @@
 
 A fork of [App Sandbox](https://github.com/jamesstringer90/appsandbox) by James Stringer. For what App Sandbox is, its features, requirements, setup and tips, see the [upstream README](https://github.com/jamesstringer90/appsandbox#readme).
 
-This fork includes all of upstream `main` up to [`67c4b60`](https://github.com/jamesstringer90/appsandbox/commit/67c4b60a80c760071ded1b54b50cb6b024905016). The differences are listed below. They are on the Windows host unless noted. This fork publishes no releases.
-
 ## Differences from upstream
 
 ### Mouse capture
