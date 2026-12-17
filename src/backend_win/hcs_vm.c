@@ -380,6 +380,20 @@ static void hcs_cb_log(const wchar_t *fmt, ...)
     }
 }
 
+/* A prepared partition is eligible for a smaller container only after a
+   clean exit. Prefer the HCS result over an earlier shutdown notification. */
+static void record_disk_exit(VmInstance *vm, HRESULT status, PCWSTR data)
+{
+    if (!vm || vm->shrink_phase != SHRINK_READY) return;
+    wchar_t type[40];
+    int code;
+    BOOL clean = SUCCEEDED(status) && data &&
+        api_json_get_int(data, L"Status", &code) && code == 0 &&
+        api_json_get_string(data, L"ExitType", type, ARRAYSIZE(type)) &&
+        !wcscmp(type, L"GracefulExit");
+    InterlockedExchange(&vm->shrink_clean, clean);
+}
+
 /* V1 callback signature */
 static void CALLBACK hcs_notify_cb_v1(
     DWORD notificationType, void *context, HRESULT notificationStatus, PCWSTR notificationData)
@@ -394,6 +408,8 @@ static void CALLBACK hcs_notify_cb_v1(
     if (notificationData && notificationData[0])
         hcs_cb_log(L"  Data: %.512s", notificationData);
 
+    if (notificationType == 1)
+        record_disk_exit(instance, notificationStatus, notificationData);
     if (g_state_callback)
         g_state_callback(instance, notificationType);
 }
@@ -415,6 +431,7 @@ static void CALLBACK hcs_notify_cb_v2(HCS_EVENT *event, void *context)
             ui_log(L"HCS exit data: %.256s", event->EventData);
     }
 
+    if (type == 1) record_disk_exit(instance, S_OK, event->EventData);
     if (g_state_callback)
         g_state_callback(instance, type);
 }

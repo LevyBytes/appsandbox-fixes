@@ -65,6 +65,7 @@ typedef struct AgentConn {
     ULONGLONG boot_due;
     /* Command synchronization */
     BOOL           cmd_pending;
+    BOOL           disk_capable;
     BOOL           shutdown_queued;
     BOOL           shutdown_sent; /* complete line written on this connection */
     AgentReply    *waiter;       /* optional, owned by the waiting caller */
@@ -360,6 +361,68 @@ static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
     return TRUE;
 }
 
+/* A fresh capability on this connection is mandatory. Neither a legacy
+   disk_resize flag nor a reconnect authorizes another partition edit. */
+static void send_disk_plan(AgentConn *conn, VmInstance *vm, SOCKET s)
+{
+    char line[80];
+    DWORD original = 0, target = 0;
+    if (conn->disk_capable) return;
+    conn->disk_capable = TRUE;
+    LONG phase = vm->shrink_phase;
+    if (phase == SHRINK_QUEUED || phase == SHRINK_CANCEL) {
+        original = vm->shrink_original;
+        target = phase == SHRINK_CANCEL ? 1 : vm->shrink_target;
+        if (vm->shutdown_requested || original != vm->hdd_gb) {
+            vm->shrink_result = DISK_CHANGED;
+            vm->shrink_phase = SHRINK_FAILED;
+            notify_agent_status(vm);
+            return;
+        }
+        InterlockedExchange(&vm->shrink_phase, SHRINK_WORKING);
+        notify_agent_status(vm);
+    }
+    sprintf_s(line, sizeof(line), "disk_plan:%lu:%lu", original, target);
+    if (send_line(s, line, TRUE) <= 0) shutdown(s, SD_BOTH);
+}
+
+static void receive_disk_result(VmInstance *vm, DWORD result)
+{
+    LONG phase = vm->shrink_phase;
+    DWORD code = result / DISK_RESULT_BASE, gb = result % DISK_RESULT_BASE;
+    LONG next = SHRINK_FAILED;
+    if (!result && phase == SHRINK_IDLE) return;
+    if (code == DISK_PREPARED && gb == vm->shrink_target &&
+        (phase == SHRINK_WORKING || phase == SHRINK_READY) && gb >= DISK_MIN_GIB &&
+        gb < vm->hdd_gb) {
+        next = SHRINK_READY;
+    } else if (code == DISK_VERIFIED && gb == vm->hdd_gb &&
+               (phase != SHRINK_VERIFY || gb == vm->shrink_target)) {
+        next = SHRINK_VERIFIED;
+        vm->shrink_target = 0;
+    } else if (code == DISK_CANCELED && !gb && phase == SHRINK_WORKING) {
+        next = SHRINK_IDLE;
+        vm->shrink_target = 0;
+    } else if ((code == DISK_HELD || code == DISK_PREPARED) &&
+               gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
+        /* Host restarted or verification was interrupted. Require new
+           preparation against the currently selected disk before commit. */
+        vm->shrink_target = gb;
+        next = SHRINK_HELD;
+    } else if (result == 0 && phase != SHRINK_VERIFY && phase != SHRINK_WORKING) {
+        next = SHRINK_IDLE;
+        vm->shrink_target = 0;
+    } else if (code >= DISK_LIMIT && code <= DISK_USN && gb && gb <= DISK_MAX_GIB) {
+        /* The minimum check precedes all guest writes. */
+        vm->shrink_target = 0;
+    } else if (result != DISK_SCAN_FAILED && !(result >= DISK_LAYOUT && result <= DISK_SCRIPT)) {
+        result = DISK_SCRIPT;
+    }
+    vm->shrink_result = (LONG)result;
+    InterlockedExchange(&vm->shrink_phase, next);
+    notify_agent_status(vm);
+}
+
 /* Process an untagged (async) message from the agent.
    Returns: 0 = handled, 1 = os_shutdown (caller should break),
             2 = service_stopping (caller should break and let the reconnect
@@ -402,7 +465,17 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
     } else if (strncmp(buf, "sas:", 4) == 0) {
         InterlockedExchange(&vm->sas_supported, !strcmp(buf + 4, "supported"));
         asb_events_changed();
+    } else if (!strcmp(buf, "disk_shrink:v1")) {
+        send_disk_plan(conn, vm, s);
+    } else if (!strncmp(buf, "disk_result:", 12) && conn->disk_capable) {
+        if (buf[12] && strlen(buf+12) <= 10 && strspn(buf+12, "0123456789") == strlen(buf+12))
+            receive_disk_result(vm, strtoul(buf+12, NULL, 10));
     } else if (strcmp(buf, "disk_resize:supported") == 0) {
+        if (!conn->disk_capable && (vm->shrink_phase == SHRINK_QUEUED ||
+            vm->shrink_phase == SHRINK_CANCEL || vm->shrink_phase == SHRINK_VERIFY)) {
+            vm->shrink_phase = SHRINK_OLD_AGENT;
+            notify_agent_status(vm);
+        }
         BOOL changed = !InterlockedExchange(&vm->disk_resize_supported, TRUE);
         if (changed || vm->state_save_pending) vm_save_state_json(vm);
         if (changed) asb_events_changed();
@@ -547,6 +620,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         conn->boot_attempts = 0;
         conn->boot_due = 0;
+        conn->disk_capable = FALSE;
         AcquireSRWLockExclusive(&g_command_lock);
         BOOL resume_shutdown = conn->cmd_pending && !strcmp(conn->cmd, "shutdown");
         vm->shutdown_requested = resume_shutdown;
@@ -756,6 +830,9 @@ void vm_agent_stop(VmInstance *instance)
     }
 
     instance->agent_online = FALSE;
+    InterlockedCompareExchange(&instance->shrink_phase, SHRINK_INTERRUPTED, SHRINK_WORKING);
+    if (!instance->shrink_clean)
+        InterlockedCompareExchange(&instance->shrink_phase, SHRINK_HELD, SHRINK_READY);
     instance->idd_ready = FALSE;
     InterlockedExchange(&instance->primary_ready, FALSE);
     AcquireSRWLockExclusive(&g_command_lock);

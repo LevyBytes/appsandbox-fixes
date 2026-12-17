@@ -3825,6 +3825,16 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
     SnapshotTree *tree = &SNAP_AT(idx);
 
     if (inst->running) { asb_log(L"VM \"%s\" is already running.", inst->name); return S_FALSE; }
+    if (inst->shrink_phase == SHRINK_QUEUED || inst->shrink_phase == SHRINK_CANCEL) {
+        ULONGLONG minimum;
+        if (snap_idx != -1 || tree->count || tree->base_branch_count ||
+            FAILED(vhdx_shrink(inst->vhdx_path, inst->shrink_original, 0,
+                               &inst->shrink_disk_id, FALSE, &minimum))) {
+            asb_alert(L"Disk preparation requires the same detached dynamic VHDX without snapshots or branches.");
+            return E_ACCESSDENIED;
+        }
+    }
+    InterlockedExchange(&inst->shrink_clean, FALSE);
     inst->display_suppressed = FALSE;
     if (resolve_vm_gpu_selection(inst)) save_vm_list();
     if (inst->network_mode != NET_NONE) {
@@ -3964,6 +3974,8 @@ ASB_API HRESULT asb_vm_shutdown(AsbVm vm)
     if (idx < 0) return E_INVALIDARG;
     if (VM_AT(idx).starting || VM_AT(idx).building_vhdx) return E_ACCESSDENIED;
     inst = &VM_AT(idx);
+    if (inst->shrink_phase == SHRINK_WORKING && inst->agent_online)
+        return HRESULT_FROM_WIN32(ERROR_BUSY);
 
     if (!inst->running) { asb_log(L"VM \"%s\" is not running.", inst->name); return S_FALSE; }
 
@@ -4012,6 +4024,7 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     idd_probe_stop(inst);
 
     asb_log(L"Force stopping VM \"%s\"...", inst->name);
+    InterlockedExchange(&inst->shrink_clean, FALSE);
     hr = hcs_terminate_vm(inst);
     if (FAILED(hr))
         asb_log(L"Error: Terminate failed (0x%08X)", hr);
@@ -4504,6 +4517,64 @@ ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores)
     return S_OK;
 }
 
+static BOOL disk_work_pending(const VmInstance *v)
+{
+    LONG state = v->shrink_phase;
+    return state == SHRINK_QUEUED || state == SHRINK_WORKING || state == SHRINK_READY ||
+           state == SHRINK_INTERRUPTED || (state == SHRINK_FAILED && v->shrink_target) ||
+           state == SHRINK_CANCEL || state == SHRINK_HELD || state == SHRINK_VERIFY;
+}
+
+/* Never interpret an old grow edit as consent to shrink. The second action
+   is a separate confirmation after the guest has verified its filesystem. */
+ASB_API HRESULT asb_vm_shrink_disk(AsbVm vm, AsbDiskStep step, DWORD expected_gb,
+                                   DWORD target_gb, ULONGLONG *minimum)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0 || !minimum) return E_INVALIDARG;
+    VmInstance *v = &VM_AT(idx);
+    if (!vm_config_editable(v) || v->is_template || v->handle) return E_ACCESSDENIED;
+    if (_wcsicmp(v->os_type,L"Windows") || SNAP_AT(idx).count || SNAP_AT(idx).base_branch_count)
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (expected_gb != v->hdd_gb || expected_gb > DISK_MAX_GIB)
+        return HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED);
+    if (step == ASB_DISK_CANCEL && target_gb != v->shrink_target)
+        return HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED);
+    if (step == ASB_DISK_CANCEL && v->shrink_phase == SHRINK_QUEUED) {
+        v->shrink_phase = SHRINK_IDLE;
+        v->shrink_target = 0;
+    } else if (step == ASB_DISK_FINISH) {
+        if (v->shrink_phase != SHRINK_READY || !v->shrink_clean ||
+            target_gb != v->shrink_target || expected_gb != v->shrink_original ||
+            target_gb < DISK_MIN_GIB || target_gb >= expected_gb)
+            return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+        HRESULT hr = vhdx_shrink(v->vhdx_path, expected_gb, target_gb,
+                                 &v->shrink_disk_id, FALSE, minimum);
+        if (FAILED(hr)) {
+            refresh_disk_size(v->vhdx_path, &v->hdd_gb);
+            return hr;
+        }
+        v->hdd_gb = target_gb;
+        v->shrink_phase = SHRINK_VERIFY;
+    } else {
+        if (step != ASB_DISK_PREPARE && step != ASB_DISK_CANCEL) return E_INVALIDARG;
+        if (step == ASB_DISK_PREPARE && (target_gb < DISK_MIN_GIB || target_gb >= expected_gb))
+            return E_INVALIDARG;
+        if (v->shrink_phase == SHRINK_VERIFY || v->shrink_phase == SHRINK_WORKING)
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if (step == ASB_DISK_CANCEL && !v->shrink_target) return E_INVALIDARG;
+        HRESULT hr = vhdx_shrink(v->vhdx_path, expected_gb, 0, &v->shrink_disk_id, TRUE, minimum);
+        if (FAILED(hr)) return hr;
+        v->shrink_original = expected_gb;
+        if (step == ASB_DISK_PREPARE) v->shrink_target = target_gb;
+        v->shrink_result = 0;
+        v->shrink_phase = step == ASB_DISK_PREPARE ? SHRINK_QUEUED : SHRINK_CANCEL;
+    }
+    asb_events_changed();
+    notify_state(vm, FALSE, g_state_ud);
+    return S_OK;
+}
+
 ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb)
 {
     int idx = vm_index_of(vm);
@@ -4513,6 +4584,7 @@ ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb)
     refresh_disk_size(inst->vhdx_path, &inst->hdd_gb);
     if (!hdd_gb || hdd_gb > INT_MAX || hdd_gb < inst->hdd_gb) return E_INVALIDARG;
     if (hdd_gb == inst->hdd_gb) return S_FALSE;
+    if (disk_work_pending(inst)) return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (SNAP_AT(idx).count || SNAP_AT(idx).base_branch_count)
         return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     if (!inst->disk_resize_supported)
@@ -4603,6 +4675,7 @@ ASB_API HRESULT asb_snap_take(AsbVm vm, const wchar_t *name)
     int idx = vm_index_of(vm);
     wchar_t snap_name[128];
     if (idx < 0) return E_INVALIDARG;
+    if (disk_work_pending(&VM_AT(idx))) return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (VM_AT(idx).starting || VM_AT(idx).building_vhdx) return E_ACCESSDENIED;
     if (VM_AT(idx).running) { asb_log(L"VM must be stopped to take a snapshot."); return E_ACCESSDENIED; }
 

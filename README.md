@@ -4,6 +4,19 @@ A fork of [App Sandbox](https://github.com/jamesstringer90/appsandbox) by James 
 
 ## Differences from upstream
 
+### Reduce a Windows disk
+
+Use a matching Windows host and updated Windows guest agent. Back up the VM first. Use a standalone dynamic VHDX with no snapshots or branches. The existing API disk-size edit still only increases capacity.
+
+1. Shut down the VM. In **Edit**, enter a smaller whole number in **Disk Size** (at least 64 GB). Save and confirm **Prepare Shrink**. Keep App Sandbox open. Closing it discards a queued request.
+2. Start the VM normally. The updated guest checks that the Windows partition is last on a GPT disk, checks NTFS health and asks Windows for the supported size. Check the HDD column for progress or blockers. Do not interrupt a running resize. A minimum above the requested size stops preparation. The minimum includes space for the other partitions and GPT.
+3. When the partition is verified, shut Windows down normally. In **Edit**, confirm **Shrink Virtual Disk** for the prepared size. The host checks the disk identity, original capacity, attachment state and minimum safe size before reducing the VHDX. The HDD column continues to show actual capacity throughout.
+4. Start Windows again to verify the new disk capacity, partition size and filesystem health. The system volume is slightly smaller than the virtual disk.
+
+**Cancel shrink** removes a queued request. If Windows has already prepared its partition, **Restore partition** schedules expansion on the next boot. The updated guest remembers a pending reduction across restarts. If the host session was lost, start the VM to detect the hold, shut it down and prepare the same size again or restore the partition. Keep the updated agent installed until verification finishes. An older agent can expand the partition on startup.
+
+Shrinking changes the maximum capacity. Compaction reclaims host storage separately. Neither the app nor the guest removes system files or forces NTFS metadata relocation to bypass a Windows limit.
+
 ### Mouse capture
 
 - A VM window takes mouse input only after a click on its picture, and that click is delivered to the VM. A click on the black bars around a letterboxed picture does nothing.

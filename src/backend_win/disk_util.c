@@ -316,6 +316,71 @@ HRESULT vhdx_grow(const wchar_t *path, ULONGLONG size_gb)
     return HRESULT_FROM_WIN32(result);
 }
 
+/* Keep all destructive checks and the resize on one, detached disk handle.
+   VirtualDiskId is stable across guest writes, unlike the data-write ID. */
+HRESULT vhdx_shrink(const wchar_t *path, DWORD original_gb, DWORD target_gb,
+                    GUID *id, BOOL capture, ULONGLONG *minimum)
+{
+    VIRTUAL_STORAGE_TYPE storage = { VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VHDX_VENDOR_MS };
+    OPEN_VIRTUAL_DISK_PARAMETERS open = {0};
+    GET_VIRTUAL_DISK_INFO info = {0};
+    RESIZE_VIRTUAL_DISK_PARAMETERS resize = {0};
+    HANDLE disk = INVALID_HANDLE_VALUE;
+    ULONGLONG current = 0, target = (ULONGLONG)target_gb << 30;
+    GUID empty = {0};
+    DWORD rc;
+    ULONG bytes;
+    if (!path || !id || !minimum || !original_gb || target_gb >= original_gb ||
+        (target_gb && capture)) return E_INVALIDARG;
+    *minimum = 0;
+    open.Version = OPEN_VIRTUAL_DISK_VERSION_2;
+    open.Version2.GetInfoOnly = open.Version2.ReadOnly = !target_gb;
+    rc = OpenVirtualDisk(&storage, path, VIRTUAL_DISK_ACCESS_NONE,
+                         OPEN_VIRTUAL_DISK_FLAG_NONE, &open, &disk);
+    if (rc) return HRESULT_FROM_WIN32(rc);
+    rc = vhdx_query_virtual_size(disk, &current);
+    if (rc) goto done;
+    if (current != ((ULONGLONG)original_gb << 30)) { rc = ERROR_MEDIA_CHANGED; goto done; }
+    bytes = sizeof(info);
+    info.Version = GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE;
+    rc = GetVirtualDiskInformation(disk, &bytes, &info, NULL);
+    if (rc) goto done;
+    if (info.ProviderSubtype != 3) { rc = ERROR_NOT_SUPPORTED; goto done; }
+    bytes = sizeof(info);
+    info.Version = GET_VIRTUAL_DISK_INFO_IS_LOADED;
+    rc = GetVirtualDiskInformation(disk, &bytes, &info, NULL);
+    if (rc) goto done;
+    if (info.IsLoaded) { rc = ERROR_BUSY; goto done; }
+    bytes = sizeof(info);
+    info.Version = GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID;
+    rc = GetVirtualDiskInformation(disk, &bytes, &info, NULL);
+    if (rc) goto done;
+    if (!memcmp(&info.VirtualDiskId, &empty, sizeof(empty)) ||
+        (!capture && memcmp(&info.VirtualDiskId, id, sizeof(*id)))) {
+        rc = ERROR_MEDIA_CHANGED;
+        goto done;
+    }
+    if (capture) *id = info.VirtualDiskId;
+    if (!target_gb) goto done;
+
+    bytes = sizeof(info);
+    info.Version = GET_VIRTUAL_DISK_INFO_SMALLEST_SAFE_VIRTUAL_SIZE;
+    rc = GetVirtualDiskInformation(disk, &bytes, &info, NULL);
+    if (rc || !info.SmallestSafeVirtualSize) { rc = ERROR_NOT_CAPABLE; goto done; }
+    *minimum = info.SmallestSafeVirtualSize;
+    if (target < *minimum) { rc = ERROR_DISK_FULL; goto done; }
+    resize.Version = RESIZE_VIRTUAL_DISK_VERSION_1;
+    resize.Version1.NewSize = target;
+    rc = ResizeVirtualDisk(disk, RESIZE_VIRTUAL_DISK_FLAG_NONE, &resize, NULL);
+    if (!rc) {
+        rc = vhdx_query_virtual_size(disk, &current);
+        if (rc || current != target) rc = ERROR_INVALID_DATA;
+    }
+done:
+    CloseHandle(disk);
+    return HRESULT_FROM_WIN32(rc);
+}
+
 HRESULT vhdx_merge(const wchar_t *child_path)
 {
     VIRTUAL_STORAGE_TYPE storage_type;

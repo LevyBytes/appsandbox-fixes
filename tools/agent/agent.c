@@ -29,6 +29,7 @@
 #include "p9copy.h"
 #include "gl_vk_provision.h"
 #include "display_settings.h"
+#include "../../src/core/disk_shrink.h"
 #include "../transport/asb_transport.h"
 #include "../transport/asb_files.h"
 
@@ -446,16 +447,53 @@ static DWORD run_quiet(wchar_t *cmd)
     return result;
 }
 
-static void grow_system_volume(void)
+/* Owned by the single connection listener. Keep the process across reconnects.
+   Never wait on storage in the heartbeat loop or repeat a shrink on reconnect. */
+static HANDLE disk_process;
+static BOOL disk_started;
+static DWORD disk_result;
+static DWORD disk_original, disk_target;
+
+static void start_disk_task(DWORD original, DWORD target)
 {
-    wchar_t cmd[] = L"powershell.exe -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; "
-        L"$letter=[char]$env:SystemDrive[0]; $part=Get-Partition -DriveLetter $letter; "
-        L"$max=(Get-PartitionSupportedSize -DriveLetter $letter).SizeMax; "
-        L"if ($max -gt ($part.Size + 1MB)) { Resize-Partition -DriveLetter $letter -Size $max -Confirm:$false }\"";
-    HANDLE process;
-    DWORD result = start_quiet(cmd, &process);
-    if (result == ERROR_SUCCESS) CloseHandle(process);
-    else agent_log("Could not start system volume expansion (%lu).", result);
+    wchar_t system[MAX_PATH], cmd[12000];
+    HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(101), RT_RCDATA);
+    HGLOBAL data = res ? LoadResource(NULL, res) : NULL;
+    DWORD bytes = res ? SizeofResource(NULL, res) : 0;
+    const char *script = data ? (const char *)LockResource(data) : NULL;
+    UINT len = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    disk_started = TRUE;
+    disk_original = original;
+    disk_target = target;
+    disk_result = DISK_SCRIPT;
+    if (!len || len >= ARRAYSIZE(system) || !script || !bytes || bytes > 10000 ||
+        memchr(script, '"', bytes) || memchr(script, 0, bytes)) return;
+    int used = swprintf_s(cmd, ARRAYSIZE(cmd),
+        L"\"%s\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive "
+        L"-Command \"$original=%lu;$target=%lu;\n", system, original, target);
+    if (used <= 0) return;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, script, (int)bytes,
+                                cmd + used, (int)ARRAYSIZE(cmd) - used - 2);
+    if (!n) return;
+    cmd[used+n] = '"';
+    cmd[used+n+1] = 0;
+    DWORD err = start_quiet(cmd, &disk_process);
+    if (err) agent_log("Cannot start disk check (%lu).", err);
+}
+
+static BOOL poll_disk_task(AsbConn *client)
+{
+    if (!disk_started) return FALSE;
+    if (disk_process) {
+        if (WaitForSingleObject(disk_process, 0) == WAIT_TIMEOUT) return FALSE;
+        if (!GetExitCodeProcess(disk_process, &disk_result)) disk_result = DISK_SCRIPT;
+        CloseHandle(disk_process);
+        disk_process = NULL;
+        agent_log("System disk result %lu.", disk_result);
+    }
+    char line[80];
+    sprintf_s(line, sizeof(line), "disk_result:%lu", disk_result);
+    return send_line(client, line) > 0;
 }
 
 /* Deploy the AppSandbox public key into administrators_authorized_keys -- the file
@@ -2057,6 +2095,8 @@ static void handle_client(AsbConn *client)
     DWORD last_device_check;
 
     agent_log("Client connected.");
+    BOOL report_disk = FALSE;
+    DWORD connected = GetTickCount();
     g_client_sock = client;
 
     /* Set timeouts so recv/send don't block forever if host disconnects (no-op on ivshmem) */
@@ -2066,6 +2106,7 @@ static void handle_client(AsbConn *client)
     if (send_line(client, "hello") <= 0 ||
         send_line(client, "agent_version:v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
         send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
+        send_line(client, "disk_shrink:v1") <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         asb_close(client);
@@ -2102,8 +2143,12 @@ static void handle_client(AsbConn *client)
         ret = asb_poll(client, 1000);   /* 1s: 1=data, 0=timeout, <0=closed/error */
         if (ret < 0) break;
 
-        /* Send heartbeat if interval elapsed */
         now = GetTickCount();
+        /* Older hosts do not send a plan. Preserve their expansion behavior,
+           but still honor any durable hold written by this guest. */
+        if (!disk_started && now - connected >= 15000) start_disk_task(0, 0);
+        if (report_disk && poll_disk_task(client)) report_disk = FALSE;
+        /* Send heartbeat if interval elapsed */
         if (now - last_heartbeat >= heartbeat_interval) {
             if (send_line(client, "heartbeat") <= 0) {
                 agent_log("Heartbeat send failed, client disconnected.");
@@ -2157,6 +2202,21 @@ static void handle_client(AsbConn *client)
 
         if (strcmp(cmd, "ping") == 0) {
             REPLY("ok");
+        }
+        else if (!strncmp(cmd, "disk_plan:", 10)) {
+            DWORD original, target;
+            char extra;
+            if (strspn(cmd + 10, "0123456789:") != strlen(cmd + 10) ||
+                sscanf_s(cmd + 10, "%5lu:%5lu%c", &original, &target, &extra, 1u) != 2 ||
+                original > DISK_MAX_GIB ||
+                (target > 1 && (target < DISK_MIN_GIB || target >= original))) {
+                send_line(client, "disk_result:16");
+            } else {
+                if (!disk_started) start_disk_task(original, target);
+                if (target && (target != disk_target || original != disk_original))
+                    send_line(client, "disk_result:18");
+                else report_disk = TRUE;
+            }
         }
         else if (strncmp(cmd, "ssh_deploy_key ", 15) == 0) {
             REPLY(deploy_ssh_key(cmd + 15) ? "ssh_key_deployed" : "ssh_key_failed");
@@ -2876,7 +2936,6 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     ensure_vdd_running();
 
     ensure_display_monitor();
-    grow_system_volume();
 
     /* Wait until stop is signaled */
     WaitForSingleObject(g_stop_event, INFINITE);

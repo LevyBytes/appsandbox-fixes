@@ -468,6 +468,9 @@ th.icon-col, td.icon-col {
 .modal-form-body .cred-row input { min-width: 0; }
 #edit-vm-warn, #snapshot-warn { display: block; margin-top: 12px; }
 #edit-vm-warn:empty, #snapshot-warn:empty { display: none; }
+#edit-disk-note:not(:empty) { flex-basis: 100%; white-space: normal; }
+.disk-status { display: block; white-space: normal; width: 17em; font-size: 0.85em; }
+#edit-disk-cancel[hidden] { display: none; }
 #snapshot-current { overflow-wrap: anywhere; }
 #snapshot-tree {
     border: 1px solid var(--ctrl-border);

@@ -319,6 +319,78 @@ static void jb_size_gb(JsonBuilder *jb, const wchar_t *key, ULONGLONG bytes)
     jb_string(jb, key, buf);
 }
 
+static const wchar_t *disk_status(VmInstance *vm, LONG phase, wchar_t *message, size_t count)
+{
+    switch (phase) {
+    case SHRINK_QUEUED: return L"Start this VM normally to prepare Windows. Keep App Sandbox open.";
+    case SHRINK_WORKING: return L"Checking or resizing the guest partition. Do not power off.";
+    case SHRINK_READY: return vm->running ? L"Partition verified. Shut down Windows normally, then open Edit to finish."
+        : L"Partition prepared. Confirm the final disk size in Edit.";
+    case SHRINK_VERIFY: return L"Virtual disk resized. Start Windows to verify its filesystem.";
+    case SHRINK_VERIFIED: return L"Windows verified the disk capacity and filesystem.";
+    case SHRINK_CANCEL: return L"Start Windows to restore the partition to the original capacity.";
+    case SHRINK_HELD: return L"Automatic growth paused. Prepare again or restore the partition.";
+    case SHRINK_OLD_AGENT: return L"Upgrade the Windows guest agent for shrink support, then retry.";
+    case SHRINK_INTERRUPTED: return L"Preparation interrupted. Restart Windows to check the partition.";
+    case SHRINK_FAILED: break;
+    default: return L"";
+    }
+    LONG result = vm->shrink_result;
+    if (result >= DISK_LIMIT * DISK_RESULT_BASE) {
+        LONG kind = result / DISK_RESULT_BASE;
+        const wchar_t *blocker = kind == DISK_MFT ? L"NTFS master file table bitmap" :
+            kind == DISK_PAGEFILE ? L"Windows pagefile" : kind == DISK_USN ? L"NTFS change journal" :
+            L"Check Windows Application event 259 for unmovable files";
+        swprintf_s(message, count, L"Windows needs a disk of at least %ld GB. %s.", result % DISK_RESULT_BASE, blocker);
+        return message;
+    }
+    switch (result) {
+    case DISK_LAYOUT: return L"Requires a writable GPT disk with the Windows NTFS partition last.";
+    case DISK_HEALTH: return L"Windows reports a dirty or unhealthy volume. Check the filesystem before retrying.";
+    case DISK_SCAN_FAILED: return L"The Windows NTFS scan failed or found errors. Check the filesystem before continuing.";
+    case DISK_QUERY: return L"Windows could not determine the supported partition sizes.";
+    case DISK_RESIZE: return L"Windows could not resize the partition. Check free space and Application event 259.";
+    case DISK_VERIFY: return L"Windows could not verify the resulting partition size or filesystem. Inspect the guest.";
+    case DISK_CHANGED: return L"The guest disk capacity changed. Recheck the selected disk.";
+    case DISK_MARKER: return L"Windows could not read or save the pending resize. Check the agent installation.";
+    case DISK_BUSY: return L"A disk task is already running. Wait for it to finish, then retry.";
+    default: return L"Disk check failed. Check the Windows PowerShell and Storage module installation.";
+    }
+}
+
+static const wchar_t *edit_shrink(AsbVm vm, const wchar_t *json, const wchar_t *field,
+                                  wchar_t *error, size_t count)
+{
+    AsbDiskStep step = !wcscmp(field, L"prepareShrink") ? ASB_DISK_PREPARE :
+        !wcscmp(field, L"finishShrink") ? ASB_DISK_FINISH : ASB_DISK_CANCEL;
+    int target, expected;
+    ULONGLONG minimum = 0;
+    if (!api_json_get_int(json,L"expectedGb",&expected) || expected < 1 ||
+        !api_json_get_int(json,L"value",&target) || target < 0) return L"Invalid disk size.";
+    HRESULT hr = asb_vm_shrink_disk(vm, step, (DWORD)expected, (DWORD)target, &minimum);
+    if (SUCCEEDED(hr)) return NULL;
+    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+        return L"Requires a standalone dynamic Windows VHDX without snapshots or branches.";
+    if (hr == HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED))
+        return L"The selected disk or capacity changed. Reopen Edit.";
+    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_READY))
+        return L"Prepare the same target in Windows and shut down cleanly before finishing.";
+    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_CAPABLE))
+        return L"Windows could not determine the minimum safe VHDX size. The disk was not reduced.";
+    if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_BUSY) || hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION))
+        return L"Wait for shutdown, disk verification and any other disk use to finish.";
+    if (hr == E_INVALIDARG) return L"Enter a smaller whole disk size of at least 64 GB.";
+    if (hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL) && minimum) {
+        swprintf_s(error, count, L"Windows reports a minimum safe VHDX capacity of %llu GB. The disk was not reduced.",
+                   (minimum + ((1ULL << 30) - 1)) >> 30);
+    } else if (hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA)) {
+        return L"Capacity verification failed. Check the VHDX before starting the VM.";
+    } else {
+        swprintf_s(error, count, L"Cannot confirm or apply a safe VHDX size (Windows error 0x%08lX).", (DWORD)hr);
+    }
+    return error;
+}
+
 static void build_vm_json(JsonBuilder *jb, int i)
 {
     wchar_t disk_directory[MAX_PATH];
@@ -364,6 +436,15 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_string(jb, L"diskResizeAgentError", v->disk_resize_supported ? L"" : L"" ASB_DISK_GROW_AGENT_ERROR);
     jb_int(jb, L"ramMb", (int)v->ram_mb);
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
+    LONG phase = v->shrink_phase;
+    wchar_t disk_message[256];
+    jb_string(jb, L"diskNotice", disk_status(v, phase, disk_message, ARRAYSIZE(disk_message)));
+    jb_int(jb, L"shrinkTarget", (int)v->shrink_target);
+    jb_bool(jb, L"shrinkReady", phase == SHRINK_READY && v->shrink_clean);
+    jb_bool(jb, L"shrinkQueued", phase == SHRINK_QUEUED || phase == SHRINK_CANCEL);
+    jb_bool(jb, L"shrinkBusy", phase == SHRINK_WORKING || phase == SHRINK_VERIFY);
+    jb_bool(jb, L"shrinkWorking", phase == SHRINK_WORKING);
+    jb_bool(jb, L"shrinkCancel", phase == SHRINK_CANCEL);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
     jb_int(jb, L"gpuMode", v->gpu_mode);
     jb_string(jb, L"gpuId", v->gpu_id);
@@ -1453,6 +1534,7 @@ static void handle_webview2_message(const wchar_t *json)
         }
     } else if (wcscmp(action, L"editVm") == 0) {
         int idx;
+        wchar_t disk_error[256];
         wchar_t field[64], value[256];
         const wchar_t *error = L"VM configuration could not be updated.";
         if (!json_has_key(json, L"templateId") &&
@@ -1462,6 +1544,9 @@ static void handle_webview2_message(const wchar_t *json)
             AsbVm vm = asb_vm_get(idx);
             if (asb_vm_is_running(vm) || asb_vm_is_building(vm)) {
                 error = L"VM settings can only be changed when the VM is stopped and its disk build has finished.";
+            } else if (!wcscmp(field,L"prepareShrink") || !wcscmp(field,L"finishShrink") ||
+                       !wcscmp(field,L"cancelShrink")) {
+                error = edit_shrink(vm, json, field, disk_error, ARRAYSIZE(disk_error));
             } else if (disk_edit || json_get_string(json, L"value", value, ARRAYSIZE(value))) {
                 HRESULT hr = E_INVALIDARG;
                 error = NULL;
@@ -1474,7 +1559,9 @@ static void handle_webview2_message(const wchar_t *json)
                     else if (hr == HRESULT_FROM_WIN32(ERROR_NOT_CAPABLE))
                         error = L"" ASB_DISK_GROW_AGENT_ERROR;
                     else if (hr == E_INVALIDARG)
-                        error = L"Enter a whole number no smaller than the current disk size.";
+                        error = L"Use Prepare Shrink before reducing a Windows disk.";
+                    else if (hr == HRESULT_FROM_WIN32(ERROR_BUSY))
+                        error = L"Complete or cancel the pending shrink before growing the disk.";
                     else if (hr == E_ACCESSDENIED)
                         error = L"Stop the VM before changing its disk size.";
                 }
