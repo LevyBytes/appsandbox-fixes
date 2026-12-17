@@ -19,6 +19,7 @@ void vm_display_idd_retire(VmDisplayIdd *display);
 BOOL vm_display_idd_closing(UINT64 id);
 void vm_display_idd_drain(void);
 BOOL vm_display_idd_is_active(VmDisplayIdd *display);
+BOOL vm_display_idd_is_closing(VmDisplayIdd *display);
 BOOL vm_display_idd_is_open(VmDisplayIdd *display);
 UINT_PTR vm_display_idd_token(VmDisplayIdd *display);
 BOOL vm_display_idd_is_fullscreen(VmDisplayIdd *display);

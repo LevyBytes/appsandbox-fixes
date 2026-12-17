@@ -780,6 +780,15 @@ BOOL ui_display_is_open(UINT64 id)
             return vm_display_idd_is_open(g_idd_displays[i]);
     return FALSE;
 }
+/* A user close can precede WM_VM_DISPLAY_CLOSED. Observe the slot without
+   retiring it here, so the notification still records display suppression. */
+BOOL ui_display_is_closing(UINT64 id)
+{
+    for (int i = 0; i < ASB_MAX_VMS; ++i)
+        if (g_display_vm_ids[i] == id && g_idd_displays[i])
+            return vm_display_idd_is_closing(g_idd_displays[i]);
+    return FALSE;
+}
 BOOL ui_display_open(UINT64 id)
 {
     VmInstance *vm;

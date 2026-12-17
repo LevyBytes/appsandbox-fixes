@@ -66,6 +66,7 @@ typedef struct AgentConn {
     /* Command synchronization */
     BOOL           cmd_pending;
     BOOL           shutdown_queued;
+    BOOL           shutdown_sent; /* complete line written on this connection */
     AgentReply    *waiter;       /* optional, owned by the waiting caller */
     char           cmd[64];
     char           rsp[256];
@@ -113,18 +114,27 @@ static void free_conn(AgentConn *conn)
 
 /* The socket thread owns the slot from publication through the tagged
    reply or disconnect. Timing out only detaches the caller. */
-static void finish_command(AgentConn *conn, BOOL success)
+static void finish_command_locked(AgentConn *conn, BOOL success)
 {
-    AcquireSRWLockExclusive(&g_command_lock);
     if (conn->waiter) {
         if (success)
             strcpy_s(conn->waiter->text, sizeof(conn->waiter->text), conn->rsp);
         SetEvent(conn->waiter->done);
         conn->waiter = NULL;
     }
-    conn->cmd_pending = success && conn->shutdown_queued && !conn->stop;
+    /* Only replay a shutdown that has not reached the wire. A lost reply
+       after a successful send must not cause a second power operation. */
+    BOOL unsent = conn->cmd_pending && !conn->shutdown_sent && !strcmp(conn->cmd, "shutdown");
+    conn->cmd_pending = !conn->stop && (conn->shutdown_queued || (!success && unsent));
     if (conn->cmd_pending) strcpy_s(conn->cmd, sizeof(conn->cmd), "shutdown");
     conn->shutdown_queued = FALSE;
+    conn->shutdown_sent = FALSE;
+}
+
+static void finish_command(AgentConn *conn, BOOL success)
+{
+    AcquireSRWLockExclusive(&g_command_lock);
+    finish_command_locked(conn, success);
     ReleaseSRWLockExclusive(&g_command_lock);
 }
 
@@ -537,13 +547,17 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         conn->boot_attempts = 0;
         conn->boot_due = 0;
+        AcquireSRWLockExclusive(&g_command_lock);
+        BOOL resume_shutdown = conn->cmd_pending && !strcmp(conn->cmd, "shutdown");
+        vm->shutdown_requested = resume_shutdown;
         vm->agent_online = TRUE;
+        ReleaseSRWLockExclusive(&g_command_lock);
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;   /* re-evaluated by the agent's idd_status, sent right after hello */
-        vm->shutdown_requested = FALSE;
         vm->last_heartbeat = GetTickCount64();
         ui_log(L"Agent online for \"%s\".", vm->name);
+        if (resume_shutdown) goto connected;
 
         /* Mark install complete on first agent connection */
         if (!vm->install_complete && !vm->is_template) {
@@ -584,7 +598,8 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             }
         }
 
-        /* Notify UI - agent online + SSH state are all set now */
+        connected:
+        /* A shutdown retained across disconnect precedes optional setup. */
         notify_agent_status(vm);
 
         /* Connected - read loop */
@@ -594,15 +609,19 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             int ret;
 
             /* Check for pending command first */
-            AcquireSRWLockShared(&g_command_lock);
+            AcquireSRWLockExclusive(&g_command_lock);
+            if (conn->shutdown_queued && !strcmp(conn->cmd, "idd_connect"))
+                finish_command_locked(conn, FALSE);
             BOOL pending = conn->cmd_pending;
-            ReleaseSRWLockShared(&g_command_lock);
+            ReleaseSRWLockExclusive(&g_command_lock);
             if (pending) {
                 char tagged[512];
                 conn->cmd_seq++;
                 sprintf_s(tagged, sizeof(tagged), "%u:%s", conn->cmd_seq, conn->cmd);
-                if (send_line(s, tagged, FALSE) <= 0) break;
+                if (send_line(s, tagged, TRUE) <= 0) break;
+                conn->shutdown_sent = !strcmp(conn->cmd, "shutdown");
                 /* Read lines until we get our tagged response */
+                BOOL replied = FALSE;
                 for (;;) {
                     n = recv_line(s, conn->rsp, sizeof(conn->rsp));
                     if (n <= 0) goto disconnected;
@@ -615,13 +634,20 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                         if (strncmp(conn->rsp, prefix, pfx_len) == 0) {
                             /* Tagged response - strip prefix */
                             memmove(conn->rsp, conn->rsp + pfx_len, strlen(conn->rsp + pfx_len) + 1);
+                            replied = TRUE;
                             break;
                         }
                     }
                     /* Untagged = async message, process inline */
                     process_async_message(conn, vm, s, conn->rsp);
+                    /* Heartbeats can keep a missing reply alive indefinitely.
+                       A late reply has the old tag and cannot acknowledge shutdown. */
+                    AcquireSRWLockShared(&g_command_lock);
+                    BOOL preempt = conn->shutdown_queued;
+                    ReleaseSRWLockShared(&g_command_lock);
+                    if (preempt) break;
                 }
-                finish_command(conn, TRUE);
+                finish_command(conn, replied);
                 continue;
             }
 

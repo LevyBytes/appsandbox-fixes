@@ -5599,6 +5599,12 @@ BOOL vm_display_idd_is_active(VmDisplayIdd *display)
     return active;
 }
 
+BOOL vm_display_idd_is_closing(VmDisplayIdd *display)
+{
+    return display && !vm_display_idd_is_active(display) &&
+           WaitForSingleObject(display->window_thread, 0) != WAIT_OBJECT_0;
+}
+
 BOOL vm_display_idd_is_open(VmDisplayIdd *display)
 {
     return vm_display_idd_is_active(display) && display->hwnd && IsWindow(display->hwnd);

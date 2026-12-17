@@ -210,12 +210,20 @@ Both hosts derive `state` using the same order:
 
 Use `running` to check whether the VM is powered on and `agentOnline` for guest
 agent availability. `building` and `progress` report provisioning progress.
-`displayOpen` reports viewer presence. On Windows it stays true while a requested
-close is pending. A `200` response to `close_display` confirms closure. A `202`
+`displayOpen` reports viewer presence. On Windows it stays true alongside
+`displayClosing` during a pending close, including one initiated in the GUI.
+A `200` response to `close_display` confirms closure. A `202`
 response with `closing: true` means the viewer may still be visible or hold input.
 Poll `display_status` until both `closing` and `open` are false before treating the
 window as closed. Reopening during cleanup can return `409 display_closing`.
 Desktop input ownership is reported separately by `input_status()`.
+
+On Windows a start or delete request that needs viewer cleanup stays pending
+for up to 30 seconds and continues automatically after closure. A timeout
+returns `409 display_closing` and cancels that operation. A conflicting change
+to the VM can also cancel the operation. Standalone Windows hosts keep the
+console attached during graceful shutdown until the VM stops or the viewer
+is explicitly closed.
 
 ## Create and manage VMs
 
