@@ -385,7 +385,16 @@ th.icon-col, td.icon-col {
 .display-cell { white-space: nowrap; text-align: center; }
 .display-cell .icon-btn { width: 18px; font-weight: bold; color: var(--accent); }
 .display-cell .icon-btn.inactive { color: #505050; }
-.display-count { display: inline-block; min-width: 16px; text-align: center; }
+.display-cell .edit-displays { width: 34px; }
+.display-editor { margin: auto; padding: 20px; width: min(380px, 94vw); color: var(--text); background: var(--bg); border: 1px solid var(--ctrl-border); border-radius: 8px; }
+.display-editor::backdrop { background: rgb(0 0 0 / 55%); }
+.display-editor form, .display-editor label { display: grid; gap: 12px; }
+.display-editor label { gap: 5px; }
+.display-editor h2 { font-size: 16px; overflow-wrap: anywhere; }
+.display-editor p { line-height: 1.5; }
+.display-editor input, .display-editor select { width: 100%; min-width: 0; }
+.display-dimensions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.display-editor footer { display: flex; justify-content: flex-end; gap: 8px; }
 .snap-open {
     display: block;
     max-width: 220px;

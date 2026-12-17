@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include "gpu_enum.h"
+#include "../../tools/transport/asb_transport.h"
 
 /* DLL export/import */
 #ifndef ASB_API
@@ -131,7 +132,7 @@ typedef struct {
     wchar_t     hardware_sku[65];
     BOOL        protected_vm;              /* TRUE = Protected=1 in vms.cfg: no delete, no hardware identity or isolation change */
     BOOL        guest_isolation_off;       /* TRUE = GuestStateIsolation=0 in vms.cfg: started without guest state isolation and without a TPM */
-    volatile LONG display_count;           /* DisplayCount= in vms.cfg: displays the VM shows, 1 to ASB_DISPLAY_MAX (0 reads as 1) */
+    UINT display_sizes[ASB_DISPLAY_MAX]; /* packed width, height by connector. Zero means absent except for display 1. */
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.

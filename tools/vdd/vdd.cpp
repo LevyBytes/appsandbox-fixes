@@ -6,7 +6,7 @@ Module Name:
 
 Abstract:
 
-    AppSandbox Virtual Display Driver - Single 1920x1080 monitor with
+    AppSandbox Virtual Display Driver - virtual monitors with
     direct HvSocket frame transport to the host (no agent middleman).
 
     IddCx lifecycle:
@@ -15,7 +15,7 @@ Abstract:
     - DeviceAdd with PnP callbacks, IddCx config, EvtCleanupCallback,
       heap-allocated context (IndirectDeviceContextWrapper)
     - D0Entry -> InitAdapter (context type on adapter object)
-    - AdapterInitFinished -> FinishInit -> CreateMonitor
+    - AdapterInitFinished -> FinishInit -> display control
     - ParseMonitorDescription, GetDefaultModes, QueryTargetModes
     - AssignSwapChain with direct HvSocket frame transport to host
     - UnassignSwapChain with cleanup
@@ -240,18 +240,16 @@ static BOOL VddBaseSize(UINT width, UINT height)
 static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
 {
     MonitorContextWrapper* context = WdfObjectGet_MonitorContextWrapper(monitor);
+    if (!asb_transport_is_ivshmem()) {
+        modes[0] = context->modes[0];
+        return 1;
+    }
     BOOL full = InterlockedCompareExchange(&context->pContext->fullModes, 0, 0) != 0;
     BOOL gpu = InterlockedCompareExchange(&context->pContext->gpuModes, 0, 0) != 0 ||
         InterlockedCompareExchange(&context->pContext->directRefreshSupported, 0, 0) != 0;
     UINT count = 0;
     for (UINT i = 0; i < context->modeCount; ++i) {
         ResolutionEntry mode = context->modes[i];
-        /* The first mode is the validated PLUG tuple in the new monitor's
-           EDID. It must be available before a swap chain can report GPU support. */
-        if (!i && context->initialPlug) {
-            modes[count++] = mode;
-            continue;
-        }
         if (!gpu && mode.refresh > 60) continue;
         if (full || VddBaseSize(mode.width, mode.height))
             modes[count++] = mode;
@@ -535,7 +533,7 @@ static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpu
 {
     VDD_DISPLAY* ctx = proc->pOwner;
     HRESULT status = E_INVALIDARG;
-    if (request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
+    if (asb_transport_is_ivshmem() && request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
         !InterlockedCompareExchange(&ctx->pDevice->stopping, 0, 0) &&
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
         (!request.handle || ((!asb_transport_is_ivshmem() ||
@@ -1779,7 +1777,7 @@ static void VddFinishInit(VDD_DEVICE_CONTEXT* ctx)
 
 static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     UINT width = VDD_WIDTH, UINT height = VDD_HEIGHT, BOOL matchWindow = FALSE, UINT refresh = 60,
-    BOOL hdr = FALSE, BOOL directRefresh = FALSE, BOOL initialPlug = FALSE)
+    BOOL hdr = FALSE, BOOL directRefresh = FALSE)
 {
     VddLog("CreateMonitor: entered (display=%u, adapter=%p)", ctx->index, (void*)ctx->pDevice->hAdapter);
 
@@ -1790,7 +1788,9 @@ static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     ResolutionEntry modes[VDD_MAX_MODES] = {};
     UINT modeCount = 1;
     modes[0] = { width, height, refresh };
-    if (!matchWindow) {
+    /* The Mac viewer negotiates sizes over the frame stream. Hyper-V
+       publishes only the mode sent through display control, even on recovery. */
+    if (asb_transport_is_ivshmem() && !matchWindow) {
         if (directRefresh && refresh != 60) modes[modeCount++] = { width, height, 60 };
         if (directRefresh && refresh != DISPLAY_MAX_REFRESH)
             modes[modeCount++] = { width, height, DISPLAY_MAX_REFRESH };
@@ -1837,7 +1837,6 @@ static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
     MonitorContextWrapper* pMonCtx = WdfObjectGet_MonitorContextWrapper(createOut.MonitorObject);
     pMonCtx->pContext = ctx;
     pMonCtx->modeCount = modeCount;
-    pMonCtx->initialPlug = initialPlug && ctx->index != 0;
     pMonCtx->matchWindow = matchWindow;
     pMonCtx->hdr = hdr;
     pMonCtx->directRefresh = directRefresh;
@@ -1867,8 +1866,7 @@ static NTSTATUS VddCreateMonitor(VDD_DISPLAY* ctx,
 static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT index, NTSTATUS status,
                                 BOOL removal = FALSE, UINT64 revision = 0);
 
-/* A resize can finish with the old monitor, a replacement or no monitor.
-   Neither retained nor resized monitors were created by the waiting PLUG. */
+/* Answer a waiting PLUG against the mode actually attached after recovery. */
 static void VddFinishRecreation(VDD_DISPLAY* ctx, NTSTATUS status)
 {
     AcquireSRWLockExclusive(&ctx->swapLock);
@@ -1876,25 +1874,33 @@ static void VddFinishRecreation(VDD_DISPLAY* ctx, NTSTATUS status)
     BOOL reply = ctx->plugReplyPending;
     UINT64 revision = ctx->plugRevision;
     ctx->plugReplyPending = FALSE;
-    if (ctx->hMonitor) status = DISPLAY_CONTROL_ADOPTED;
+    if (ctx->hMonitor) {
+        const auto &mode = WdfObjectGet_MonitorContextWrapper(ctx->hMonitor)->modes[0];
+        status = mode.width == ctx->plugWidth && mode.height == ctx->plugHeight ?
+            STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
     ReleaseSRWLockExclusive(&ctx->swapLock);
-    if (ctx->index)
+    if (!asb_transport_is_ivshmem())
         VddSendControlState(ctx->pDevice, reply ? DISPLAY_CONTROL_RESULT : DISPLAY_CONTROL_STATE,
                             ctx->index, status, FALSE, revision);
 }
 
-/* Plugs or unplugs an extra display (index 1 or more) to match what the host
+/* Plugs a display or unplugs an extra display to match what the host
    asked for. Returns TRUE when the display is unplugged, or when this call
    plugged it in; the caller then does nothing more for it. */
 static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
 {
-    if (!ctx->index) return FALSE;
+    if (!ctx->index && asb_transport_is_ivshmem()) return FALSE;
     AcquireSRWLockExclusive(&ctx->swapLock);
     /* A new PLUG can still cancel a queued departure up to this point. */
     BOOL wanted = InterlockedCompareExchange(&ctx->plugged, 0, 0) != 0;
     IDDCX_MONITOR monitor = ctx->hMonitor;
+    if (!ctx->plugWidth) {
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        return TRUE;
+    }
     if (ctx->swapChanging || wanted == (monitor != NULL)) {
-        BOOL deferred = ctx->swapChanging && wanted != (monitor != NULL);
+        BOOL deferred = ctx->swapChanging && (ctx->plugReplyPending || wanted != (monitor != NULL));
         ReleaseSRWLockExclusive(&ctx->swapLock);
         /* A swap chain change is under way: try again after it. */
         if (deferred && ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
@@ -1939,7 +1945,7 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
     /* The mode of one PLUG, written together under this lock. */
     UINT plugWidth = ctx->plugWidth, plugHeight = ctx->plugHeight, plugRefresh = ctx->plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
-    NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh, FALSE, FALSE, TRUE);
+    NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh);
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->arriving = FALSE;
     BOOL requested = ctx->plugReplyPending;
@@ -1983,7 +1989,12 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
     AcquireSRWLockExclusive(&ctx->swapLock);
     IDDCX_MONITOR monitor = ctx->hMonitor;
     VDD_SWAP_PROC* proc = ctx->pSwapProc;
-    if (ctx->swapChanging || (!proc && !recoveryEnabled)) {
+    BOOL resize = FALSE;
+    if (monitor && ctx->plugWidth) {
+        const auto &mode = WdfObjectGet_MonitorContextWrapper(monitor)->modes[0];
+        resize = mode.width != ctx->plugWidth || mode.height != ctx->plugHeight;
+    }
+    if (ctx->swapChanging || (!proc && !recoveryEnabled && !resize)) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
         return;
     }
@@ -1996,7 +2007,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         proc->pDevice->GetDeviceRemovedReason() == S_OK;
     BOOL available = gpu || (memory && proc && proc->gpuSession && proc->gpuResizeSupported &&
         proc->hClientConn && proc->pDevice->GetDeviceRemovedReason() == S_OK);
-    if (!available && monitor && ctx->gpuModes && ctx->reconfiguring &&
+    if (!resize && !available && monitor && ctx->gpuModes && ctx->reconfiguring &&
         (!proc || proc->pDevice->GetDeviceRemovedReason() == S_OK)) {
         ReleaseSRWLockExclusive(&ctx->displayLock);
         ReleaseSRWLockExclusive(&ctx->swapLock);
@@ -2014,6 +2025,9 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
     BOOL modesChanged = InterlockedExchange(&ctx->fullModes, fullModes) != fullModes;
     if (!monitor) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
+        /* Only the shared memory transport creates a default monitor.
+           Hyper-V arrivals are handled by VddApplyPlug with a saved size. */
+        if (!memory) return;
         NTSTATUS status = VddCreateMonitor(ctx, VDD_WIDTH, VDD_HEIGHT, FALSE, 60, hdr, directRefresh);
         if (!NT_SUCCESS(status) && ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
@@ -2024,24 +2038,20 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
     UINT refresh = mon->modes[0].refresh;
     BOOL matchWindow = mon->matchWindow;
     BOOL recreate = !proc;
-    if (request.type && available && request.session == proc->gpuSession) {
+    if (resize) {
+        width = ctx->plugWidth;
+        height = ctx->plugHeight;
+        refresh = ctx->plugRefresh;
+        recreate = TRUE;
+    } else if (request.type && available && request.session == proc->gpuSession) {
         matchWindow = request.slot == DISPLAY_SIZE_WINDOW;
         width = request.width;
         height = request.height;
         refresh = matchWindow && request.handle ? (UINT)request.handle : 60;
         recreate = refresh != mon->modes[0].refresh || matchWindow != mon->matchWindow ||
             (matchWindow && (width != mon->modes[0].width || height != mon->modes[0].height));
-    } else if (!mon->initialPlug && ((!memory && !available && (mon->matchWindow || refresh > 60)) || (!fullModes &&
-        ((proc && !VddBaseSize(proc->width, proc->height)) ||
-         (!proc && !VddBaseSize(width, height)))))) {
-        matchWindow = FALSE;
-        width = VDD_WIDTH;
-        height = VDD_HEIGHT;
-        refresh = 60;
-        recreate = TRUE;
     }
     ResolutionEntry previous = mon->modes[0];
-    BOOL initialPlug = mon->initialPlug;
     BOOL previousMatch = mon->matchWindow;
     BOOL previousHdr = mon->hdr;
     BOOL previousDirectRefresh = mon->directRefresh;
@@ -2071,20 +2081,18 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
             return;
         }
-        status = VddCreateMonitor(ctx, width, height, matchWindow, refresh, hdr, directRefresh,
-                                  initialPlug && !matchWindow && previous.width == width &&
-                                  previous.height == height && previous.refresh == refresh);
+        status = VddCreateMonitor(ctx, width, height, matchWindow, refresh, hdr, directRefresh);
         if (!NT_SUCCESS(status)) {
             VddLog("Display: resize failed 0x%08X; restoring monitor", status);
-            status = VddCreateMonitor(ctx, available ? previous.width : VDD_WIDTH,
-                available ? previous.height : VDD_HEIGHT, available && previousMatch,
+            status = VddCreateMonitor(ctx, !memory || available ? previous.width : VDD_WIDTH,
+                !memory || available ? previous.height : VDD_HEIGHT, available && previousMatch,
                 available && (!memory || directRefresh) ? previous.refresh : 60,
                 memory && hdr && previousHdr, directRefresh && previousDirectRefresh);
         }
         VddFinishRecreation(ctx, status);
         if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(NT_SUCCESS(status) ? 5 : 2));
-    } else if (modesChanged) {
+    } else if (memory && modesChanged) {
         InterlockedExchange(&ctx->reconfiguring, 1);
         ResolutionEntry resolutions[VDD_MAX_MODES];
         UINT count = VddTargetResolutions(monitor, resolutions);
@@ -2155,8 +2163,12 @@ static VOID VddRecoveryTimerCallback(WDFTIMER Timer)
     AcquireSRWLockExclusive(&ctx->swapLock);
     /* An extra display that is plugged when it should not be, or the
        reverse: its plug or unplug was put off and is tried again. */
-    BOOL mismatch = ctx->index &&
+    BOOL mismatch = ctx->plugWidth &&
         ((InterlockedCompareExchange(&ctx->plugged, 0, 0) != 0) != (ctx->hMonitor != NULL));
+    if (ctx->hMonitor && ctx->plugWidth) {
+        const auto &mode = WdfObjectGet_MonitorContextWrapper(ctx->hMonitor)->modes[0];
+        mismatch |= mode.width != ctx->plugWidth || mode.height != ctx->plugHeight;
+    }
     if (ctx->swapChanging) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
         ReleaseSRWLockExclusive(&ctx->displayWorkLock);
@@ -2761,9 +2773,10 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         VddSendControlState(device, DISPLAY_CONTROL_STATE, 0, STATUS_SUCCESS);
         return;
     }
-    if (packet->type != DISPLAY_CONTROL_PLUG && packet->type != DISPLAY_CONTROL_UNPLUG) return;
+    BOOL boot = packet->type == DISPLAY_CONTROL_BOOT && !packet->index;
+    if (!boot && packet->type != DISPLAY_CONTROL_PLUG && packet->type != DISPLAY_CONTROL_UNPLUG) return;
     UINT index = packet->index;
-    if (!index || index >= VDD_MAX_DISPLAYS) {
+    if ((!index && packet->type == DISPLAY_CONTROL_UNPLUG) || index >= VDD_MAX_DISPLAYS) {
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INVALID_PARAMETER);
         return;
     }
@@ -2785,15 +2798,7 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
         return;
     }
     UINT refresh = packet->refresh ? packet->refresh : 60;
-    /* A size the window bounds allow, or one of the driver's own modes
-       (1280x720 is below the window bounds): display 1 may have either. */
-    BOOL listed = FALSE;
-    for (UINT i = 0; i < g_NumResolutions && !listed; ++i)
-        listed = g_SupportedResolutions[i].width == packet->width &&
-                 g_SupportedResolutions[i].height == packet->height;
-    if ((!listed && (packet->width < DISPLAY_MIN_WIDTH || packet->width > DISPLAY_MAX_WIDTH ||
-                     packet->height < DISPLAY_MIN_HEIGHT || packet->height > DISPLAY_MAX_HEIGHT)) ||
-        refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_REFRESH) {
+    if (!display_size_valid(packet->width, packet->height) || refresh != 60) {
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, STATUS_INVALID_PARAMETER);
         return;
     }
@@ -2808,6 +2813,11 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
     }
     AcquireSRWLockExclusive(&device->controlSendLock);
     AcquireSRWLockExclusive(&display->swapLock);
+    if (boot && display->plugWidth) {
+        ReleaseSRWLockExclusive(&display->swapLock);
+        ReleaseSRWLockExclusive(&device->controlSendLock);
+        return;
+    }
     if (!++display->plugRevision) ++display->plugRevision;
     display->plugWidth = packet->width;
     display->plugHeight = packet->height;
@@ -2816,14 +2826,19 @@ static void VddHandleControl(VDD_DEVICE_CONTEXT* device, const DisplayControlPac
        same lock used to commit departure. A departing handle is not reusable. */
     InterlockedExchange(&display->plugged, 1);
     BOOL ready = display->hMonitor && !display->departing && !display->arriving;
-    display->plugReplyPending = !ready;
+    if (ready) {
+        const auto &mode = WdfObjectGet_MonitorContextWrapper(display->hMonitor)->modes[0];
+        ready = mode.width == packet->width && mode.height == packet->height;
+    }
+    display->plugReplyPending = !ready && !boot;
     /* This PLUG supersedes an UNPLUG still waiting for its RESULT. */
     display->unplugReplyPending = FALSE;
     ReleaseSRWLockExclusive(&display->swapLock);
     ReleaseSRWLockExclusive(&device->controlSendLock);
     if (ready)
         VddSendControlState(device, DISPLAY_CONTROL_RESULT, index, DISPLAY_CONTROL_ADOPTED);
-    WdfWorkItemEnqueue(display->hDisplayWork);
+    else
+        WdfWorkItemEnqueue(display->hDisplayWork);
 }
 
 /* Reads one host's control packets until it disconnects or the driver stops. */
@@ -2883,7 +2898,7 @@ static DWORD WINAPI VddControlThread(LPVOID parameter)
             AcquireSRWLockExclusive(&device->controlConnLock);
             AcquireSRWLockExclusive(&device->controlSendLock);
             /* Work on the monitor survives reconnects. Its old reply does not. */
-            for (UINT i = 1; i < VDD_MAX_DISPLAYS; ++i) {
+            for (UINT i = 0; i < VDD_MAX_DISPLAYS; ++i) {
                 VDD_DISPLAY* display = &device->display[i];
                 AcquireSRWLockExclusive(&display->swapLock);
                 ++display->plugRevision;
@@ -2969,13 +2984,15 @@ NTSTATUS VddAdapterInitFinished(
 
     if (NT_SUCCESS(pInArgs->AdapterInitStatus))
     {
-        VddLog("AdapterInitFinished: adapter init succeeded, creating monitor...");
+        VddLog("AdapterInitFinished: adapter init succeeded");
         VddFinishInit(pWrapper->pContext);
         VddPreferHardwareRenderAdapter(AdapterObject);
-        NTSTATUS st = VddCreateMonitor(&pWrapper->pContext->display[0]);
-        VddLog("AdapterInitFinished: VddCreateMonitor returned 0x%08X", st);
+        VddEnsureTransportInit();
+        if (asb_transport_is_ivshmem())
+            return VddCreateMonitor(&pWrapper->pContext->display[0]);
+        /* Wait for the host's saved primary size before publishing any EDID. */
         VddStartControl(pWrapper->pContext);
-        return st;
+        return pWrapper->pContext->hControlThread ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     }
 
     VddLog("AdapterInitFinished: adapter init FAILED, not creating monitor");

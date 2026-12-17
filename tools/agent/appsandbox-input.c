@@ -426,6 +426,30 @@ static void inject_unicode(const InputPacket *pkt)
         input_log("SendInput(UNICODE) failed: %lu", GetLastError());
 }
 
+/* Only a click that takes control of a viewer can clear a game clip
+   confined to another display. Never install a persistent guest clip. */
+static void focus_display(DisplayMap *map, UINT index)
+{
+    RECT target, clip, overlap;
+    switch_to_input_desktop();
+    if (display_rect(map, index, &target) && GetClipCursor(&clip) && !IsRectEmpty(&clip) &&
+        !IntersectRect(&overlap, &clip, &target))
+        ClipCursor(NULL);
+}
+
+/* A game can recenter the cursor on its own monitor. Before sending
+   another raw delta, recover the viewer's last position on its monitor.
+   Missing or inaccessible displays must not receive stray movement. */
+static BOOL relative_target_ready(DisplayMap *map, UINT version)
+{
+    if (version < INPUT_MOUSE_DISPLAY_VERSION || !map->target) return TRUE;
+    if (!map->pointer_unplaced && pointer_on_target(map)) return TRUE;
+    InputPacket move = map->last_move;
+    return move.magic == INPUT_MAGIC && move.type == INPUT_MOUSE_MOVE &&
+           (move.param3 >> INPUT_MOUSE_DISPLAY_SHIFT) == map->target - 1 &&
+           inject_move(&move, version, map) && pointer_on_target(map);
+}
+
 static void inject_relative_mouse(const InputPacket *pkt)
 {
     INPUT inp = {0};
@@ -433,7 +457,6 @@ static void inject_relative_mouse(const InputPacket *pkt)
     inp.mi.dx = (LONG)(INT32)pkt->param1;
     inp.mi.dy = (LONG)(INT32)pkt->param2;
     inp.mi.dwFlags = MOUSEEVENTF_MOVE;
-    switch_to_input_desktop();
     SendInput(1, &inp, sizeof(inp));
 }
 
@@ -665,14 +688,30 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
             if (send_full(c, &reply, (int)sizeof(reply)) != (int)sizeof(reply))
                 break;
             mouse_version = reply.param1;
+        } else if (pkt.type == INPUT_MOUSE_FOCUS) {
+            if (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION && !pkt.param2 && !pkt.param3 &&
+                pkt.param1 < ASB_DISPLAY_MAX && !*pending_buttons && !displays.rejected_ups)
+                focus_display(&displays, pkt.param1);
         } else if (pkt.type == INPUT_MOUSE_RELATIVE) {
             if (mouse_version >= INPUT_MOUSE_VERSION && pkt.param3 == 0) {
+                switch_to_input_desktop();
+                if (!relative_target_ready(&displays, mouse_version)) {
+                    displays.pointer_unplaced = TRUE;
+                    displays.moved_relative = TRUE;
+                    continue;
+                }
                 /* The pointer moves from where it is: no position is held
                    for the next press, but the press is still checked against
                    the display of the last position. */
                 displays.pointer_unplaced = FALSE;
                 displays.moved_relative = TRUE;
                 inject_relative_mouse(&pkt);
+                /* The final delta at an edge can cross onto a neighbor
+                   even when no further movement follows. */
+                if (!relative_target_ready(&displays, mouse_version)) {
+                    displays.pointer_unplaced = TRUE;
+                    displays.moved_relative = TRUE;
+                }
             }
         } else if (pkt.type == INPUT_MOUSE_POSITION_QUERY) {
             POINT point;

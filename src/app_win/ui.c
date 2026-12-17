@@ -16,6 +16,7 @@
 #include "headless.h"
 #include "resource.h"
 #include "hcs_vm.h"
+#include "../core/protocol.h"
 #include "snapshot.h"
 #include "vm_display.h"
 #include "vm_display_idd.h"
@@ -340,7 +341,16 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"protected", v->protected_vm);
     jb_bool(jb, L"guestStateIsolation", !v->guest_isolation_off);
     jb_int(jb, L"displayCount", asb_vm_display_count(asb_vm_get(i)));
-    jb_int(jb, L"displayMax", asb_vm_display_max(asb_vm_get(i)));
+    int limit = asb_vm_display_max(asb_vm_get(i));
+    jb_int(jb, L"displayMax", limit);
+    jb_array_begin(jb, L"displaySizes");
+    for (int slot = 0; slot < limit; ++slot) {
+        if (slot) jb_append(jb, L",");
+        wchar_t value[16];
+        swprintf_s(value, ARRAYSIZE(value), L"%u", asb_vm_display_size(asb_vm_get(i), slot));
+        jb_append(jb, value);
+    }
+    jb_array_end(jb);
     jb_string(jb, L"displaysState", v->running && i < ASB_MAX_VMS && g_idd_displays[i]
         ? vm_display_idd_displays_state(g_idd_displays[i]) : L"unknown");
     for (int field = 0; field < ASB_HARDWARE_FIELD_COUNT; field++)
@@ -1297,21 +1307,19 @@ static void handle_webview2_message(const wchar_t *json)
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {
         int idx; if (json_vm_index(json, &idx)) do_connect_vm(idx);
-    } else if (wcscmp(action, L"setDisplayCount") == 0) {
-        int idx, count = 0;
-        if (json_vm_index(json, &idx) && api_json_get_int(json, L"count", &count)) {
+    } else if (wcscmp(action, L"setDisplaySize") == 0) {
+        int idx, slot, width, height, expected;
+        if (json_vm_index(json, &idx) && api_json_get_int(json, L"slot", &slot) &&
+            api_json_get_int(json, L"width", &width) && api_json_get_int(json, L"height", &height) &&
+            api_json_get_int(json, L"expected", &expected) &&
+            ((!width && !height && slot > 0) || display_size_valid(width, height))) {
             AsbVm vm = asb_vm_get(idx);
             VmInstance *inst = asb_vm_instance(vm);
-            int previous = asb_vm_display_count(vm);
-            /* An open display 1 applies and saves the count itself, in order
-               with closes of its extra windows. */
-            if (inst && inst->running && g_idd_displays[idx] &&
-                vm_display_idd_set_display_count(g_idd_displays[idx], count)) {
-                ui_log(L"Display count %d sent to the open display.", count);
-            } else if (FAILED(asb_vm_set_display_count(vm, count))) {
-                ui_log(L"Could not set the display count.");
-            } else if (inst && inst->running && count > previous) {
-                /* No display open: open it, and it plugs in the new count. */
+            if (!inst || asb_vm_display_max(vm) <= 1 || slot < 0 || slot >= asb_vm_display_max(vm)) return;
+            reconcile_displays();
+            if (FAILED(asb_vm_set_display_size(vm, slot, MAKELONG(width, height), expected))) {
+                ui_show_alert(L"The display changed or could not be saved. Reopen the display editor.");
+            } else if (inst->running && !vm_display_idd_refresh_layout(g_idd_displays[idx]) && width) {
                 do_connect_vm(idx);
             }
             send_vm_list();

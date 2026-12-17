@@ -1,4 +1,5 @@
 #include "../core/linux_provision.h"
+#include "../core/protocol.h"
 /*
  * asb_core.c -- App Sandbox Core Library implementation.
  *
@@ -845,8 +846,10 @@ static BOOL write_vm_list(DWORD *grant_error)
             fwprintf(f, L"Protected=1\n");
         if (VM_AT(i).guest_isolation_off)
             fwprintf(f, L"GuestStateIsolation=0\n");
-        if (VM_AT(i).display_count > 1)
-            fwprintf(f, L"DisplayCount=%ld\n", VM_AT(i).display_count);
+        for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot) {
+            UINT size = VM_AT(i).display_sizes[slot];
+            if (size) fwprintf(f, L"DisplaySize%d=%ux%u\n", slot + 1, LOWORD(size), HIWORD(size));
+        }
         if (VM_AT(i).legacy_disk_resize_supported)
             fwprintf(f, L"DiskResizeSupported=1\n");
         fwprintf(f, L"\n");
@@ -1097,9 +1100,12 @@ static void load_vm_list(void)
             vm->protected_vm = (_wtoi(line + 10) != 0);
         else if (wcsncmp(line, L"GuestStateIsolation=", 20) == 0)
             vm->guest_isolation_off = (_wtoi(line + 20) == 0);
-        else if (wcsncmp(line, L"DisplayCount=", 13) == 0) {
-            int count = _wtoi(line + 13);
-            vm->display_count = count < 1 ? 1 : count > ASB_DISPLAY_MAX ? ASB_DISPLAY_MAX : count;
+        else if (wcsncmp(line, L"DisplaySize", 11) == 0) {
+            unsigned slot, width, height;
+            wchar_t tail[2];
+            if (swscanf_s(line + 11, L"%2u=%4ux%4u%1ls", &slot, &width, &height, tail, 2u) == 3 &&
+                slot && slot <= ASB_DISPLAY_MAX && display_size_valid(width, height))
+                vm->display_sizes[slot - 1] = MAKELONG(width, height);
         }
         else if (wcscmp(line, L"DiskResizeSupported=1") == 0) {
             vm->disk_resize_supported = TRUE;
@@ -4113,40 +4119,43 @@ ASB_API int asb_vm_display_max(AsbVm vm)
     return inst && !_wcsicmp(inst->os_type, L"Windows") ? ASB_DISPLAY_MAX : 1;
 }
 
-ASB_API int asb_vm_display_count(AsbVm vm)
+ASB_API UINT asb_vm_display_size(AsbVm vm, int index)
 {
     VmInstance *inst = vm_inst(vm);
-    LONG count = inst ? InterlockedCompareExchange(&inst->display_count, 0, 0) : 1;
-    int max = asb_vm_display_max(vm);
-    return count < 1 ? 1 : count > max ? max : (int)count;
+    if (!inst || index < 0 || index >= asb_vm_display_max(vm)) return 0;
+    config_lock();
+    UINT size = inst->display_sizes[index];
+    config_unlock();
+    return index || size ? size : (UINT)MAKELONG(1920, 1080);
 }
 
-/* Callers: the VM list (VM off, or no display window open) and display 1's
-   window thread (every change while its window is open), so one VM's live and
-   saved counts change in one order. The configuration lock makes set, save
-   and rollback one step. */
+ASB_API int asb_vm_display_count(AsbVm vm)
+{
+    int count = 1;
+    for (int i = 1; i < asb_vm_display_max(vm); ++i)
+        if (asb_vm_display_size(vm, i)) ++count;
+    return count;
+}
 
-ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count)
+/* A stale editor cannot overwrite another edit or reopen a closed display. */
+ASB_API HRESULT asb_vm_set_display_size(AsbVm vm, int index, UINT size, UINT expected)
 {
     VmInstance *inst = vm_inst(vm);
+    if (!inst || index < 0 || index >= asb_vm_display_max(vm) ||
+        (size ? !display_size_valid(LOWORD(size), HIWORD(size)) : !index)) return E_INVALIDARG;
     HRESULT hr = S_OK;
-    if (!inst || count < 1 || count > asb_vm_display_max(vm)) return E_INVALIDARG;
     config_lock();
-    if (asb_vm_display_count(vm) != count) {
-        LONG previous = InterlockedExchange(&inst->display_count, count);
+    UINT previous = inst->display_sizes[index];
+    if (expected != asb_vm_display_size(vm, index)) hr = E_ABORT;
+    else if (size != expected) {
+        inst->display_sizes[index] = size;
         if (!save_vm_list()) {
-            InterlockedExchange(&inst->display_count, previous);
+            inst->display_sizes[index] = previous;
             hr = E_FAIL;
         }
-    } else {
-        count = 0;
     }
     config_unlock();
-    /* The save announced the new count before writing it: announce the
-       restored one too. */
     if (FAILED(hr)) asb_events_changed();
-    if (hr == S_OK && count)
-        asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
     return hr;
 }
 

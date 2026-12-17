@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "vm_agent.h"
+#include "headless_vm.h"
 #include "agent_version.h"
 #include "asb_events.h"
 #include "file_transfer.h"
@@ -204,6 +205,23 @@ static SOCKET connect_to_agent(VmInstance *vm, int timeout_ms)
     return s;
 }
 
+/* A headless VM also needs the primary monitor for capture. A viewer
+   can connect before this packet arrives, so BOOT never replaces a mode. */
+static void start_primary_display(VmInstance *vm)
+{
+    AsbHeadlessTarget target = {0};
+    if (_wcsicmp(vm->os_type, L"Windows") || !get_vm_runtime_id(vm, &target.runtime)) return;
+    wcscpy_s(target.os_type, ARRAYSIZE(target.os_type), vm->os_type);
+    UINT size = asb_vm_display_size((AsbVm)vm, 0);
+    DisplayControlPacket packet = {DISPLAY_CONTROL_MAGIC, DISPLAY_CONTROL_BOOT,
+        DISPLAY_CONTROL_VERSION, 0, LOWORD(size), HIWORD(size), 60, 0};
+    SOCKET fd = asb_channel_connect(&target, ASB_CH_DISPLAY_CONTROL, 500);
+    if (fd == INVALID_SOCKET) return;
+    if (asb_channel_write(fd, &packet, sizeof(packet)))
+        ui_log(L"[%s] Could not send the primary display size.", vm->name);
+    closesocket(fd);
+}
+
 /* ---- Notify UI of agent status change ---- */
 
 static void notify_agent_status(VmInstance *vm)
@@ -330,6 +348,7 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
            steal the single consumer slot or blank the display. asb_vm_idd_ready
            gates display-open on it. */
         vm->idd_ready = (strcmp(buf + 11, "ok") == 0);
+        if (vm->idd_ready) start_primary_display(vm);
         ui_log(L"[%s] IDD driver: %S", vm->name, buf + 11);
         asb_events_changed();
     } else if (strncmp(buf, "hyperv_video:", 13) == 0) {
