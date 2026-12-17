@@ -237,7 +237,9 @@
 
                 <label for="edit-hdd-size">Disk Size:</label>
                 <div class="form-row">
-                    <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-vm-warn"> GB
+                    <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-disk-note edit-vm-warn"> GB
+                    <button type="button" id="edit-disk-cancel" hidden onclick="confirmDiskShrink(true)">Cancel shrink</button>
+                    <span id="edit-disk-note" class="host-info" role="status"></span>
                 </div>
 
                 <label for="edit-gpu-mode" id="edit-gpu-label">GPU:</label>

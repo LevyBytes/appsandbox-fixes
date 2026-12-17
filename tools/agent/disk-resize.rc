@@ -1,0 +1,2 @@
+// Embed the trusted script with the service rather than loading a writable file.
+101 RCDATA "disk-resize.ps1"

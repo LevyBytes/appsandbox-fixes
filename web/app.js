@@ -1171,7 +1171,7 @@ function buildRowCells(vm, i, statusTd) {
         agentTd,
         makeCell(vm.cpuCores, 'Number of virtual CPU cores assigned to this VM'),
         makeCell(vm.ramMb + ' MB', 'Memory allocated to this VM, in megabytes'),
-        makeCell(vm.hddGb + ' GB', 'Virtual disk size, in gigabytes'),
+        diskCapacityCell(vm),
         makeCell(vm.gpuName || (vm.gpuMode === 1 ? 'Default GPU' : 'None'),
             hostBridge.isMac && vm.osType === 'windows11'
                 ? 'Windows software rendering (WARP) on the CPU'
@@ -1185,7 +1185,7 @@ function buildRowCells(vm, i, statusTd) {
         makeIconCell('start', 'Start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
         makeIconCell('connect-idd', 'Connect', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
         sshCell,
-        makeIconCell('shutdown', 'Shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
+        makeIconCell('shutdown', 'Shutdown', '\u23FB', vm.running && !bld && !vm.shrinkWorking, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
         makeIconCell('stop', vm.isTemplate ? 'Cancel Template Build' : 'Force Stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
         makeIconCell('delete', 'Delete', '\uD83D\uDDD1\uFE0F', !bld && !vm.protected, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '',
             vm.protected ? 'This VM is protected and cannot be deleted' : 'Delete this VM and its virtual disks'),
@@ -1258,6 +1258,7 @@ function renderVmTable() {
             vm.installComplete, vm.isTemplate,
             vm.sshEnabled, vm.sshState, vm.sshPort,
             vm.osType, vm.osName, vm.ramMb, vm.hddGb, vm.cpuCores,
+            vm.shrinkTarget, vm.diskNotice, vm.shrinkReady,
             vm.gpuMode, vm.gpuId, vm.gpuName, vm.networkMode,
             vm.displayCount, vm.displayMax, vm.displaysState, JSON.stringify(vm.displaySizes),
             selectedSnap.get(vm.id) || 'current',
@@ -1313,6 +1314,17 @@ function makeCell(text, title) {
     td.textContent = text;
     if (title) td.title = title;
     return td;
+}
+
+function diskCapacityCell(vm) {
+    var cell = makeCell(vm.hddGb + ' GB', 'Current virtual disk capacity');
+    if (vm.diskNotice) {
+        var status = document.createElement('span');
+        status.className = 'disk-status';
+        status.textContent = (vm.shrinkTarget ? vm.shrinkTarget + ' GB · ' : '') + vm.diskNotice;
+        cell.appendChild(status);
+    }
+    return cell;
 }
 
 function saveDisplaySize(vm, slot, width, height) {
@@ -1490,6 +1502,11 @@ function canEditVm(vm) {
     return vm.installComplete && !vm.isTemplate && !vm.running && !vm.starting && !vm.buildingVhdx;
 }
 
+function diskMinimum(vm) {
+    return !hostBridge.isMac && vm.osType === 'windows11' && !vm.isTemplate ?
+        Math.min(64, vm.hddGb) : vm.hddGb;
+}
+
 function openEditVmModal(idx) {
     var vm = vms[idx];
     if (!vm || !canEditVm(vm)) return;
@@ -1501,8 +1518,8 @@ function openEditVmModal(idx) {
     document.getElementById('edit-ram-size').value = vm.ramMb;
     document.getElementById('edit-ram-size').min = 4096;
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
-    document.getElementById('edit-hdd-size').value = vm.hddGb;
-    document.getElementById('edit-hdd-size').min = vm.hddGb;
+    document.getElementById('edit-hdd-size').value = vm.shrinkReady ? vm.shrinkTarget : vm.hddGb;
+    document.getElementById('edit-hdd-size').min = diskMinimum(vm);
     var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts';
     document.getElementById('edit-gpu-label').style.display = gpuEditable ? '' : 'none';
     document.getElementById('edit-gpu-row').style.display = gpuEditable ? '' : 'none';
@@ -1576,8 +1593,9 @@ function editVmValidationError(values) {
     if (values.ramMb !== editVmState.initial.ramMb &&
         (!Number.isInteger(values.ramMb) || values.ramMb < minRam || values.ramMb > 2147483647))
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
-    if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
-        return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+    var minimum = diskMinimum(editVmState.initial);
+    if (!Number.isInteger(values.hddGb) || values.hddGb < minimum || values.hddGb > 2147483647)
+        return 'Disk size must be a whole number of at least ' + minimum + ' GB.';
     if (!hostBridge.isMac) {
         for (var i = 0; i < HARDWARE_EDIT_FIELDS.length; i++) {
             var hardwareError = hardwareValueError(HARDWARE_EDIT_FIELDS[i][0], values[HARDWARE_EDIT_FIELDS[i][0]]);
@@ -1598,7 +1616,7 @@ function updateEditVmModal() {
     var conflict = false;
     var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores', hddGb: 'edit-hdd-size' };
     var disk = document.getElementById('edit-hdd-size');
-    disk.min = vm.hddGb;
+    disk.min = diskMinimum(vm);
     if (!hostBridge.isMac) {
         fields.networkMode = 'edit-net-mode';
         HARDWARE_EDIT_FIELDS.forEach(function(field) { fields[field[0]] = 'edit-' + field[1]; });
@@ -1638,12 +1656,21 @@ function updateEditVmModal() {
         HARDWARE_EDIT_FIELDS.forEach(function(field) { document.getElementById('edit-' + field[1]).disabled = true; });
         document.getElementById('edit-hw-isolation').disabled = true;
     }
-    var diskError = vm.hasSnapshots ? 'Disk growth requires a VM without snapshots or branches.' : vm.diskResizeAgentError;
+    var diskError = vm.hasSnapshots ? 'Disk resizing requires a VM without snapshots or branches.' :
+        vm.shrinkBusy || vm.shrinkQueued ? vm.diskNotice : vm.diskResizeAgentError;
     disk.disabled = disabled || !!diskError;
     disk.parentElement.title = diskError || '';
+    var cancel = document.getElementById('edit-disk-cancel');
+    cancel.hidden = !vm.shrinkTarget || vm.shrinkBusy || vm.shrinkCancel;
+    cancel.textContent = vm.shrinkQueued ? 'Cancel shrink' : 'Restore partition';
+    document.getElementById('edit-disk-note').textContent = diskError || vm.diskNotice ||
+        (values.hddGb < vm.hddGb ? 'Prepare in Windows first. Finish here after a clean shutdown.' : '');
     var values = editVmValues();
     var error = disabled ? 'Only fully installed, stopped VMs can be edited.' :
         conflict ? 'These settings changed in another interface. Reopen this editor to review the latest values.' : editVmValidationError(values);
+    if (!error && values.hddGb !== vm.hddGb && diskError) error = diskError;
+    if (!error && vm.shrinkReady && values.hddGb !== vm.shrinkTarget && values.hddGb !== vm.hddGb)
+        error = 'Finish the prepared size or restore the partition before changing it.';
     document.getElementById('edit-vm-warn').textContent = error;
     document.getElementById('btn-save-edit-vm').disabled = !!error;
 }
@@ -1659,6 +1686,32 @@ function submitVmEdit(vmId, edit, awaitResult) {
         pendingVmEdit = { requestId: requestId, resolve: resolve };
         sendCmd('editVm', Object.assign({ vmId: vmId, requestId: requestId }, edit));
     });
+}
+
+async function confirmDiskShrink(cancel) {
+    if (!editVmState || pendingConfirm || pendingVmEdit) return;
+    var draft = editVmState;
+    var vm = vms[vmIndexById(draft.id)];
+    if (!vm || !canEditVm(vm)) return;
+    var target = cancel ? vm.shrinkTarget : editVmValues().hddGb;
+    var finish = !cancel && vm.shrinkReady && target === vm.shrinkTarget;
+    var step = cancel ? 'cancelShrink' : finish ? 'finishShrink' : 'prepareShrink';
+    var label = cancel ? (vm.shrinkQueued ? 'Cancel Shrink' : 'Restore Partition') :
+        finish ? 'Shrink Virtual Disk' : 'Prepare Shrink';
+    var message = cancel ? (vm.shrinkQueued ? 'Remove the queued request?' :
+        'On the next start, allow Windows to expand the partition back to the current disk capacity.') :
+        finish ? 'Reduce the dynamic disk from ' + vm.hddGb + ' GB to ' + target +
+            ' GB permanently? Windows must confirm the safe minimum. Start the VM afterward to verify the filesystem.' :
+        'Back up the VM first. On its next normal start the updated Windows agent will check and shrink the system partition for a ' +
+            target + ' GB disk. Keep App Sandbox open. Wait for verification, shut Windows down normally, then return to Edit to finish.';
+    var result = await showModal(label + ' · ' + vm.name, message, label, {
+        cancelText: 'Back', progressText: 'Checking disk…',
+        action: function() {
+            return submitVmEdit(draft.id, {field: step, value: target, expectedGb: vm.hddGb}, true);
+        }
+    });
+    if (typeof result === 'string') showModal('Error', result, 'OK');
+    else if (result === true && draft === editVmState) closeEditVmModal();
 }
 
 async function saveEditVm() {
@@ -1701,10 +1754,18 @@ async function saveEditVm() {
             edits.push({ field: 'guestStateIsolation', value: String(values.guestStateIsolation) });
     }
 
+    if (values.hddGb < vm.hddGb) {
+        if (edits.length) {
+            showModal('Separate disk change', 'Save other settings separately before preparing or finishing a shrink.', 'OK');
+            return;
+        }
+        await confirmDiskShrink(false);
+        return;
+    }
     if (values.hddGb > vm.hddGb) {
         var result = await showModal(
             'Increase Disk Size?',
-            'Increasing the disk to ' + values.hddGb + ' GB is permanent. You cannot reduce its size afterward.',
+            'Increase the disk to ' + values.hddGb + ' GB? Reducing it later may be impossible.',
             'Increase Disk Size',
             {
                 cancelText: 'Cancel Disk Size Increase', confirmClass: 'primary',
@@ -1930,7 +1991,7 @@ function renderSnapshotModal() {
         snapshotModal.selectedValue = null;
         snapshotModal.treeSignature = treeSignature;
     }
-    var signature = [treeSignature, vm.snapCurrent, vm.snapCurrentBranch, value, snapshotModal.selectedValue, disabled].join('|');
+    var signature = [treeSignature, vm.snapCurrent, vm.snapCurrentBranch, value, snapshotModal.selectedValue, disabled, vm.diskWorkPending].join('|');
     if (signature === snapshotModal.signature) return;
     snapshotModal.signature = signature;
     var tree = document.getElementById('snapshot-tree');
@@ -1942,7 +2003,9 @@ function renderSnapshotModal() {
     var currentRow = snapshotModal.currentRow;
     var selectedRow = snapshotRowValue(vm, value);
     document.getElementById('snapshot-current').textContent = 'Current: ' + snapshotModal.currentPath;
-    document.getElementById('snapshot-help').textContent = disabled
+    document.getElementById('snapshot-help').textContent = vm.diskWorkPending
+        ? 'Complete or cancel the pending disk resize before creating a snapshot.'
+        : disabled
         ? 'Stop the VM to select a different disk or manage snapshots.'
         : !vm.hasSnapshots ? 'No snapshots. This VM uses its original disk.'
         : value === 'current' ? 'The next start resumes the current disk. A frozen disk will start in a new branch.'
@@ -2003,7 +2066,7 @@ function renderSnapshotModal() {
         (focusChoice || tree.querySelector('[aria-pressed="true"]')).focus();
     }
     var editable = !!(p.snapshot || p.branch);
-    document.getElementById('btn-snapshot-create').disabled = disabled;
+    document.getElementById('btn-snapshot-create').disabled = disabled || !!vm.diskWorkPending;
     document.getElementById('btn-snapshot-rename').disabled = disabled || !editable;
     document.getElementById('btn-snapshot-delete').disabled = disabled || !editable;
 }
@@ -2030,14 +2093,14 @@ function snapshotActionIndex(context) {
 
 function takeSnapshot() {
     var context = snapshotActionContext();
-    if (!context) return;
+    if (!context || context.vm.diskWorkPending) return;
     showModal('New Snapshot', 'Create a new snapshot of the base disk. Snapshots are frozen points in time that you can create independent branches from.', 'Create', {
         confirmClass: 'primary',
         input: { label: 'Snapshot name:', value: 'Snapshot ' + ((context.vm.snapshots || []).length + 1) }
     }).then(function(result) {
         if (result === false) return;
         var idx = snapshotActionIndex(context);
-        if (idx >= 0) sendCmd('snapTake', { vmId: vms[idx].id, name: result });
+        if (idx >= 0 && !vms[idx].diskWorkPending) sendCmd('snapTake', { vmId: vms[idx].id, name: result });
     });
 }
 

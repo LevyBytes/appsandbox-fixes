@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include "gpu_enum.h"
+#include "../core/disk_shrink.h"
 #include "../../tools/transport/asb_transport.h"
 
 /* DLL export/import */
@@ -121,6 +122,14 @@ typedef struct {
     volatile BOOL ssh_key_deployed;      /* TRUE once the guest agent has written authorized_keys */
     wchar_t     ssh_pubkey[512];         /* AppSandbox public-key line to deploy (ed25519) */
     volatile LONG disk_resize_supported;
+    volatile LONG shrink_phase;
+    volatile LONG shrink_clean;
+    LONG shrink_result;
+    DWORD shrink_target, shrink_original;
+    DWORD shrink_hold; /* Durable exclusion, independent of the queued target. */
+    DWORD shrink_plan; /* Actual operation admitted on this boot. */
+    BOOL disk_shutdown_reserved;
+    GUID shrink_disk_id;
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;
     BOOL        state_save_pending;

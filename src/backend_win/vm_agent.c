@@ -65,6 +65,7 @@ typedef struct AgentConn {
     ULONGLONG boot_due;
     /* Command synchronization */
     BOOL           cmd_pending;
+    BOOL           disk_capable;
     BOOL           shutdown_queued;
     BOOL           shutdown_sent; /* complete line written on this connection */
     AgentReply    *waiter;       /* optional, owned by the waiting caller */
@@ -360,6 +361,124 @@ static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
     return TRUE;
 }
 
+/* Reserve before hcs_stop_vm queues a command. Keep the flag across a
+   transport reconnect. No disk, network or HCS I/O under the command lock. */
+BOOL vm_agent_reserve_shutdown(VmInstance *vm, BOOL *acquired)
+{
+    AcquireSRWLockExclusive(&g_command_lock);
+    /* The reservation excludes disk plans for this boot. The command queue
+       coalesces outstanding shutdowns and drops sent commands on disconnect,
+       so a later explicit request can retry even if Windows refused to exit. */
+    BOOL ok = vm->shrink_phase != SHRINK_WORKING;
+    *acquired = ok && !vm->disk_shutdown_reserved;
+    if (*acquired) vm->disk_shutdown_reserved = TRUE;
+    ReleaseSRWLockExclusive(&g_command_lock);
+    return ok;
+}
+
+void vm_agent_release_shutdown(VmInstance *vm)
+{
+    AcquireSRWLockExclusive(&g_command_lock);
+    vm->disk_shutdown_reserved = FALSE;
+    ReleaseSRWLockExclusive(&g_command_lock);
+}
+
+/* A reconnect can collect a cached result, never repeat a partition edit.
+   Verification alone is safe to repeat after a guest process restart. */
+static void send_disk_plan(AgentConn *conn, VmInstance *vm, SOCKET s)
+{
+    char line[80];
+    DWORD original = 0, target = 0;
+    if (conn->disk_capable) return;
+    conn->disk_capable = TRUE;
+    AcquireSRWLockExclusive(&g_command_lock);
+    LONG phase = vm->shrink_phase;
+    if (vm->disk_shutdown_reserved || vm->shutdown_requested || conn->stop) {
+        ReleaseSRWLockExclusive(&g_command_lock);
+        return;
+    }
+    if (phase == SHRINK_QUEUED || phase == SHRINK_CANCEL) {
+        original = vm->shrink_original;
+        target = phase == SHRINK_CANCEL ? DISK_RESTORE_PLAN : vm->shrink_target;
+    } else if (phase == SHRINK_VERIFY || phase == SHRINK_VERIFY_FAILED ||
+               (vm->shrink_hold && vm->shrink_hold == vm->hdd_gb)) {
+        original = vm->hdd_gb;
+        target = DISK_VERIFY_PLAN;
+    }
+    if (target) {
+        vm->shrink_plan = target;
+        InterlockedExchange(&vm->shrink_phase, SHRINK_WORKING);
+    }
+    ReleaseSRWLockExclusive(&g_command_lock);
+    if (target) {
+        /* Write the exclusion before the guest can change the partition.
+           A crash after this point may require a check, never blind growth. */
+        DWORD previous = vm->shrink_hold;
+        vm->shrink_hold = vm->shrink_target;
+        if (original != vm->hdd_gb || !vm_save_state_json(vm)) {
+            vm->shrink_hold = previous;
+            vm->shrink_result = original != vm->hdd_gb ? DISK_CHANGED : DISK_SAVE_FAILED;
+            vm->shrink_phase = target == DISK_VERIFY_PLAN ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
+            notify_agent_status(vm);
+            return;
+        }
+        notify_agent_status(vm);
+    }
+    sprintf_s(line, sizeof(line), "disk_plan:%lu:%lu", original, target);
+    if (send_line(s, line, TRUE) <= 0) shutdown(s, SD_BOTH);
+}
+
+static void receive_disk_result(VmInstance *vm, DWORD result)
+{
+    LONG phase = vm->shrink_phase;
+    DWORD code = result / DISK_RESULT_BASE, gb = result % DISK_RESULT_BASE;
+    DWORD plan = phase == SHRINK_WORKING ? vm->shrink_plan : 0;
+    BOOL verify = plan == DISK_VERIFY_PLAN || phase == SHRINK_VERIFY ||
+                  phase == SHRINK_VERIFY_FAILED;
+    LONG next = verify ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
+    DWORD previous = vm->shrink_hold;
+    if (!result && phase == SHRINK_IDLE && !previous) return;
+    /* A reconnect may replay the last successful restore with no new plan. */
+    if (code == DISK_CANCELED && !gb && phase == SHRINK_IDLE && !previous &&
+        !vm->shrink_target && (DWORD)vm->shrink_result == result) return;
+    /* An uncorroborated guest journal is advisory. Keep Restore available,
+       but only a host dispatch or saved hold can authorize an exclusion. */
+    if (phase == SHRINK_QUEUED || phase == SHRINK_CANCEL || phase == SHRINK_UNKNOWN) return;
+    if (phase == SHRINK_REPORTED) vm->shrink_target = 0;
+    if (code == DISK_PREPARED && gb == vm->shrink_target &&
+        (plan == gb || phase == SHRINK_READY) && gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
+        next = SHRINK_READY;
+    } else if (code == DISK_VERIFIED && gb == vm->hdd_gb &&
+               (!plan || plan == DISK_VERIFY_PLAN) && (!vm->shrink_target || gb == vm->shrink_target)) {
+        next = SHRINK_VERIFIED;
+        vm->shrink_target = 0;
+    } else if (code == DISK_CANCELED && !gb && plan == DISK_RESTORE_PLAN) {
+        next = SHRINK_IDLE;
+        vm->shrink_target = 0;
+    } else if (!verify && (code == DISK_HELD || (!plan && code == DISK_PREPARED)) &&
+               gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
+        vm->shrink_target = gb;
+        next = previous || plan ? SHRINK_HELD : SHRINK_REPORTED;
+    } else if (!result && !verify && !plan) {
+        next = SHRINK_IDLE;
+        vm->shrink_target = 0;
+    } else if (plan >= DISK_MIN_GIB && code >= DISK_LIMIT && code <= DISK_USN &&
+               gb && gb <= DISK_MAX_GIB) {
+        vm->shrink_target = 0;
+    } else if (result != DISK_SCAN_FAILED && !(result >= DISK_LAYOUT && result <= DISK_SCRIPT)) {
+        result = DISK_SCRIPT;
+    }
+    vm->shrink_hold = previous || plan ? vm->shrink_target : 0;
+    if (previous != vm->shrink_hold && !vm_save_state_json(vm)) {
+        if (previous) vm->shrink_target = vm->shrink_hold = previous;
+        result = DISK_SAVE_FAILED;
+        next = verify ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
+    }
+    vm->shrink_result = (LONG)result;
+    InterlockedExchange(&vm->shrink_phase, next);
+    notify_agent_status(vm);
+}
+
 /* Process an untagged (async) message from the agent.
    Returns: 0 = handled, 1 = os_shutdown (caller should break),
             2 = service_stopping (caller should break and let the reconnect
@@ -402,7 +521,17 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
     } else if (strncmp(buf, "sas:", 4) == 0) {
         InterlockedExchange(&vm->sas_supported, !strcmp(buf + 4, "supported"));
         asb_events_changed();
+    } else if (!strcmp(buf, "disk_shrink:v1")) {
+        send_disk_plan(conn, vm, s);
+    } else if (!strncmp(buf, "disk_result:", 12) && conn->disk_capable) {
+        if (buf[12] && strlen(buf+12) <= 10 && strspn(buf+12, "0123456789") == strlen(buf+12))
+            receive_disk_result(vm, strtoul(buf+12, NULL, 10));
     } else if (strcmp(buf, "disk_resize:supported") == 0) {
+        if (!conn->disk_capable && (vm->shrink_phase == SHRINK_QUEUED ||
+            vm->shrink_phase == SHRINK_CANCEL || vm->shrink_phase == SHRINK_VERIFY)) {
+            vm->shrink_phase = SHRINK_OLD_AGENT;
+            notify_agent_status(vm);
+        }
         BOOL changed = !InterlockedExchange(&vm->disk_resize_supported, TRUE);
         if (changed || vm->state_save_pending) vm_save_state_json(vm);
         if (changed) asb_events_changed();
@@ -547,6 +676,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         conn->boot_attempts = 0;
         conn->boot_due = 0;
+        conn->disk_capable = FALSE;
         AcquireSRWLockExclusive(&g_command_lock);
         BOOL resume_shutdown = conn->cmd_pending && !strcmp(conn->cmd, "shutdown");
         vm->shutdown_requested = resume_shutdown;
@@ -756,6 +886,11 @@ void vm_agent_stop(VmInstance *instance)
     }
 
     instance->agent_online = FALSE;
+    InterlockedCompareExchange(&instance->shrink_phase,
+        instance->shrink_plan == DISK_VERIFY_PLAN ? SHRINK_VERIFY_FAILED : SHRINK_INTERRUPTED,
+        SHRINK_WORKING);
+    if (!instance->shrink_clean)
+        InterlockedCompareExchange(&instance->shrink_phase, SHRINK_HELD, SHRINK_READY);
     instance->idd_ready = FALSE;
     InterlockedExchange(&instance->primary_ready, FALSE);
     AcquireSRWLockExclusive(&g_command_lock);
