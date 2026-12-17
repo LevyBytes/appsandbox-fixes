@@ -19,7 +19,11 @@ function Get-Partition {
 function Get-Disk {param($Number) [pscustomobject]@{Number=2;Size=$mock.capacity; PartitionStyle='GPT'; HealthStatus='Healthy'; IsReadOnly=$false}}
 function Get-Volume {param($DriveLetter) [pscustomobject]@{FileSystem='NTFS'; HealthStatus='Healthy';Size=$mock.partSize-4KB}}
 function Get-CimInstance { [pscustomobject]@{DriveLetter=$env:SystemDrive; DirtyBitSet=$mock.dirty} }
-function Get-PartitionSupportedSize {param($DriveLetter) [pscustomobject]@{SizeMin=$mock.minimum; SizeMax=$mock.capacity-329MB-16384}}
+function Get-PartitionSupportedSize {
+    param($DriveLetter)
+    $max=if($mock.maximum){$mock.maximum}else{$mock.capacity-329MB-16384}
+    [pscustomobject]@{SizeMin=$mock.minimum; SizeMax=$max}
+}
 function Repair-Volume {
     param($DriveLetter,[switch]$Scan,$ErrorAction)
     if(!$Scan){throw 'Only scans are permitted'}
@@ -110,4 +114,36 @@ Test-DiskResult 128 2 2600128
 $mock.capacity=512GB
 Test-DiskResult 0 0 0
 if($mock.partSize -lt 511GB){throw 'Normal growth broken'}
+# Lose the host record after preparing 256 -> 128, then grow the VHDX.
+$mock.capacity=256GB
+$mock.partSize=256GB-330MB
+Test-DiskResult 256 128 2400128
+Test-DiskResult 0 0 2500128
+$before=$mock.changes
+$mock.capacity=192GB
+Test-DiskResult 192 1 16
+$mock.capacity=512GB
+Test-DiskResult 256 1 16
+Test-DiskResult 512 2 16
+Test-DiskResult 512 96 16
+foreach($mockMax in 96GB,255GB,512GB){
+    $mock.maximum=$mockMax
+    Test-DiskResult 512 1 15
+}
+$mock.maximum=$null
+if($mock.changes -ne $before -or $mock.store.Pending -ne '256:128'){throw 'Unsafe stale journal change'}
+Test-DiskResult 512 1 2700000
+if($mock.store.Count -or $mock.partSize -ne (512GB-329MB-16384)){throw 'Restore used the old capacity'}
+# A restart before Restore must still surface the journal without expanding.
+$mock.store.Pending='256:128'
+$mock.partSize=128GB-330MB
+Test-DiskResult 0 0 2500128
+if($mock.partSize -ne (128GB-330MB)){throw 'Unrequested expansion'}
+$mock.scanFailure=$true
+Test-DiskResult 512 1 29
+if($mock.store.Pending -ne '256:128'){throw 'Lost pending restore after failed scan'}
+$mock.scanFailure=$false
+Test-DiskResult 512 1 2700000
+if($mock.store.Count -or $mock.partSize -ne (512GB-329MB-16384)){throw 'Restore retry failed'}
+'PASS restore after growth, stale size rejection, rediscovery and failed scan retry'
 'PASS simulated minimum, blockers, interrupted resize, restart hold, cancellation, verification and growth'

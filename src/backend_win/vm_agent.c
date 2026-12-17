@@ -363,14 +363,15 @@ static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
 
 /* Reserve before hcs_stop_vm queues a command. Keep the flag across a
    transport reconnect. No disk, network or HCS I/O under the command lock. */
-BOOL vm_agent_reserve_shutdown(VmInstance *vm)
+BOOL vm_agent_reserve_shutdown(VmInstance *vm, BOOL *acquired)
 {
     AcquireSRWLockExclusive(&g_command_lock);
     /* The reservation excludes disk plans for this boot. The command queue
        coalesces outstanding shutdowns and drops sent commands on disconnect,
        so a later explicit request can retry even if Windows refused to exit. */
     BOOL ok = vm->shrink_phase != SHRINK_WORKING;
-    if (ok) vm->disk_shutdown_reserved = TRUE;
+    *acquired = ok && !vm->disk_shutdown_reserved;
+    if (*acquired) vm->disk_shutdown_reserved = TRUE;
     ReleaseSRWLockExclusive(&g_command_lock);
     return ok;
 }

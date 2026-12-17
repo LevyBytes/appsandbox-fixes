@@ -74,8 +74,11 @@ try {
             if($target -le 2){exit (2600000+$goal)}
             $hold=$null
         } else {
-            if($before -ne ($old*1GB) -or $target -eq 2){exit 16}
+            # Growth can outlive the host record. Report the journal on boot,
+            # but only an explicit Restore matching the live disk may expand it.
+            if($before -lt ($old*1GB) -or $target -eq 2){exit 16}
             if(!$target){exit (2500000+$goal)}
+            if($before -gt ($old*1GB) -and $target -ne 1){exit 16}
         }
     }
     if($before -ne ($original*1GB)){exit 16}
@@ -86,6 +89,7 @@ try {
     if($target -eq 1){
         if(!$hold){exit 2700000}
         $size=$range.SizeMax
+        if($size -lt $p.Size -or $size+$start -gt $before -or $size+$start -lt ($before-2MB)){exit 15}
     } else {
         if($target -lt 64 -or $target -ge $original){exit 16}
         $size=[math]::Floor((($target*1GB)-$start-1MB)/1MB)*1MB

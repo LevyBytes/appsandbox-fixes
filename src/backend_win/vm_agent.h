@@ -22,7 +22,7 @@
 #define VM_AGENT_SERVICE_GUID_STR L"a5b0cafe-0001-4000-8000-000000000001"
 
 BOOL vm_save_state_json(VmInstance *vm);
-BOOL vm_agent_reserve_shutdown(VmInstance *vm);
+BOOL vm_agent_reserve_shutdown(VmInstance *vm, BOOL *acquired);
 void vm_agent_release_shutdown(VmInstance *vm);
 
 /* Start persistent agent connection for a VM (call after VM starts).

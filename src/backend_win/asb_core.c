@@ -3981,7 +3981,8 @@ ASB_API HRESULT asb_vm_shutdown(AsbVm vm)
     if (VM_AT(idx).starting || VM_AT(idx).building_vhdx) return E_ACCESSDENIED;
     inst = &VM_AT(idx);
     if (!inst->running) { asb_log(L"VM \"%s\" is not running.", inst->name); return S_FALSE; }
-    if (!vm_agent_reserve_shutdown(inst)) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    BOOL acquired;
+    if (!vm_agent_reserve_shutdown(inst, &acquired)) return HRESULT_FROM_WIN32(ERROR_BUSY);
 
     asb_log(L"Sending shutdown signal to \"%s\"...", inst->name);
     /* hcs_stop_vm fire-and-forgets the agent "shutdown" command (it does NOT wait
@@ -3990,7 +3991,7 @@ ASB_API HRESULT asb_vm_shutdown(AsbVm vm)
        acks then powers off; the HCS SystemExited monitor flips it to stopped. */
     hr = hcs_stop_vm(inst);
     if (FAILED(hr)) {
-        vm_agent_release_shutdown(inst);
+        if (acquired) vm_agent_release_shutdown(inst);
         asb_log(L"Shutdown failed (0x%08X). Use Force Stop.", hr);
         return hr;
     }
