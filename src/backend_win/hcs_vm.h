@@ -126,6 +126,9 @@ typedef struct {
     volatile LONG shrink_clean;
     LONG shrink_result;
     DWORD shrink_target, shrink_original;
+    DWORD shrink_hold; /* Durable exclusion, independent of the queued target. */
+    DWORD shrink_plan; /* Actual operation admitted on this boot. */
+    BOOL disk_shutdown_reserved;
     GUID shrink_disk_id;
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;

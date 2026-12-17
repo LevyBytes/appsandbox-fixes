@@ -1185,7 +1185,7 @@ function buildRowCells(vm, i, statusTd) {
         makeIconCell('start', 'Start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
         makeIconCell('connect-idd', 'Connect', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
         sshCell,
-        makeIconCell('shutdown', 'Shutdown', '\u23FB', vm.running && !bld && !(vm.shrinkWorking && vm.agentOnline), function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
+        makeIconCell('shutdown', 'Shutdown', '\u23FB', vm.running && !bld && !vm.shrinkWorking, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
         makeIconCell('stop', vm.isTemplate ? 'Cancel Template Build' : 'Force Stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
         makeIconCell('delete', 'Delete', '\uD83D\uDDD1\uFE0F', !bld && !vm.protected, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '',
             vm.protected ? 'This VM is protected and cannot be deleted' : 'Delete this VM and its virtual disks'),
@@ -1991,7 +1991,7 @@ function renderSnapshotModal() {
         snapshotModal.selectedValue = null;
         snapshotModal.treeSignature = treeSignature;
     }
-    var signature = [treeSignature, vm.snapCurrent, vm.snapCurrentBranch, value, snapshotModal.selectedValue, disabled].join('|');
+    var signature = [treeSignature, vm.snapCurrent, vm.snapCurrentBranch, value, snapshotModal.selectedValue, disabled, vm.diskWorkPending].join('|');
     if (signature === snapshotModal.signature) return;
     snapshotModal.signature = signature;
     var tree = document.getElementById('snapshot-tree');
@@ -2003,7 +2003,9 @@ function renderSnapshotModal() {
     var currentRow = snapshotModal.currentRow;
     var selectedRow = snapshotRowValue(vm, value);
     document.getElementById('snapshot-current').textContent = 'Current: ' + snapshotModal.currentPath;
-    document.getElementById('snapshot-help').textContent = disabled
+    document.getElementById('snapshot-help').textContent = vm.diskWorkPending
+        ? 'Complete or cancel the pending disk resize before creating a snapshot.'
+        : disabled
         ? 'Stop the VM to select a different disk or manage snapshots.'
         : !vm.hasSnapshots ? 'No snapshots. This VM uses its original disk.'
         : value === 'current' ? 'The next start resumes the current disk. A frozen disk will start in a new branch.'
@@ -2064,7 +2066,7 @@ function renderSnapshotModal() {
         (focusChoice || tree.querySelector('[aria-pressed="true"]')).focus();
     }
     var editable = !!(p.snapshot || p.branch);
-    document.getElementById('btn-snapshot-create').disabled = disabled;
+    document.getElementById('btn-snapshot-create').disabled = disabled || !!vm.diskWorkPending;
     document.getElementById('btn-snapshot-rename').disabled = disabled || !editable;
     document.getElementById('btn-snapshot-delete').disabled = disabled || !editable;
 }
@@ -2091,14 +2093,14 @@ function snapshotActionIndex(context) {
 
 function takeSnapshot() {
     var context = snapshotActionContext();
-    if (!context) return;
+    if (!context || context.vm.diskWorkPending) return;
     showModal('New Snapshot', 'Create a new snapshot of the base disk. Snapshots are frozen points in time that you can create independent branches from.', 'Create', {
         confirmClass: 'primary',
         input: { label: 'Snapshot name:', value: 'Snapshot ' + ((context.vm.snapshots || []).length + 1) }
     }).then(function(result) {
         if (result === false) return;
         var idx = snapshotActionIndex(context);
-        if (idx >= 0) sendCmd('snapTake', { vmId: vms[idx].id, name: result });
+        if (idx >= 0 && !vms[idx].diskWorkPending) sendCmd('snapTake', { vmId: vms[idx].id, name: result });
     });
 }
 

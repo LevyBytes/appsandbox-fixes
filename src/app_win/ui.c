@@ -21,6 +21,7 @@
 #include "vm_display.h"
 #include "vm_display_idd.h"
 #include "vm_agent.h"
+#include "disk_util.h"
 #include "webview2_bridge.h"
 #include "prereq.h"
 #include <dwmapi.h>
@@ -327,6 +328,8 @@ static const wchar_t *disk_status(VmInstance *vm, LONG phase, wchar_t *message, 
     case SHRINK_READY: return vm->running ? L"Partition verified. Shut down Windows normally, then open Edit to finish."
         : L"Partition prepared. Confirm the final disk size in Edit.";
     case SHRINK_VERIFY: return L"Virtual disk resized. Start Windows to verify its filesystem.";
+    case SHRINK_VERIFY_FAILED: return L"Verification failed. Check Windows disk health and restart to repeat the filesystem scan before resizing again.";
+    case SHRINK_UNKNOWN: return L"Resize outcome unknown. Reopen App Sandbox and check the disk capacity before continuing.";
     case SHRINK_VERIFIED: return L"Windows verified the disk capacity and filesystem.";
     case SHRINK_CANCEL: return L"Start Windows to restore the partition to the original capacity.";
     case SHRINK_HELD: return L"Automatic growth paused. Prepare again or restore the partition.";
@@ -354,6 +357,7 @@ static const wchar_t *disk_status(VmInstance *vm, LONG phase, wchar_t *message, 
     case DISK_CHANGED: return L"The guest disk capacity changed. Recheck the selected disk.";
     case DISK_MARKER: return L"Windows could not read or save the pending resize. Check the agent installation.";
     case DISK_BUSY: return L"A disk task is already running. Wait for it to finish, then retry.";
+    case DISK_SAVE_FAILED: return L"Could not save disk status. Check permissions and available host space before retrying.";
     default: return L"Disk check failed. Check the Windows PowerShell and Storage module installation.";
     }
 }
@@ -383,7 +387,7 @@ static const wchar_t *edit_shrink(AsbVm vm, const wchar_t *json, const wchar_t *
     if (hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL) && minimum) {
         swprintf_s(error, count, L"Windows reports a minimum safe VHDX capacity of %llu GB. The disk was not reduced.",
                    (minimum + ((1ULL << 30) - 1)) >> 30);
-    } else if (hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA)) {
+    } else if (hr == ASB_E_DISK_READBACK) {
         return L"Capacity verification failed. Check the VHDX before starting the VM.";
     } else {
         swprintf_s(error, count, L"Cannot confirm or apply a safe VHDX size (Windows error 0x%08lX).", (DWORD)hr);
@@ -442,7 +446,9 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_int(jb, L"shrinkTarget", (int)v->shrink_target);
     jb_bool(jb, L"shrinkReady", phase == SHRINK_READY && v->shrink_clean);
     jb_bool(jb, L"shrinkQueued", phase == SHRINK_QUEUED || phase == SHRINK_CANCEL);
-    jb_bool(jb, L"shrinkBusy", phase == SHRINK_WORKING || phase == SHRINK_VERIFY);
+    jb_bool(jb, L"diskWorkPending", asb_vm_disk_work_pending(asb_vm_get(i)));
+    jb_bool(jb, L"shrinkBusy", phase == SHRINK_WORKING || phase == SHRINK_VERIFY ||
+            phase == SHRINK_UNKNOWN || phase == SHRINK_VERIFY_FAILED);
     jb_bool(jb, L"shrinkWorking", phase == SHRINK_WORKING);
     jb_bool(jb, L"shrinkCancel", phase == SHRINK_CANCEL);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
@@ -1671,7 +1677,9 @@ static void handle_webview2_message(const wchar_t *json)
         wchar_t sname[128] = {0};
         if (json_vm_index(json, &vi)) {
             json_get_string(json, L"name", sname, 128);
-            asb_snap_take(asb_vm_get(vi), sname);
+            HRESULT hr = asb_snap_take(asb_vm_get(vi), sname);
+            if (hr == HRESULT_FROM_WIN32(ERROR_BUSY))
+                ui_show_alert(L"Complete or cancel the pending disk resize before creating a snapshot.");
             send_vm_list();
         }
     } else if (wcscmp(action, L"snapDelete") == 0) {

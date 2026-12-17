@@ -1656,7 +1656,12 @@ HRESULT hcs_start_vm(VmInstance *instance)
     hr = pfnStart(instance->handle, op, NULL);
     hr = hcs_exec_and_wait(hr, op);
 
+    /* Timeout leaves the actual boot outcome unknown. A failure before
+       boot, including network/create failure, leaves prior proof intact. */
+    if (SUCCEEDED(hr) || hr == HCS_E_OPERATION_TIMEOUT)
+        InterlockedExchange(&instance->shrink_clean, FALSE);
     if (SUCCEEDED(hr)) {
+        instance->disk_shutdown_reserved = FALSE;
         instance->running = TRUE;
 
         /* Cache RuntimeId for AF_HYPERV agent connections */

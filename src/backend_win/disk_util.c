@@ -374,7 +374,10 @@ HRESULT vhdx_shrink(const wchar_t *path, DWORD original_gb, DWORD target_gb,
     rc = ResizeVirtualDisk(disk, RESIZE_VIRTUAL_DISK_FLAG_NONE, &resize, NULL);
     if (!rc) {
         rc = vhdx_query_virtual_size(disk, &current);
-        if (rc || current != target) rc = ERROR_INVALID_DATA;
+        if (rc || current != target) {
+            CloseHandle(disk);
+            return ASB_E_DISK_READBACK;
+        }
     }
 done:
     CloseHandle(disk);

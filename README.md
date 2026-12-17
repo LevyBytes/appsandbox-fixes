@@ -13,7 +13,9 @@ Use a matching Windows host and updated Windows guest agent. Back up the VM firs
 3. When the partition is verified, shut Windows down normally. In **Edit**, confirm **Shrink Virtual Disk** for the prepared size. The host checks the disk identity, original capacity, attachment state and minimum safe size before reducing the VHDX. The HDD column continues to show actual capacity throughout.
 4. Start Windows again to verify the new disk capacity, partition size and filesystem health. The system volume is slightly smaller than the virtual disk.
 
-**Cancel shrink** removes a queued request. If Windows has already prepared its partition, **Restore partition** schedules expansion on the next boot. The updated guest remembers a pending reduction across restarts. If the host session was lost, start the VM to detect the hold, shut it down and prepare the same size again or restore the partition. Keep the updated agent installed until verification finishes. An older agent can expand the partition on startup.
+**Cancel shrink** removes a queued request. Canceling a second request keeps the earlier prepared partition. **Restore partition** schedules expansion on the next boot.
+
+Once the host dispatches preparation, disk growth and snapshot creation remain blocked across restarts until the pending work is resolved. If interrupted before reducing the VHDX, start the VM to check the partition, shut it down and prepare the same size again or restore the partition. After reduction, start Windows to retry verification if the result was lost. Keep the updated agent installed until verification finishes. An older agent can expand the partition on startup.
 
 Shrinking changes the maximum capacity. Compaction reclaims host storage separately. Neither the app nor the guest removes system files or forces NTFS metadata relocation to bypass a Windows limit.
 

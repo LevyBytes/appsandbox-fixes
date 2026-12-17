@@ -30,6 +30,9 @@ HRESULT vhdx_get_virtual_size(const wchar_t *path, ULONGLONG *size_bytes);
 /* Shrinking is rejected. Pass the child path, never the shared template path. */
 HRESULT vhdx_grow(const wchar_t *path, ULONGLONG size_gb);
 
+/* ResizeVirtualDisk succeeded, but its capacity could not be confirmed. */
+#define ASB_E_DISK_READBACK MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x548)
+
 /* The saved id binds rechecks to the originally selected VHDX.
    A zero target only inspects the disk. */
 HRESULT vhdx_shrink(const wchar_t *path, DWORD original_gb, DWORD target_gb,

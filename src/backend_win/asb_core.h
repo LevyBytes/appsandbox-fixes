@@ -227,6 +227,7 @@ ASB_API DWORD   asb_vm_ssh_port(AsbVm vm);
 ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name);
 ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb);
 ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb);
+ASB_API BOOL asb_vm_disk_work_pending(AsbVm vm);
 typedef enum { ASB_DISK_PREPARE, ASB_DISK_FINISH, ASB_DISK_CANCEL } AsbDiskStep;
 ASB_API HRESULT asb_vm_shrink_disk(AsbVm vm, AsbDiskStep step, DWORD expected_gb,
                                    DWORD target_gb, ULONGLONG *minimum);

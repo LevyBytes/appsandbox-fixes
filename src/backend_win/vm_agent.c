@@ -361,25 +361,63 @@ static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
     return TRUE;
 }
 
-/* A fresh capability on this connection is mandatory. Neither a legacy
-   disk_resize flag nor a reconnect authorizes another partition edit. */
+/* Reserve before hcs_stop_vm queues a command. Keep the flag across a
+   transport reconnect. No disk, network or HCS I/O under the command lock. */
+BOOL vm_agent_reserve_shutdown(VmInstance *vm)
+{
+    AcquireSRWLockExclusive(&g_command_lock);
+    BOOL ok = vm->shrink_phase != SHRINK_WORKING && !vm->disk_shutdown_reserved;
+    if (ok) vm->disk_shutdown_reserved = TRUE;
+    ReleaseSRWLockExclusive(&g_command_lock);
+    return ok;
+}
+
+void vm_agent_release_shutdown(VmInstance *vm)
+{
+    AcquireSRWLockExclusive(&g_command_lock);
+    vm->disk_shutdown_reserved = FALSE;
+    ReleaseSRWLockExclusive(&g_command_lock);
+}
+
+/* A reconnect can collect a cached result, never repeat a partition edit.
+   Verification alone is safe to repeat after a guest process restart. */
 static void send_disk_plan(AgentConn *conn, VmInstance *vm, SOCKET s)
 {
     char line[80];
     DWORD original = 0, target = 0;
     if (conn->disk_capable) return;
     conn->disk_capable = TRUE;
+    AcquireSRWLockExclusive(&g_command_lock);
     LONG phase = vm->shrink_phase;
+    if (vm->disk_shutdown_reserved || vm->shutdown_requested || conn->stop) {
+        ReleaseSRWLockExclusive(&g_command_lock);
+        return;
+    }
     if (phase == SHRINK_QUEUED || phase == SHRINK_CANCEL) {
         original = vm->shrink_original;
-        target = phase == SHRINK_CANCEL ? 1 : vm->shrink_target;
-        if (vm->shutdown_requested || original != vm->hdd_gb) {
-            vm->shrink_result = DISK_CHANGED;
-            vm->shrink_phase = SHRINK_FAILED;
+        target = phase == SHRINK_CANCEL ? DISK_RESTORE_PLAN : vm->shrink_target;
+    } else if (phase == SHRINK_VERIFY || phase == SHRINK_VERIFY_FAILED ||
+               (vm->shrink_hold && vm->shrink_hold == vm->hdd_gb)) {
+        original = vm->hdd_gb;
+        target = DISK_VERIFY_PLAN;
+    }
+    if (target) {
+        vm->shrink_plan = target;
+        InterlockedExchange(&vm->shrink_phase, SHRINK_WORKING);
+    }
+    ReleaseSRWLockExclusive(&g_command_lock);
+    if (target) {
+        /* Write the exclusion before the guest can change the partition.
+           A crash after this point may require a check, never blind growth. */
+        DWORD previous = vm->shrink_hold;
+        vm->shrink_hold = vm->shrink_target;
+        if (original != vm->hdd_gb || !vm_save_state_json(vm)) {
+            vm->shrink_hold = previous;
+            vm->shrink_result = original != vm->hdd_gb ? DISK_CHANGED : DISK_SAVE_FAILED;
+            vm->shrink_phase = target == DISK_VERIFY_PLAN ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
             notify_agent_status(vm);
             return;
         }
-        InterlockedExchange(&vm->shrink_phase, SHRINK_WORKING);
         notify_agent_status(vm);
     }
     sprintf_s(line, sizeof(line), "disk_plan:%lu:%lu", original, target);
@@ -390,33 +428,40 @@ static void receive_disk_result(VmInstance *vm, DWORD result)
 {
     LONG phase = vm->shrink_phase;
     DWORD code = result / DISK_RESULT_BASE, gb = result % DISK_RESULT_BASE;
-    LONG next = SHRINK_FAILED;
-    if (!result && phase == SHRINK_IDLE) return;
+    DWORD plan = phase == SHRINK_WORKING ? vm->shrink_plan : 0;
+    BOOL verify = plan == DISK_VERIFY_PLAN || phase == SHRINK_VERIFY ||
+                  phase == SHRINK_VERIFY_FAILED;
+    LONG next = verify ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
+    DWORD previous = vm->shrink_hold;
+    if (!result && phase == SHRINK_IDLE && !previous) return;
     if (code == DISK_PREPARED && gb == vm->shrink_target &&
-        (phase == SHRINK_WORKING || phase == SHRINK_READY) && gb >= DISK_MIN_GIB &&
-        gb < vm->hdd_gb) {
+        (plan == gb || phase == SHRINK_READY) && gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
         next = SHRINK_READY;
     } else if (code == DISK_VERIFIED && gb == vm->hdd_gb &&
-               (phase != SHRINK_VERIFY || gb == vm->shrink_target)) {
+               (!plan || plan == DISK_VERIFY_PLAN) && (!vm->shrink_target || gb == vm->shrink_target)) {
         next = SHRINK_VERIFIED;
         vm->shrink_target = 0;
-    } else if (code == DISK_CANCELED && !gb && phase == SHRINK_WORKING) {
+    } else if (code == DISK_CANCELED && !gb && plan == DISK_RESTORE_PLAN) {
         next = SHRINK_IDLE;
         vm->shrink_target = 0;
-    } else if ((code == DISK_HELD || code == DISK_PREPARED) &&
+    } else if (!verify && (code == DISK_HELD || (!plan && code == DISK_PREPARED)) &&
                gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
-        /* Host restarted or verification was interrupted. Require new
-           preparation against the currently selected disk before commit. */
         vm->shrink_target = gb;
         next = SHRINK_HELD;
-    } else if (result == 0 && phase != SHRINK_VERIFY && phase != SHRINK_WORKING) {
+    } else if (!result && !verify && !plan) {
         next = SHRINK_IDLE;
         vm->shrink_target = 0;
-    } else if (code >= DISK_LIMIT && code <= DISK_USN && gb && gb <= DISK_MAX_GIB) {
-        /* The minimum check precedes all guest writes. */
+    } else if (plan >= DISK_MIN_GIB && code >= DISK_LIMIT && code <= DISK_USN &&
+               gb && gb <= DISK_MAX_GIB) {
         vm->shrink_target = 0;
     } else if (result != DISK_SCAN_FAILED && !(result >= DISK_LAYOUT && result <= DISK_SCRIPT)) {
         result = DISK_SCRIPT;
+    }
+    vm->shrink_hold = vm->shrink_target;
+    if (previous != vm->shrink_hold && !vm_save_state_json(vm)) {
+        if (previous) vm->shrink_target = vm->shrink_hold = previous;
+        result = DISK_SAVE_FAILED;
+        next = verify ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
     }
     vm->shrink_result = (LONG)result;
     InterlockedExchange(&vm->shrink_phase, next);
@@ -830,7 +875,9 @@ void vm_agent_stop(VmInstance *instance)
     }
 
     instance->agent_online = FALSE;
-    InterlockedCompareExchange(&instance->shrink_phase, SHRINK_INTERRUPTED, SHRINK_WORKING);
+    InterlockedCompareExchange(&instance->shrink_phase,
+        instance->shrink_plan == DISK_VERIFY_PLAN ? SHRINK_VERIFY_FAILED : SHRINK_INTERRUPTED,
+        SHRINK_WORKING);
     if (!instance->shrink_clean)
         InterlockedCompareExchange(&instance->shrink_phase, SHRINK_HELD, SHRINK_READY);
     instance->idd_ready = FALSE;

@@ -1,6 +1,12 @@
 # Run without elevation. Storage calls and the guest registry are simulated.
 $ErrorActionPreference='Stop'
 $program=Join-Path $PSScriptRoot 'disk-resize.ps1'
+# Match start_disk_task's RCDATA and quoted command-line constraints.
+$bytes=[IO.File]::ReadAllBytes($program)
+if(!$bytes.Length -or $bytes.Length -gt 10000 -or $bytes -contains 0 -or $bytes -contains 34){
+    throw 'Guest resource is empty, too long or contains a NUL or double quote'
+}
+[void][Text.UTF8Encoding]::new($false,$true).GetString($bytes)
 $tokens=$null
 $errors=$null
 [void][Management.Automation.Language.Parser]::ParseFile($program,[ref]$tokens,[ref]$errors)
@@ -90,6 +96,17 @@ if(!$mock.store.Count){throw 'Unsuccessful scan released hold'}
 $mock.scanFailure=$false
 Test-DiskResult 0 0 2600256
 if($mock.store.Count){throw 'Verified hold still exists'}
+Test-DiskResult 256 2 2600256
+$mock.scanFailure=$true
+Test-DiskResult 256 2 29
+$mock.scanFailure=$false
+Test-DiskResult 128 2 16
+$mock.store.Pending='448:256'
+$mock.minimum=80GB
+Test-DiskResult 256 128 2400128
+if($mock.store.Pending -ne '256:128' -or $mock.partSize -ne (128GB-330MB)){throw 'Lost next preparation'}
+$mock.capacity=128GB
+Test-DiskResult 128 2 2600128
 $mock.capacity=512GB
 Test-DiskResult 0 0 0
 if($mock.partSize -lt 511GB){throw 'Normal growth broken'}

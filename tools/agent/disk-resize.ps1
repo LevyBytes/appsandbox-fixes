@@ -1,6 +1,6 @@
 $ErrorActionPreference='Stop'
 # The agent supplies only validated integers. Target 0 reconciles startup,
-# 1 cancels a pending reduction, and 64..65535 prepares that capacity.
+# 1 restores, 2 repeats final verification, and 64..65535 prepares.
 # Exit codes are decoded by the host using src/core/disk_shrink.h.
 $lock=[Threading.Mutex]::new($false,'Global\AppSandboxVolumeMaintenance')
 try { if(!$lock.WaitOne(0)){exit 18} } catch [Threading.AbandonedMutexException] {}
@@ -52,20 +52,31 @@ try {
     . Read-Layout
     $before=$d.Size
     $start=$p.Offset
+    # Recheck even if a previous service removed Pending and then exited
+    # before the host received its verification result.
+    if($target -eq 2 -and !$hold){
+        if($before -ne ($original*1GB)){exit 16}
+        if($p.Size+$start -gt $before -or $p.Size+$start -lt ($before-2MB)){exit 15}
+        Confirm-Filesystem
+        exit (2600000+$original)
+    }
     if($hold){
         $old,$goal=$hold.Split(':')
         $old=[int]$old
         $goal=[int]$goal
         if($goal -lt 64 -or $old -le $goal -or $old -gt 65536){exit 17}
         if($before -eq ($goal*1GB)){
+            if($target -eq 2 -and $original -ne $goal){exit 16}
             if($p.Size+$start -gt $before -or $p.Size+$start -lt ($before-2MB)){exit 15}
             Confirm-Filesystem
             $err=17
             Remove-ItemProperty -LiteralPath $reg -Name Pending
-            exit (2600000+$goal)
+            if($target -le 2){exit (2600000+$goal)}
+            $hold=$null
+        } else {
+            if($before -ne ($old*1GB) -or $target -eq 2){exit 16}
+            if(!$target){exit (2500000+$goal)}
         }
-        if($before -ne ($old*1GB)){exit 16}
-        if(!$target){exit (2500000+$goal)}
     }
     if($before -ne ($original*1GB)){exit 16}
     $err=13

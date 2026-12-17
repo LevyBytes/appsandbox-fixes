@@ -447,8 +447,12 @@ static DWORD run_quiet(wchar_t *cmd)
     return result;
 }
 
-/* Owned by the single connection listener. Keep the process across reconnects.
-   Never wait on storage in the heartbeat loop or repeat a shrink on reconnect. */
+/* The service timer may start reconciliation only outside handle_client.
+   During a connection the listener owns the task and drains input first. */
+static SRWLOCK disk_lock = SRWLOCK_INIT;
+static BOOL disk_connected;
+static ULONGLONG disk_deadline;
+static DWORD queued_original, queued_target;
 static HANDLE disk_process;
 static BOOL disk_started;
 static DWORD disk_result;
@@ -481,6 +485,24 @@ static void start_disk_task(DWORD original, DWORD target)
     if (err) agent_log("Cannot start disk check (%lu).", err);
 }
 
+static void disk_fallback(void)
+{
+    if (!disk_started && GetTickCount64() >= disk_deadline) start_disk_task(0, 0);
+}
+
+static BOOL request_disk_task(DWORD original, DWORD target)
+{
+    if (!disk_started) start_disk_task(original, target);
+    if (!target) return TRUE; /* collect the existing task on reconnect */
+    if (disk_target) return target == disk_target && original == disk_original;
+    if (queued_target) return target == queued_target && original == queued_original;
+    /* A legacy growth check may already be in flight. Re-run all layout
+       checks for this plan once that process exits, even if it failed. */
+    queued_original = original;
+    queued_target = target;
+    return TRUE;
+}
+
 static BOOL poll_disk_task(AsbConn *client)
 {
     if (!disk_started) return FALSE;
@@ -490,6 +512,11 @@ static BOOL poll_disk_task(AsbConn *client)
         CloseHandle(disk_process);
         disk_process = NULL;
         agent_log("System disk result %lu.", disk_result);
+    }
+    if (queued_target) {
+        start_disk_task(queued_original, queued_target);
+        queued_target = 0;
+        return FALSE;
     }
     char line[80];
     sprintf_s(line, sizeof(line), "disk_result:%lu", disk_result);
@@ -2096,7 +2123,6 @@ static void handle_client(AsbConn *client)
 
     agent_log("Client connected.");
     BOOL report_disk = FALSE;
-    DWORD connected = GetTickCount();
     g_client_sock = client;
 
     /* Set timeouts so recv/send don't block forever if host disconnects (no-op on ivshmem) */
@@ -2146,7 +2172,7 @@ static void handle_client(AsbConn *client)
         now = GetTickCount();
         /* Older hosts do not send a plan. Preserve their expansion behavior,
            but still honor any durable hold written by this guest. */
-        if (!disk_started && now - connected >= 15000) start_disk_task(0, 0);
+        if (!ret) disk_fallback();
         if (report_disk && poll_disk_task(client)) report_disk = FALSE;
         /* Send heartbeat if interval elapsed */
         if (now - last_heartbeat >= heartbeat_interval) {
@@ -2209,11 +2235,10 @@ static void handle_client(AsbConn *client)
             if (strspn(cmd + 10, "0123456789:") != strlen(cmd + 10) ||
                 sscanf_s(cmd + 10, "%5lu:%5lu%c", &original, &target, &extra, 1u) != 2 ||
                 original > DISK_MAX_GIB ||
-                (target > 1 && (target < DISK_MIN_GIB || target >= original))) {
+                (target > DISK_VERIFY_PLAN && (target < DISK_MIN_GIB || target >= original))) {
                 send_line(client, "disk_result:16");
             } else {
-                if (!disk_started) start_disk_task(original, target);
-                if (target && (target != disk_target || original != disk_original))
+                if (!request_disk_task(original, target))
                     send_line(client, "disk_result:18");
                 else report_disk = TRUE;
             }
@@ -2433,7 +2458,16 @@ static DWORD WINAPI listener_thread(LPVOID param)
         /* Accept loop — one client at a time */
         while (WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0) {
             AsbConn *client = asb_accept(l, 1000);   /* 1s timeout so we re-check g_stop_event */
-            if (client) handle_client(client);
+            if (client) {
+                AcquireSRWLockExclusive(&disk_lock);
+                disk_connected = TRUE;
+                ReleaseSRWLockExclusive(&disk_lock);
+                handle_client(client);
+                AcquireSRWLockExclusive(&disk_lock);
+                disk_connected = FALSE;
+                if (WaitForSingleObject(g_stop_event, 0) == WAIT_TIMEOUT) disk_fallback();
+                ReleaseSRWLockExclusive(&disk_lock);
+            }
         }
         asb_close_listener(l);
     }
@@ -2910,6 +2944,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     disable_hyperv_adapter();
 
     /* Start listener on a worker thread */
+    disk_deadline = GetTickCount64() + 15000;
     asb_transport_init();
     thread = CreateThread(NULL, 0, listener_thread, NULL, 0, NULL);
     if (DuplicateHandle(GetCurrentProcess(),g_stop_event,GetCurrentProcess(),&file_stop,0,FALSE,DUPLICATE_SAME_ACCESS)) {
@@ -2938,6 +2973,13 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     ensure_display_monitor();
 
     /* Wait until stop is signaled */
+    ULONGLONG now = GetTickCount64();
+    DWORD delay = now < disk_deadline ? (DWORD)(disk_deadline - now) : 0;
+    if (WaitForSingleObject(g_stop_event, delay) == WAIT_TIMEOUT) {
+        AcquireSRWLockExclusive(&disk_lock);
+        if (!disk_connected && !disk_started) start_disk_task(0, 0);
+        ReleaseSRWLockExclusive(&disk_lock);
+    }
     WaitForSingleObject(g_stop_event, INFINITE);
 
     stop_display_monitor();
@@ -3113,6 +3155,7 @@ int main(int argc, char *argv[])
             InitializeCriticalSection(&g_send_cs);
             InitializeCriticalSection(&g_clip_proc_cs);
             g_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+            disk_deadline = GetTickCount64() + 15000;
             listener_thread(NULL);
             CloseHandle(g_stop_event);
             DeleteCriticalSection(&g_clip_proc_cs);
