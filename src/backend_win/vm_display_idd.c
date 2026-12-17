@@ -5429,19 +5429,21 @@ HRESULT vm_display_idd_save_size(VmDisplayIdd *display, VmInstance *vm, int slot
 
 BOOL vm_display_idd_is_active(VmDisplayIdd *display)
 {
-    return display && display->open && !display->stop;
+    if (!display) return FALSE;
+    AcquireSRWLockShared(&display->request_lock);
+    BOOL active = display->open && !display->stop && !display->request_closed;
+    ReleaseSRWLockShared(&display->request_lock);
+    return active;
 }
 
 BOOL vm_display_idd_is_open(VmDisplayIdd *display)
 {
-    if (!display) return FALSE;
-    return display->open && display->hwnd && IsWindow(display->hwnd);
+    return vm_display_idd_is_active(display) && display->hwnd && IsWindow(display->hwnd);
 }
 
 void vm_display_idd_focus(VmDisplayIdd *display)
 {
-    if (!display || !display->open ||
-        !display->hwnd || !IsWindow(display->hwnd))
+    if (!vm_display_idd_is_open(display))
         return;
     /* Marshal to the window thread; that thread owns the window and runs
        the activation (restore-if-minimized + foreground) in WM_IDD_FOCUS. */

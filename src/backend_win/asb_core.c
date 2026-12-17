@@ -756,7 +756,7 @@ done:
     return error;
 }
 
-static BOOL finish_config_file(FILE *f, const wchar_t *temporary, const wchar_t *path, DWORD *grant_error)
+static BOOL prepare_config_file(FILE *f, const wchar_t *temporary, DWORD *grant_error)
 {
     BOOL ok = !ferror(f) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
     if (fclose(f) != 0) ok = FALSE;
@@ -767,10 +767,8 @@ static BOOL finish_config_file(FILE *f, const wchar_t *temporary, const wchar_t 
             ok=FALSE;
         }
     }
-    if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return TRUE;
-    DeleteFileW(temporary);
-    return FALSE;
+    if (!ok) DeleteFileW(temporary);
+    return ok;
 }
 
 /* A rollback host rewrites vms.cfg without DisplaySize keys. Keep only
@@ -780,6 +778,14 @@ static BOOL layout_path(wchar_t path[MAX_PATH])
     get_config_path(path, MAX_PATH);
     return wcslen(path) + ARRAYSIZE(L".displays") <= MAX_PATH &&
            !wcscat_s(path, MAX_PATH, L".displays");
+}
+
+/* An explicit primary also represents a layout with no extra displays.
+   A rollback host strips every DisplaySize key, including this one. */
+static UINT saved_display_size(const VmInstance *vm, int slot)
+{
+    UINT size = vm->display_sizes[slot];
+    return slot || size ? size : (UINT)MAKELONG(1920, 1080);
 }
 
 static BOOL save_layout_copy(void)
@@ -802,12 +808,15 @@ static BOOL save_layout_copy(void)
         wchar_t id[ASB_VM_ID_TEXT_SIZE];
         asb_vm_id_format_w(vm->unique_id, id);
         for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot) {
-            UINT size = vm->display_sizes[slot];
+            UINT size = saved_display_size(vm, slot);
             if (size) fwprintf(f, L"%ls %d %ux%u\n", id, slot + 1, LOWORD(size), HIWORD(size));
         }
     }
     DWORD error = 0;
-    return finish_config_file(f, temporary, path, &error);
+    if (!prepare_config_file(f, temporary, &error)) return FALSE;
+    if (MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return TRUE;
+    DeleteFileW(temporary);
+    return FALSE;
 }
 
 static void restore_layout_copy(void)
@@ -815,6 +824,8 @@ static void restore_layout_copy(void)
     wchar_t path[MAX_PATH], line[128], id[ASB_VM_ID_TEXT_SIZE];
     FILE *f = NULL;
     if (!layout_path(path) || _wfopen_s(&f, path, L"r,ccs=UTF-8")) return;
+    /* Any valid size is authoritative, including older records that
+       contain only extras and implicitly use the default primary. */
     BOOL missing[ASB_MAX_VMS] = {0};
     for (int i = 0; i < g_vm_count; ++i) {
         missing[i] = !VM_AT(i).is_template;
@@ -835,8 +846,33 @@ static void restore_layout_copy(void)
     fclose(f);
 }
 
+/* Publish the rollback layout before replacing vms.cfg. Keep the previous
+   copy for an ordinary failure of the second rename. The two renames are
+   separate: after interruption an intact marked vms.cfg still wins. */
+static BOOL publish_vm_list(const wchar_t *directory, const wchar_t *temporary, const wchar_t *path)
+{
+    wchar_t layout[MAX_PATH], previous[MAX_PATH];
+    if (!layout_path(layout) || !GetTempFileNameW(directory, L"old", 0, previous)) return FALSE;
+    BOOL existed = CopyFileW(layout, previous, FALSE);
+    if (!existed && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        DeleteFileW(previous);
+        return FALSE;
+    }
+    BOOL ok = FALSE;
+    if (save_layout_copy()) {
+        ok = MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!ok && !(existed ? MoveFileExW(previous, layout, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                             : DeleteFileW(layout))) {
+            asb_alert(L"Could not restore the previous display backup. Check the layout before rolling back.");
+            return FALSE;
+        }
+    }
+    DeleteFileW(previous);
+    return ok;
+}
+
 /* Writes vms.cfg from the records in memory. Called only by save_vm_list,
-   under g_save_lock. *grant_error is set when the file's access could not
+   under g_config_lock. *grant_error is set when the file's access could not
    be granted. */
 static BOOL write_vm_list(DWORD *grant_error)
 {
@@ -926,7 +962,7 @@ static BOOL write_vm_list(DWORD *grant_error)
         if (VM_AT(i).guest_isolation_off)
             fwprintf(f, L"GuestStateIsolation=0\n");
         for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot) {
-            UINT size = VM_AT(i).display_sizes[slot];
+            UINT size = saved_display_size(&VM_AT(i), slot);
             if (size) fwprintf(f, L"DisplaySize%d=%ux%u\n", slot + 1, LOWORD(size), HIWORD(size));
         }
         if (VM_AT(i).legacy_disk_resize_supported)
@@ -934,7 +970,10 @@ static BOOL write_vm_list(DWORD *grant_error)
         fwprintf(f, L"\n");
     }
 
-    return finish_config_file(f, temporary, path, grant_error);
+    if (!prepare_config_file(f, temporary, grant_error)) return FALSE;
+    if (publish_vm_list(directory, temporary, path)) return TRUE;
+    DeleteFileW(temporary);
+    return FALSE;
 }
 
 /* The configuration lock. save_vm_list holds it while it reads the records,
@@ -976,10 +1015,7 @@ static BOOL save_vm_list(void)
     asb_events_changed();
     config_lock();
     ok = write_vm_list(&grant_error);
-    BOOL copied = ok && save_layout_copy();
     config_unlock();
-    if (ok && !copied)
-        asb_alert(L"The VM settings were saved, but the display backup failed. Back up vms.cfg before rolling back.");
     if (grant_error)
         asb_log(L"Cannot grant the current user write access to VM configuration (%lu).", grant_error);
     if (!ok) asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
@@ -4195,9 +4231,9 @@ ASB_API UINT asb_vm_display_size(AsbVm vm, int index)
     VmInstance *inst = vm_inst(vm);
     if (!inst || index < 0 || index >= asb_vm_display_max(vm)) return 0;
     config_lock();
-    UINT size = inst->display_sizes[index];
+    UINT size = saved_display_size(inst, index);
     config_unlock();
-    return index || size ? size : (UINT)MAKELONG(1920, 1080);
+    return size;
 }
 
 ASB_API int asb_vm_display_count(AsbVm vm)

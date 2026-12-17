@@ -242,10 +242,13 @@ static void start_primary_display(AgentConn *conn, VmInstance *vm)
 {
     AsbHeadlessTarget target = {0};
     if (conn->stop || !vm->running || vm->shutdown_requested || !vm->idd_ready ||
-        vm->primary_ready || conn->boot_attempts >= 10 || GetTickCount64() < conn->boot_due ||
+        vm->primary_ready || GetTickCount64() < conn->boot_due ||
         _wcsicmp(vm->os_type, L"Windows")) return;
-    ++conn->boot_attempts;
-    conn->boot_due = GetTickCount64() + min(conn->boot_attempts * 1000u, 5000u);
+    /* After the startup burst, keep checking at a low rate. A recovered
+       listener need not produce a new agent or driver status message. */
+    if (conn->boot_attempts < 10) ++conn->boot_attempts;
+    conn->boot_due = GetTickCount64() + (conn->boot_attempts == 10 ? 30000u :
+                                         min(conn->boot_attempts * 1000u, 5000u));
     if (!get_vm_runtime_id(vm, &target.runtime)) return;
     wcscpy_s(target.os_type, ARRAYSIZE(target.os_type), vm->os_type);
     SOCKET fd = asb_channel_connect(&target, ASB_CH_DISPLAY_CONTROL, 500);
