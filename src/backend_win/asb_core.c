@@ -756,6 +756,85 @@ done:
     return error;
 }
 
+static BOOL finish_config_file(FILE *f, const wchar_t *temporary, const wchar_t *path, DWORD *grant_error)
+{
+    BOOL ok = !ferror(f) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
+    if (fclose(f) != 0) ok = FALSE;
+    if (ok) {
+        DWORD error=config_allow_user_write(temporary);
+        if (error) {
+            *grant_error=error;
+            ok=FALSE;
+        }
+    }
+    if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return TRUE;
+    DeleteFileW(temporary);
+    return FALSE;
+}
+
+/* A rollback host rewrites vms.cfg without DisplaySize keys. Keep only
+   the connector settings in a sibling file, keyed by persistent VM ID. */
+static BOOL layout_path(wchar_t path[MAX_PATH])
+{
+    get_config_path(path, MAX_PATH);
+    return wcslen(path) + ARRAYSIZE(L".displays") <= MAX_PATH &&
+           !wcscat_s(path, MAX_PATH, L".displays");
+}
+
+static BOOL save_layout_copy(void)
+{
+    wchar_t path[MAX_PATH], directory[MAX_PATH], temporary[MAX_PATH];
+    if (!layout_path(path)) return FALSE;
+    wcscpy_s(directory, MAX_PATH, path);
+    wchar_t *slash = wcsrchr(directory, L'\\');
+    if (!slash) return FALSE;
+    *slash = 0;
+    if (!GetTempFileNameW(directory, L"asd", 0, temporary)) return FALSE;
+    FILE *f = NULL;
+    if (_wfopen_s(&f, temporary, L"w,ccs=UTF-8")) {
+        DeleteFileW(temporary);
+        return FALSE;
+    }
+    for (int i = 0; i < g_vm_count; ++i) {
+        VmInstance *vm = &VM_AT(i);
+        if (vm->building_vhdx || vm->is_template) continue;
+        wchar_t id[ASB_VM_ID_TEXT_SIZE];
+        asb_vm_id_format_w(vm->unique_id, id);
+        for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot) {
+            UINT size = vm->display_sizes[slot];
+            if (size) fwprintf(f, L"%ls %d %ux%u\n", id, slot + 1, LOWORD(size), HIWORD(size));
+        }
+    }
+    DWORD error = 0;
+    return finish_config_file(f, temporary, path, &error);
+}
+
+static void restore_layout_copy(void)
+{
+    wchar_t path[MAX_PATH], line[128], id[ASB_VM_ID_TEXT_SIZE];
+    FILE *f = NULL;
+    if (!layout_path(path) || _wfopen_s(&f, path, L"r,ccs=UTF-8")) return;
+    BOOL missing[ASB_MAX_VMS] = {0};
+    for (int i = 0; i < g_vm_count; ++i) {
+        missing[i] = !VM_AT(i).is_template;
+        for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot)
+            if (VM_AT(i).display_sizes[slot]) missing[i] = FALSE;
+    }
+    while (fgetws(line, ARRAYSIZE(line), f)) {
+        unsigned slot, width, height;
+        wchar_t tail[2];
+        if (swscanf_s(line, L"%19ls %2u %4ux%4u %1ls", id, (unsigned)ARRAYSIZE(id),
+                      &slot, &width, &height, tail, 2u) != 4 ||
+            !slot || slot > ASB_DISPLAY_MAX || !display_size_valid(width, height)) continue;
+        AsbVmId key = asb_vm_id_parse_w(id);
+        for (int i = 0; key && i < g_vm_count; ++i)
+            if (missing[i] && VM_AT(i).unique_id == key)
+                VM_AT(i).display_sizes[slot - 1] = MAKELONG(width, height);
+    }
+    fclose(f);
+}
+
 /* Writes vms.cfg from the records in memory. Called only by save_vm_list,
    under g_save_lock. *grant_error is set when the file's access could not
    be granted. */
@@ -855,19 +934,7 @@ static BOOL write_vm_list(DWORD *grant_error)
         fwprintf(f, L"\n");
     }
 
-    BOOL ok = !ferror(f) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
-    if (fclose(f) != 0) ok = FALSE;
-    if (ok) {
-        DWORD error=config_allow_user_write(temporary);
-        if (error) {
-            *grant_error=error;
-            ok=FALSE;
-        }
-    }
-    if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return TRUE;
-    DeleteFileW(temporary);
-    return FALSE;
+    return finish_config_file(f, temporary, path, grant_error);
 }
 
 /* The configuration lock. save_vm_list holds it while it reads the records,
@@ -909,7 +976,10 @@ static BOOL save_vm_list(void)
     asb_events_changed();
     config_lock();
     ok = write_vm_list(&grant_error);
+    BOOL copied = ok && save_layout_copy();
     config_unlock();
+    if (ok && !copied)
+        asb_alert(L"The VM settings were saved, but the display backup failed. Back up vms.cfg before rolling back.");
     if (grant_error)
         asb_log(L"Cannot grant the current user write access to VM configuration (%lu).", grant_error);
     if (!ok) asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
@@ -1145,6 +1215,7 @@ static void load_vm_list(void)
         return;
     }
     for (int i = 0; i < g_vm_count; ++i) VM_AT(i).unique_id = ids[i];
+    restore_layout_copy();
     AsbVmId template_ids[ASB_MAX_TEMPLATES];
     for (int i=0;i<g_template_count;++i) template_ids[i]=g_templates[i].unique_id;
     int templates_migrated=asb_vm_ids_ensure(template_ids,(size_t)g_template_count);
@@ -4152,10 +4223,36 @@ ASB_API HRESULT asb_vm_set_display_size(AsbVm vm, int index, UINT size, UINT exp
         if (!save_vm_list()) {
             inst->display_sizes[index] = previous;
             hr = E_FAIL;
+        } else {
+            ++inst->display_revision[index];
         }
     }
     config_unlock();
     if (FAILED(hr)) asb_events_changed();
+    return hr;
+}
+
+/* Snapshot the saved connector at WM_CLOSE, independent of when the
+   primary applies the refresh. A remove and re-add can reuse the same size. */
+ASB_API UINT64 asb_vm_display_stamp(AsbVm vm, UINT index)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !index || index >= ASB_DISPLAY_MAX) return 0;
+    config_lock();
+    UINT64 stamp = ((UINT64)inst->display_revision[index] << 32) | inst->display_sizes[index];
+    config_unlock();
+    return stamp;
+}
+
+ASB_API HRESULT asb_vm_close_display(AsbVm vm, UINT index, UINT64 stamp)
+{
+    config_lock();
+    UINT64 current = asb_vm_display_stamp(vm, index);
+    HRESULT hr = !(UINT)current ? S_OK : current != stamp ? E_ABORT :
+        asb_vm_set_display_size(vm, index, 0, (UINT)stamp);
+    config_unlock();
+    if (hr == E_ABORT)
+        asb_alert(L"The display changed after its window closed. The newer display settings were kept.");
     return hr;
 }
 

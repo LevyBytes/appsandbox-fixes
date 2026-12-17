@@ -23,8 +23,8 @@ BOOL vm_display_idd_set_fullscreen(VmDisplayIdd *display, BOOL enabled);
    Safe to call from any thread; the work is marshaled to the window thread. */
 void vm_display_idd_focus(VmDisplayIdd *display);
 
-/* Apply the saved connector sizes on display 1's window thread. */
-BOOL vm_display_idd_refresh_layout(VmDisplayIdd *display);
+/* S_FALSE means saved but no open viewer can apply the change. */
+HRESULT vm_display_idd_save_size(VmDisplayIdd *display, VmInstance *vm, int slot, UINT size, UINT expected);
 
 /* "ok" when display 1's guest driver answers on the display control channel,
    "unsupported" when the display is up but the driver never answers there,

@@ -44,6 +44,7 @@ typedef struct {
     BOOL move_failed;       /* a compound click may still retry before its barrier */
     BOOL moved_relative;    /* relative movement came after the last placed position */
     UINT buttons;           /* buttons this connection pressed and has not released */
+    UINT pending_focus; /* one plus connector, until inherited releases complete */
     UINT rejected_ups;      /* of those, buttons whose release SendInput refused: tried again
                                before new pointer input and at each barrier */
 } DisplayMap;
@@ -643,6 +644,11 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 continue;
             }
         }
+        if (pkt.type == INPUT_MOUSE_MOVE && displays.pending_focus) {
+            if (displays.pending_focus == (pkt.param3 >> INPUT_MOUSE_DISPLAY_SHIFT) + 1)
+                focus_display(&displays, displays.pending_focus - 1);
+            displays.pending_focus = 0;
+        }
         if (pkt.type == INPUT_MOUSE_CAPABILITIES) {
             supports_withheld = (pkt.param1 & INPUT_MOUSE_REPLY_WITHHELD) != 0;
             supports_unreleased = (pkt.param1 & INPUT_MOUSE_REPLY_UNRELEASED) != 0;
@@ -665,6 +671,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 (INPUT_MOUSE_QUERY_ROUTER | INPUT_MOUSE_QUERY_HANDOFF)) {
                 displays.pointer_unplaced = FALSE;
                 displays.target = 0;
+                displays.pending_focus = 0;
                 displays.moved_relative = FALSE;
                 ZeroMemory(&displays.last_move, sizeof(displays.last_move));
             } else if ((pkt.param2 & INPUT_MOUSE_QUERY_ROUTER) &&
@@ -690,8 +697,13 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
             mouse_version = reply.param1;
         } else if (pkt.type == INPUT_MOUSE_FOCUS) {
             if (mouse_version >= INPUT_MOUSE_DISPLAY_VERSION && !pkt.param2 && !pkt.param3 &&
-                pkt.param1 < ASB_DISPLAY_MAX && !*pending_buttons && !displays.rejected_ups)
-                focus_display(&displays, pkt.param1);
+                pkt.param1 < ASB_DISPLAY_MAX) {
+                displays.pending_focus = pkt.param1 + 1;
+                if (!*pending_buttons && !displays.rejected_ups) {
+                    focus_display(&displays, pkt.param1);
+                    displays.pending_focus = 0;
+                }
+            }
         } else if (pkt.type == INPUT_MOUSE_RELATIVE) {
             if (mouse_version >= INPUT_MOUSE_VERSION && pkt.param3 == 0) {
                 switch_to_input_desktop();

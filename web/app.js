@@ -1022,6 +1022,7 @@ function trapModalFocus(event, overlay) {
 }
 
 document.addEventListener('keydown', function(e) {
+    if (document.querySelector('dialog.display-editor[open]')) return;
     var confirmOverlay = document.getElementById('modal-overlay');
     if (confirmOverlay.classList.contains('active')) {
         if (e.key === 'Escape') { e.preventDefault(); modalResolve(false); }
@@ -2181,6 +2182,20 @@ function onPrereqResult(msg) {
 /* ---- Modal ---- */
 
 function showModal(title, message, confirmText, opts) {
+    // Native dialogs make the rest of the document inert. Wait until
+    // the editor closes before showing or focusing an overlay behind it.
+    var editor = document.querySelector('dialog.display-editor[open]');
+    if (editor) {
+        if (!editor.afterClose) {
+            editor.afterClose = new Promise(function(resolve) {
+                editor.addEventListener('close', resolve, {once: true});
+            });
+        }
+        editor.afterClose = editor.afterClose.then(function() {
+            return showModal(title, message, confirmText, opts);
+        });
+        return editor.afterClose;
+    }
     var previousFocus = document.activeElement;
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-message').textContent = message;

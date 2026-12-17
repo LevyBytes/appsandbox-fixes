@@ -1317,9 +1317,11 @@ static void handle_webview2_message(const wchar_t *json)
             VmInstance *inst = asb_vm_instance(vm);
             if (!inst || asb_vm_display_max(vm) <= 1 || slot < 0 || slot >= asb_vm_display_max(vm)) return;
             reconcile_displays();
-            if (FAILED(asb_vm_set_display_size(vm, slot, MAKELONG(width, height), expected))) {
+            HRESULT saved = vm_display_idd_save_size(inst->running ? g_idd_displays[idx] : NULL,
+                                                     inst, slot, MAKELONG(width, height), expected);
+            if (FAILED(saved)) {
                 ui_show_alert(L"The display changed or could not be saved. Reopen the display editor.");
-            } else if (inst->running && !vm_display_idd_refresh_layout(g_idd_displays[idx]) && width) {
+            } else if (inst->running && saved == S_FALSE && width) {
                 do_connect_vm(idx);
             }
             send_vm_list();

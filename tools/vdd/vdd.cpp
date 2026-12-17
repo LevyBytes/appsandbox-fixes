@@ -1867,19 +1867,22 @@ static void VddSendControlState(VDD_DEVICE_CONTEXT* device, UINT type, UINT inde
                                 BOOL removal = FALSE, UINT64 revision = 0);
 
 /* Answer a waiting PLUG against the mode actually attached after recovery. */
-static void VddFinishRecreation(VDD_DISPLAY* ctx, NTSTATUS status)
+static void VddFinishRecreation(VDD_DISPLAY* ctx, NTSTATUS status, UINT64 started)
 {
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->departing = FALSE;
-    BOOL reply = ctx->plugReplyPending;
     UINT64 revision = ctx->plugRevision;
-    ctx->plugReplyPending = FALSE;
     if (ctx->hMonitor) {
         const auto &mode = WdfObjectGet_MonitorContextWrapper(ctx->hMonitor)->modes[0];
         status = mode.width == ctx->plugWidth && mode.height == ctx->plugHeight ?
             STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
+    BOOL superseded = ctx->plugReplyPending && started != revision &&
+                      (!ctx->hMonitor || !NT_SUCCESS(status));
+    BOOL reply = ctx->plugReplyPending && !superseded;
+    if (reply) ctx->plugReplyPending = FALSE;
     ReleaseSRWLockExclusive(&ctx->swapLock);
+    if (superseded) WdfWorkItemEnqueue(ctx->hDisplayWork);
     if (!asb_transport_is_ivshmem())
         VddSendControlState(ctx->pDevice, reply ? DISPLAY_CONTROL_RESULT : DISPLAY_CONTROL_STATE,
                             ctx->index, status, FALSE, revision);
@@ -1943,21 +1946,25 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         return TRUE;
     }
     /* The mode of one PLUG, written together under this lock. */
+    UINT64 arrivingRevision = ctx->plugRevision;
     UINT plugWidth = ctx->plugWidth, plugHeight = ctx->plugHeight, plugRefresh = ctx->plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
     NTSTATUS status = VddCreateMonitor(ctx, plugWidth, plugHeight, FALSE, plugRefresh);
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->arriving = FALSE;
-    BOOL requested = ctx->plugReplyPending;
     UINT64 revision = ctx->plugRevision;
-    ctx->plugReplyPending = FALSE;
+    BOOL sameMode = ctx->plugWidth == plugWidth && ctx->plugHeight == plugHeight && ctx->plugRefresh == plugRefresh;
+    BOOL superseded = ctx->plugReplyPending && revision != arrivingRevision &&
+                      (!sameMode || !NT_SUCCESS(status));
+    BOOL requested = ctx->plugReplyPending && !superseded;
+    if (requested) ctx->plugReplyPending = FALSE;
     /* An UNPLUG that came during a failed arrival: no monitor is left to
        remove, so it is answered now. A successful arrival leaves it to the
        departure, which the UNPLUG's work item runs next. */
     BOOL unplugged = !NT_SUCCESS(status) && ctx->unplugReplyPending;
     if (unplugged) ctx->unplugReplyPending = FALSE;
-    BOOL sameMode = ctx->plugWidth == plugWidth && ctx->plugHeight == plugHeight && ctx->plugRefresh == plugRefresh;
     ReleaseSRWLockExclusive(&ctx->swapLock);
+    if (superseded) WdfWorkItemEnqueue(ctx->hDisplayWork);
     VddLog("Display %u: plugged in at %ux%u@%u (0x%08X)", ctx->index,
            plugWidth, plugHeight, plugRefresh, status);
     if (unplugged) {
@@ -1975,7 +1982,7 @@ static BOOL VddApplyPlug(VDD_DISPLAY* ctx)
         return TRUE;
     }
     VddSendControlState(ctx->pDevice, requested ? DISPLAY_CONTROL_RESULT : DISPLAY_CONTROL_STATE,
-                        ctx->index, sameMode ? STATUS_SUCCESS : DISPLAY_CONTROL_ADOPTED, FALSE, revision);
+                        ctx->index, STATUS_SUCCESS, FALSE, revision);
     return TRUE;
 }
 
@@ -2059,6 +2066,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
         refresh = 60;
         recreate = TRUE;
     }
+    UINT64 started = ctx->plugRevision;
     recreate |= hdr != mon->hdr || directRefresh != mon->directRefresh;
     if (recreate) {
         InterlockedExchange(&ctx->reconfiguring, 1);
@@ -2076,7 +2084,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
             ctx->hMonitor = monitor;
             InterlockedExchange(&ctx->reconfiguring, 0);
             ReleaseSRWLockExclusive(&ctx->swapLock);
-            VddFinishRecreation(ctx, status);
+            VddFinishRecreation(ctx, status, started);
             VddLog("Display: monitor departure failed 0x%08X", status);
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
             return;
@@ -2089,7 +2097,7 @@ static void VddUpdateDisplay(VDD_DISPLAY* ctx)
                 available && (!memory || directRefresh) ? previous.refresh : 60,
                 memory && hdr && previousHdr, directRefresh && previousDirectRefresh);
         }
-        VddFinishRecreation(ctx, status);
+        VddFinishRecreation(ctx, status, started);
         if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(NT_SUCCESS(status) ? 5 : 2));
     } else if (memory && modesChanged) {

@@ -22,6 +22,7 @@ A fork of [App Sandbox](https://github.com/jamesstringer90/appsandbox) by James 
 - Each display has its own agent overlay. Audio and clipboard are shared across the VM's windows.
 - Closing an extra display's window unplugs that monitor. Closing display 1 unplugs every extra display.
 - The VM stores each resolution in `vms.cfg` as `DisplaySize2=1080x1920`, for example. Older `DisplayCount` entries have no sizes, so add those extra displays again. Window positions and maximized state remain in `display_windows.json`.
+- The host also saves connector sizes by VM ID in `vms.cfg.displays`. Keep this file beside `vms.cfg` during rollback. An older host ignores the sizes. When you return to this version it restores sizes for VMs whose entries lost them.
 - Use matching builds of the host, the guest display driver (`tools/vdd`), the guest display helper and the input helper. The new driver waits for a primary resolution from the host. Older hosts cannot supply it.
 
 ### Hardware identity, protection and isolation

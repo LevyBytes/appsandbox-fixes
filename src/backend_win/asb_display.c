@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include "asb_display.h"
+#include "../core/protocol.h"
 #include "asb_core.h"
 #include "hcs_vm.h"
 #include "ui.h"
@@ -42,30 +43,10 @@ static const GUID INPUT_SERVICE_GUID =
 /* ---- Frame protocol ---- */
 
 #define FRAME_MAGIC         0x52465341  /* "ASFR" */
-#define DEFAULT_WIDTH       1920
-#define DEFAULT_HEIGHT      1080
 #define MAX_DIRTY_RECTS     64
-#define MAX_FRAME_DATA_SIZE (DEFAULT_WIDTH * DEFAULT_HEIGHT * 4)
-
-/* ---- Input protocol ---- */
-
-#define INPUT_MAGIC         0x4E495341  /* "ASIN" */
-#define INPUT_MOUSE_MOVE    0
-#define INPUT_MOUSE_BUTTON  1
-#define INPUT_MOUSE_WHEEL   2
-#define INPUT_KEY           3
-
-#define INPUT_READY_MAGIC   0x59445249  /* "IRDY" */
+#define MAX_FRAME_DATA_SIZE (DISPLAY_MAX_WIDTH * DISPLAY_MAX_HEIGHT * 4u)
 
 #pragma pack(push, 1)
-typedef struct {
-    UINT32 magic;
-    UINT32 type;
-    UINT32 param1;
-    UINT32 param2;
-    UINT32 param3;
-} InputPacket;
-
 typedef struct {
     UINT32 magic;
     UINT32 width;
@@ -95,6 +76,26 @@ typedef struct {
     UINT32 shape_data_size;
 } CursorHeader;
 #pragma pack(pop)
+
+/* Full frames have one stride per row. Dirty rectangles carry only
+   their packed pixels, in header order. Validate before publishing. */
+static BOOL frame_payload_valid(const FrameHeader *hdr, const RECT *rects, UINT32 bytes)
+{
+    if (!hdr->width || !hdr->height || hdr->width > DISPLAY_MAX_WIDTH ||
+        hdr->height > DISPLAY_MAX_HEIGHT || hdr->stride < hdr->width * 4 ||
+        hdr->dirty_rect_count > MAX_DIRTY_RECTS || !bytes || bytes > MAX_FRAME_DATA_SIZE)
+        return FALSE;
+    if (!hdr->dirty_rect_count) return (UINT64)hdr->stride * hdr->height == bytes;
+    UINT64 total = 0;
+    for (UINT32 i = 0; i < hdr->dirty_rect_count; ++i) {
+        RECT r = rects[i];
+        if (r.left >= r.right || r.top >= r.bottom) continue;
+        if (r.left < 0 || r.top < 0 || r.right > (LONG)hdr->width || r.bottom > (LONG)hdr->height)
+            return FALSE;
+        total += (UINT64)(r.right - r.left) * (r.bottom - r.top) * 4;
+    }
+    return total == bytes;
+}
 
 /* ---- Display context ---- */
 
@@ -211,8 +212,7 @@ static DWORD WINAPI display_recv_thread(LPVOID param)
 
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    recv_buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, MAX_FRAME_DATA_SIZE);
-    if (!recv_buf) return 1;
+    UINT32 capacity = 0;
 
     while (!d->stop) {
         SOCKET s;
@@ -290,11 +290,6 @@ static DWORD WINAPI display_recv_thread(LPVOID param)
                             sizeof(FrameHeader) - sizeof(UINT32)))
                 break;
 
-            if (hdr.width == 0 || hdr.height == 0 ||
-                hdr.width > 7680 || hdr.height > 4320 ||
-                hdr.stride < hdr.width * 4)
-                break;
-
             rect_count = hdr.dirty_rect_count;
             if (rect_count > MAX_DIRTY_RECTS) break;
 
@@ -306,12 +301,15 @@ static DWORD WINAPI display_recv_thread(LPVOID param)
             if (!recv_exact(s, &data_size, 4))
                 break;
 
-            if (data_size > MAX_FRAME_DATA_SIZE) break;
-
-            if (data_size > 0) {
-                if (!recv_exact(s, recv_buf, (int)data_size))
-                    break;
+            if (!frame_payload_valid(&hdr, dirty_rects, data_size)) break;
+            if (data_size > capacity) {
+                BYTE *larger = recv_buf ? (BYTE *)HeapReAlloc(GetProcessHeap(), 0, recv_buf, data_size)
+                                        : (BYTE *)HeapAlloc(GetProcessHeap(), 0, data_size);
+                if (!larger) break;
+                recv_buf = larger;
+                capacity = data_size;
             }
+            if (!recv_exact(s, recv_buf, (int)data_size)) break;
 
             /* Update CPU-side frame buffer */
             EnterCriticalSection(&d->frame_cs);

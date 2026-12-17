@@ -381,6 +381,8 @@ struct VmDisplayIdd {
     volatile LONG  ready_mask;            /* stable displays available to new windows */
     volatile LONG  reconcile_pending;     /* consumed by the window message or timer */
     volatile LONG  intent_mask;           /* displays the guest is asked to have, from its STATE */
+    UINT64         close_stamp[ASB_DISPLAY_MAX];
+    UINT_PTR       close_token[ASB_DISPLAY_MAX];
     volatile LONG  user_closed;           /* display 1: displays whose window the user closed, not yet applied */
     PVOID volatile missed_close[ASB_DISPLAY_MAX]; /* window tokens for failed close posts */
     PVOID volatile failed_open[ASB_DISPLAY_MAX];  /* display 1: tokens of extra windows that could not open, until handled */
@@ -391,7 +393,7 @@ struct VmDisplayIdd {
     volatile LONG  layout_pending;
     UINT           sizes[ASB_DISPLAY_MAX]; /* request_lock: saved connector sizes */
     SRWLOCK        request_lock;          /* protects sizes and request_closed */
-    BOOL           request_closed;        /* display 1 is closing */
+    BOOL           request_closed;        /* no more layout updates */
     BOOL           placement_hold;        /* a saved place, or display 1's window size, was taken: the first guest size does not resize */
     ULONGLONG      extra_retry_at[ASB_DISPLAY_MAX]; /* display 1: no new window for that display before this tick */
     DWORD          extra_backoff[ASB_DISPLAY_MAX];  /* display 1: the next wait after a failed open, in ms */
@@ -3785,7 +3787,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
         UINT sent[ASB_DISPLAY_MAX] = {0};
         LONG plugs_out = 0, awaiting_state = 0, refused_plugs = 0;
         ULONGLONG sent_at = 0, hello_at;
-        BOOL ok, answered = FALSE, primary_ready = FALSE;
+        BOOL ok, answered = FALSE, primary_ready = FALSE, primary_in_flight = FALSE;
         LONG helper = 0;
         BOOL older = FALSE;  /* a helper is connected that cannot place the pointer by display */
         GUID svc;
@@ -3829,6 +3831,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 for (UINT i = 0; i < ASB_DISPLAY_MAX; ++i)
                     if (pending & (1L << i)) sent[i] = 0;
                 pending = 0;
+                primary_in_flight = FALSE;
             }
             /* Extra displays need an input helper that places the pointer
                by display (mouse version 3): with an older one, display 1's
@@ -3857,7 +3860,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                     LONG bit = (LONG)(1u << i);
                     UINT type = 0;
                     if (!i || (sizes[i] && !older)) {
-                        if ((!i || (primary_ready && !(pending & 1) && helper >= INPUT_MOUSE_DISPLAY_VERSION)) &&
+                        if ((!i || (primary_ready && !primary_in_flight && helper >= INPUT_MOUSE_DISPLAY_VERSION)) &&
                             (sent[i] != sizes[i] || !(intent & bit)))
                             type = DISPLAY_CONTROL_PLUG;
                     } else {
@@ -3872,6 +3875,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                             if (i) idd_set_extras(d, TRUE);
                         }
                         ok = idd_control_send(s, type, i, width, height, refresh);
+                        if (!i && ok) primary_in_flight = TRUE;
                         pending |= bit;
                         sent_at = GetTickCount64();
                     }
@@ -3900,12 +3904,15 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                 /* The guest's driver answered: it can add displays. */
                 answered = TRUE;
                 primary_ready = (packet.status & 1) && !(packet.height & 1);
+                VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+                if (vm) InterlockedExchange(&vm->primary_ready, primary_ready);
                 failures = 0;
                 idd_set_displays_state(d, older ? IDD_DISPLAYS_UNSUPPORTED : IDD_DISPLAYS_OK);
                 plugged = (LONG)((packet.status | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u));
                 InterlockedExchange(&d->intent_mask, (LONG)((packet.width | 1u) & ((1u << ASB_DISPLAY_MAX) - 1u)));
                 /* The driver sends RESULT and its STATE under one send lock. */
                 plugs_out &= ~(awaiting_state | refused_plugs);
+                if (awaiting_state & 1) primary_in_flight = FALSE;
                 pending &= ~awaiting_state;
                 awaiting_state = refused_plugs = 0;
                 /* Kept until a STATE shows none present, none the guest is
@@ -3930,6 +3937,7 @@ static DWORD WINAPI idd_control_thread_proc(LPVOID param)
                     else plugs_out &= ~bit;
                 }
                 if ((LONG)packet.status < 0) {
+                    if (!packet.index) primary_in_flight = FALSE;
                     sent[packet.index] = 0;
                     /* Rate limit failures even when the driver kept the old mode. */
                     BOOL plug = (InterlockedCompareExchange(&d->wanted_mask, 0, 0) & bit) != 0;
@@ -4049,11 +4057,11 @@ static void idd_load_layout(VmDisplayIdd *d, AsbVm vm)
 {
     UINT sizes[ASB_DISPLAY_MAX];
     LONG wanted = 0;
+    AcquireSRWLockExclusive(&d->request_lock);
     for (int i = 0; i < ASB_DISPLAY_MAX; ++i) {
         sizes[i] = asb_vm_display_size(vm, i);
         if (sizes[i]) wanted |= 1L << i;
     }
-    AcquireSRWLockExclusive(&d->request_lock);
     memcpy(d->sizes, sizes, sizeof(sizes));
     InterlockedExchange(&d->wanted_mask, wanted);
     ReleaseSRWLockExclusive(&d->request_lock);
@@ -4070,7 +4078,7 @@ static void idd_apply_layout(VmDisplayIdd *d)
 static void idd_remove_slot(VmDisplayIdd *d, UINT slot)
 {
     AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-    if (vm && FAILED(asb_vm_set_display_size(vm, slot, 0, d->sizes[slot])))
+    if (vm && FAILED(asb_vm_close_display(vm, slot, d->close_stamp[slot])))
         ui_log(L"IDD: could not remove display %u.", slot + 1);
 }
 
@@ -4592,12 +4600,22 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         if (d) {
             BOOL user_initiated = d->open;
+            AcquireSRWLockExclusive(&d->request_lock);
+            d->request_closed = TRUE;
+            ReleaseSRWLockExclusive(&d->request_lock);
 
             /* Kept on display 1 at once, apart from the window slots: the
                close still unplugs the display if the slot is cleared before
                display 1 reads the notification below. */
-            if (user_initiated && d->display_index && d->owner)
-                InterlockedOr(&d->owner->user_closed, (LONG)(1u << d->display_index));
+            if (user_initiated && d->display_index && d->owner) {
+                VmDisplayIdd *owner = d->owner;
+                UINT slot = d->display_index;
+                AcquireSRWLockExclusive(&owner->request_lock);
+                owner->close_stamp[slot] = asb_vm_display_stamp((AsbVm)asb_find_vm_by_id(d->vm_id), slot);
+                owner->close_token[slot] = d->token;
+                InterlockedOr(&owner->user_closed, 1L << slot);
+                ReleaseSRWLockExclusive(&owner->request_lock);
+            }
 
             idd_placement_save(d);
             RemoveClipboardFormatListener(hwnd);
@@ -4888,7 +4906,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && !d->display_index && !d->stop && wp > 0 && wp < ASB_DISPLAY_MAX) {
             LONG bit = (LONG)(1u << wp);
             BOOL current = d->extra[wp] && d->extra[wp]->token == (UINT_PTR)lp;
-            BOOL recorded = (InterlockedAnd(&d->user_closed, ~bit) & bit) != 0;
+            AcquireSRWLockExclusive(&d->request_lock);
+            BOOL recorded = d->close_token[wp] == (UINT_PTR)lp &&
+                            (InterlockedAnd(&d->user_closed, ~bit) & bit) != 0;
+            ReleaseSRWLockExclusive(&d->request_lock);
             if (current) {
                 VmDisplayIdd *extra = d->extra[wp];
                 d->extra[wp] = NULL;
@@ -4897,7 +4918,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             /* The slot may have been cleared first (the control connection
                dropped); a late close from a window already replaced by a
                newer one is still ignored. */
-            if (current || (recorded && !d->extra[wp])) {
+            if (recorded && (current || !d->extra[wp])) {
                 idd_remove_slot(d, (UINT)wp);
                 InterlockedExchange(&d->layout_pending, 1);
                 idd_apply_layout(d);
@@ -5315,9 +5336,11 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
 {
     if (!display) return;
 
-    /* Signal stop */
+    /* Order teardown with the last accepted layout request. */
+    AcquireSRWLockExclusive(&display->request_lock);
     display->stop = TRUE;
     display->open = FALSE;
+    ReleaseSRWLockExclusive(&display->request_lock);
     if (display->shared_wake) SetEvent(display->shared_wake);
 
     EnterCriticalSection(&display->frame_cs);
@@ -5384,21 +5407,24 @@ const wchar_t *vm_display_idd_displays_state(VmDisplayIdd *display)
     }
 }
 
-BOOL vm_display_idd_refresh_layout(VmDisplayIdd *display)
+/* Called under the same lock as the save and close snapshot. Before
+   creation the window thread drains layout_pending during startup. */
+static BOOL vm_display_idd_refresh_layout(VmDisplayIdd *display)
 {
-    HWND hwnd;
-    if (!display || display->display_index) return FALSE;
-    AcquireSRWLockExclusive(&display->request_lock);
-    if (display->request_closed) {
-        ReleaseSRWLockExclusive(&display->request_lock);
-        return FALSE;
-    }
+    if (display->stop || display->request_closed) return FALSE;
     InterlockedExchange(&display->layout_pending, 1);
-    hwnd = *(HWND volatile *)&display->hwnd;
-    /* If the post fails, display 1's timer applies the request. */
+    HWND hwnd = *(HWND volatile *)&display->hwnd;
     if (hwnd) PostMessageW(hwnd, WM_IDD_SET_DISPLAYS, 0, 0);
-    ReleaseSRWLockExclusive(&display->request_lock);
     return TRUE;
+}
+
+HRESULT vm_display_idd_save_size(VmDisplayIdd *display, VmInstance *vm, int slot, UINT size, UINT expected)
+{
+    if (display) AcquireSRWLockExclusive(&display->request_lock);
+    HRESULT hr = asb_vm_set_display_size((AsbVm)vm, slot, size, expected);
+    if (SUCCEEDED(hr) && (!display || !vm_display_idd_refresh_layout(display))) hr = S_FALSE;
+    if (display) ReleaseSRWLockExclusive(&display->request_lock);
+    return hr;
 }
 
 BOOL vm_display_idd_is_active(VmDisplayIdd *display)

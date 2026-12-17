@@ -210,6 +210,8 @@ ASB_API void    asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed);
 ASB_API int     asb_vm_display_count(AsbVm vm);
 ASB_API int     asb_vm_display_max(AsbVm vm);
 ASB_API UINT    asb_vm_display_size(AsbVm vm, int index);
+ASB_API UINT64  asb_vm_display_stamp(AsbVm vm, UINT index);
+ASB_API HRESULT asb_vm_close_display(AsbVm vm, UINT index, UINT64 stamp);
 ASB_API HRESULT asb_vm_set_display_size(AsbVm vm, int index, UINT size, UINT expected);
 ASB_API BOOL    asb_vm_is_building(AsbVm vm);
 ASB_API DWORD   asb_vm_ram_mb(AsbVm vm);
