@@ -451,9 +451,10 @@ typedef struct {
     AsbVmId id;
     GUID runtime;
     ULONGLONG deadline;
-    BOOL deleting, suppress;
+    BOOL deleting, suppress, canceled;
     int snapshot, branch;
     wchar_t branch_name[128];
+    wchar_t snapshot_guid[64], branch_guid[64], disk[MAX_PATH];
 } ViewerAction;
 static ViewerAction g_actions[ASB_MAX_VMS];
 
@@ -541,6 +542,31 @@ static ViewerAction *viewer_action(AsbVmId id)
     return NULL;
 }
 
+/* Branch and snapshot indices can move while the GUI is closing a viewer.
+   Match the selection rules in asb_vm_start, including base branches (-2)
+   and new branches (a negative branch index). Names are editable labels. */
+static BOOL viewer_disk_matches(ViewerAction *a, VmInstance *v, BOOL capture)
+{
+    if (a->deleting) return TRUE;
+    if (a->snapshot < 0 && a->snapshot != -2) {
+        if (capture) wcscpy_s(a->disk, ARRAYSIZE(a->disk), v->vhdx_path);
+        return !wcscmp(a->disk, v->vhdx_path);
+    }
+    if (a->snapshot >= 0) {
+        AsbSnapshotInfo snap;
+        if (!asb_snap_get_info((AsbVm)v, a->snapshot, &snap) || !snap.guid[0]) return FALSE;
+        if (capture) wcscpy_s(a->snapshot_guid, ARRAYSIZE(a->snapshot_guid), snap.guid);
+        if (wcscmp(a->snapshot_guid, snap.guid)) return FALSE;
+    }
+    if (a->branch >= 0) {
+        AsbBranchInfo branch;
+        if (!asb_snap_get_branch_info((AsbVm)v, a->snapshot, a->branch, &branch) || !branch.guid[0]) return FALSE;
+        if (capture) wcscpy_s(a->branch_guid, ARRAYSIZE(a->branch_guid), branch.guid);
+        if (wcscmp(a->branch_guid, branch.guid)) return FALSE;
+    }
+    return TRUE;
+}
+
 static void defer_viewer_action(HTTP_REQUEST_ID request, VmInstance *v, BOOL deleting,
                                 int snapshot, int branch, const wchar_t *name, BOOL suppress)
 {
@@ -554,8 +580,14 @@ static void defer_viewer_action(HTTP_REQUEST_ID request, VmInstance *v, BOOL del
     a->runtime = v->runtime_id;
     a->deadline = GetTickCount64() + 30000;
     a->deleting = deleting;
+    a->canceled = FALSE;
     a->snapshot = snapshot;
     a->branch = branch;
+    if (!viewer_disk_matches(a, v, TRUE)) {
+        a->id = 0;
+        send_err(request,400,"Bad Request","invalid_arg","snapshot or branch not found");
+        return;
+    }
     wcscpy_s(a->branch_name, ARRAYSIZE(a->branch_name), name);
     a->suppress = suppress;
     if (asb_api_busy()) g_gui_call->deferred = TRUE;
@@ -565,6 +597,10 @@ static void defer_viewer_action(HTTP_REQUEST_ID request, VmInstance *v, BOOL del
    VmInstance pointer or a list index across the asynchronous close. */
 static BOOL resume_viewer_action(ViewerAction *a)
 {
+    if (a->canceled) {
+        send_err(a->request,409,"Conflict","start_canceled","start canceled by a power-off request");
+        return TRUE;
+    }
     if (GetTickCount64() >= a->deadline) {
         send_err(a->request, 409, "Conflict", "display_closing", "viewer close timed out; operation canceled");
         return TRUE;
@@ -573,7 +609,8 @@ static BOOL resume_viewer_action(ViewerAction *a)
     VmInstance *v = asb_find_vm_by_id(a->id);
     if (!v || v->is_template || v->starting || v->building_vhdx ||
         (a->deleting ? v->protected_vm : v->running) ||
-        memcmp(&v->runtime_id, &a->runtime, sizeof(GUID)) || display_is_open(a->id)) {
+        memcmp(&v->runtime_id, &a->runtime, sizeof(GUID)) || display_is_open(a->id) ||
+        !viewer_disk_matches(a, v, FALSE)) {
         send_err(a->request,409,"Conflict","vm_changed","VM changed during viewer close; operation canceled");
         return TRUE;
     }
@@ -1961,6 +1998,11 @@ static int handle_request(PHTTP_REQUEST req)
             VmInstance *instance = asb_vm_instance(vm);
             UINT64 id = instance ? instance->unique_id : 0;
             HRESULT hr = graceful ? asb_vm_shutdown(vm) : asb_vm_stop(vm);
+            /* S_FALSE means already stopped. Cancel the earlier start before
+               acknowledging either power-off request, even in that case. */
+            ViewerAction *pending = viewer_action(id);
+            if (SUCCEEDED(hr) && id && pending && !pending->deleting)
+                pending->canceled = TRUE;
             if (!graceful && SUCCEEDED(hr) && id && !g_gui_hwnd) display_drop(display_find(id));
             send_hr(req->RequestId, graceful ? "shutdown" : "stop", nu, vm_id, hr);
             return 0;
@@ -2458,7 +2500,12 @@ static BOOL os_supported(wchar_t *why, int whycap)
 LRESULT asb_api_dispatch(void *opaque)
 {
     ApiCall *call = opaque;
-    if (call->resume && !g_stop_all && (ui_command_active() || g_gui_call)) {
+    if (call->resume && !g_stop_all && GetTickCount64() >= call->resume->deadline) {
+        /* Do not borrow or overwrite an active GUI call's reply buffer. */
+        call->status = 409;
+        strcpy_s(call->reason, sizeof(call->reason), "Conflict");
+        call->response = asb_api_error_json("display_closing","viewer close timed out; operation canceled");
+    } else if (call->resume && !g_stop_all && (ui_command_active() || g_gui_call)) {
         call->deferred = TRUE;
     } else if (g_stop_all || ui_command_active() || g_gui_call) {
         call->status = g_stop_all ? 503 : 409;
@@ -2505,7 +2552,8 @@ static BOOL service_viewers(void)
         ViewerAction *a = &g_actions[i];
         if (!a->id) continue;
         BOOL pending;
-        if (g_gui_hwnd) {
+        /* Terminal responses need no GUI or VM access. */
+        if (g_gui_hwnd && !a->canceled && GetTickCount64() < a->deadline) {
             ApiCall call = {0};
             call.resume = a;
             pending = dispatch_gui(&call, a->request);

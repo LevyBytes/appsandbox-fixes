@@ -400,6 +400,8 @@ struct VmDisplayIdd {
     SRWLOCK        request_lock;          /* protects sizes and request_closed */
     BOOL           request_closed;        /* no more layout updates */
     BOOL           placement_hold;        /* a saved place, or display 1's window size, was taken: the first guest size does not resize */
+    volatile LONG  configured_size;       /* Windows connector pixels packed as width, height */
+    UINT           applied_size;          /* window thread only */
     ULONGLONG      extra_retry_at[ASB_DISPLAY_MAX]; /* display 1: no new window for that display before this tick */
     DWORD          extra_backoff[ASB_DISPLAY_MAX];  /* display 1: the next wait after a failed open, in ms */
 };
@@ -2233,7 +2235,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
         width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
         height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
         resize_window = width != (UINT)rc.right || height != (UINT)rc.bottom;
-    } else if (d->size_follow_pending) {
+    } else if (d->size_follow_pending && !d->configured_size) {
         /* The window opened at its saved place and state (maximized
            included); the first guest size keeps it. Later ones follow. */
         if (d->placement_hold) d->placement_hold = FALSE;
@@ -3662,6 +3664,44 @@ static void idd_fit_window(RECT *r)
         idd_fit_rect(r, &target.rcWork);
 }
 
+/* The mode describes the client, not the outer frame. Fit oversize modes
+   proportionally after allowing for the actual DPI-dependent window chrome. */
+static void idd_client_bounds(RECT *outer, const RECT *client, const RECT *work, UINT size)
+{
+    LONG border_x = outer->right - outer->left - (client->right - client->left);
+    LONG border_y = outer->bottom - outer->top - (client->bottom - client->top);
+    LONG max_w = max(1, work->right - work->left - border_x);
+    LONG max_h = max(1, work->bottom - work->top - border_y);
+    LONG w = LOWORD(size), h = HIWORD(size);
+    if (w > max_w || h > max_h) {
+        if ((LONGLONG)w * max_h > (LONGLONG)h * max_w) {
+            h = MulDiv(h, max_w, w);
+            w = max_w;
+        } else {
+            w = MulDiv(w, max_h, h);
+            h = max_h;
+        }
+    }
+    outer->right = outer->left + w + border_x;
+    outer->bottom = outer->top + h + border_y;
+    idd_fit_rect(outer, work);
+}
+
+static void idd_apply_client_size(VmDisplayIdd *d)
+{
+    UINT size = (UINT)InterlockedCompareExchange(&d->configured_size, 0, 0);
+    if (!size || size == d->applied_size || d->stop || d->fullscreen ||
+        d->input_sizing || IsIconic(d->hwnd) || IsZoomed(d->hwnd)) return;
+    MONITORINFO monitor = { sizeof(monitor) };
+    RECT outer, client;
+    if (!GetMonitorInfoW(MonitorFromWindow(d->hwnd, MONITOR_DEFAULTTONEAREST), &monitor) ||
+        !GetWindowRect(d->hwnd, &outer) || !GetClientRect(d->hwnd, &client)) return;
+    idd_client_bounds(&outer, &client, &monitor.rcWork, size);
+    if (SetWindowPos(d->hwnd, NULL, outer.left, outer.top, outer.right - outer.left,
+                     outer.bottom - outer.top, SWP_NOZORDER | SWP_NOACTIVATE))
+        d->applied_size = size;
+}
+
 /* normal is in workspace coordinates, as SetWindowPlacement takes it. */
 static BOOL idd_placement_load(VmDisplayIdd *d, IddPlacement *place)
 {
@@ -4146,6 +4186,12 @@ static void idd_apply_layout(VmDisplayIdd *d)
     VmInstance *vm = asb_find_vm_by_id(d->vm_id);
     if (vm) idd_load_layout(d, (AsbVm)vm);
     idd_reconcile_extras(d);
+    if (!_wcsicmp(d->os_type, L"Windows")) {
+        for (UINT i = 0; i < ASB_DISPLAY_MAX; ++i) {
+            VmDisplayIdd *viewer = i ? d->extra[i] : d;
+            if (viewer) InterlockedExchange(&viewer->configured_size, (LONG)d->sizes[i]);
+        }
+    }
 }
 
 static void idd_remove_slot(VmDisplayIdd *d, UINT slot)
@@ -4191,7 +4237,10 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         BOOL placed = idd_placement_load(d, &place);
         BOOL inherited = FALSE;
         /* Another display's window opens at display 1's window size. */
-        if (d->owner && d->owner->hwnd) {
+        if (d->configured_size) {
+            wr.right = LOWORD(d->configured_size);
+            wr.bottom = HIWORD(d->configured_size);
+        } else if (d->owner && d->owner->hwnd) {
             RECT owner_client;
             if (GetClientRect(d->owner->hwnd, &owner_client) && owner_client.right > 0 && owner_client.bottom > 0) {
                 wr.right = owner_client.right;
@@ -4281,6 +4330,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         }
     }
 
+    idd_apply_client_size(d);
     /* An extra monitor can reappear without a user action. */
     if (d->owner) {
         ShowWindow(d->hwnd, SW_SHOWNA);
@@ -4884,8 +4934,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         mmi->ptMinTrackSize.y = wr.bottom - wr.top;
         if (d && d->frame_width > 0 && d->frame_height > 0) {
             wr.left = 0; wr.top = 0;
-            wr.right = (LONG)(match_window ? DISPLAY_MAX_WIDTH : d->frame_width);
-            wr.bottom = (LONG)(match_window ? DISPLAY_MAX_HEIGHT : d->frame_height);
+            UINT configured = (UINT)InterlockedCompareExchange(&d->configured_size, 0, 0);
+            wr.right = (LONG)(match_window ? DISPLAY_MAX_WIDTH : configured ? LOWORD(configured) : d->frame_width);
+            wr.bottom = (LONG)(match_window ? DISPLAY_MAX_HEIGHT : configured ? HIWORD(configured) : d->frame_height);
             AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
             mmi->ptMaxTrackSize.x = wr.right - wr.left;
             mmi->ptMaxTrackSize.y = wr.bottom - wr.top;
@@ -4912,6 +4963,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DPICHANGED:
+        if (d) d->applied_size = 0;
         if (d && d->fullscreen) {
             idd_fit_fullscreen(d,MonitorFromRect((RECT *)lp,MONITOR_DEFAULTTONEAREST));
             agent_overlay_resize(d->agent_overlay);
@@ -4920,6 +4972,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_DISPLAYCHANGE:
+        if (d) d->applied_size = 0;
         if (d && d->fullscreen) idd_fit_fullscreen(d,MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST));
     case WM_MOVE:
         if (d) agent_overlay_resize(d->agent_overlay);
@@ -4965,6 +5018,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_TIMER:
         if (wp == IDT_PRESENT && d && !d->stop) {
+            idd_apply_client_size(d);
             idd_check_first_frame(d);
             if (d->size_update_pending && !d->input_sizing && !IsIconic(hwnd))
                 idd_update_display_size(d, FALSE);
@@ -5477,6 +5531,8 @@ static VmDisplayIdd *idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_h
     d->plugged_mask       = 1;
     d->intent_mask        = 1;
     if (!index) idd_load_layout(d, (AsbVm)vm);
+    if (!_wcsicmp(d->os_type, L"Windows"))
+        d->configured_size = (LONG)(owner ? owner->sizes[index] : d->sizes[0]);
 
     idd_display_settings_load_or_create(d);
 

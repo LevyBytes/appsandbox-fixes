@@ -220,8 +220,11 @@ Desktop input ownership is reported separately by `input_status()`.
 
 On Windows a start or delete request that needs viewer cleanup stays pending
 for up to 30 seconds and continues automatically after closure. A timeout
-returns `409 display_closing` and cancels that operation. A conflicting change
-to the VM can also cancel the operation. Standalone Windows hosts keep the
+returns `409 display_closing` and cancels that operation even if the GUI is busy.
+A pending start fails with `409 vm_changed` if the selected snapshot or branch
+index now points to a different disk. An accepted shutdown or force stop cancels
+a pending start with `409 start_canceled`, even if the VM is already off.
+Standalone Windows hosts keep the
 console attached during graceful shutdown until the VM stops or the viewer
 is explicitly closed.
 
