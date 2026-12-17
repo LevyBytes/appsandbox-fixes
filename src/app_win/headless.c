@@ -95,7 +95,7 @@ static DisplayEntry *display_find(UINT64 vm_id)
 static void display_drop(DisplayEntry *e)   /* destroy the window + free the slot */
 {
     if (!e) return;
-    if (e->disp) vm_display_idd_destroy(e->disp);
+    if (e->disp) vm_display_idd_retire(e->disp);
     e->disp = NULL; e->vm_id = 0;
 }
 /* TRUE if this VM has a live (not user-closed) display window. */
@@ -117,9 +117,8 @@ static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
     DisplayEntry *e=display_find(vm_id);
     return e && vm_display_idd_set_fullscreen(e->disp,enabled);
 }
-/* If the user closed the window (X), vm_display_idd has already stopped its threads
-   and freed the vsock frame connection (WM_CLOSE handler); drop our now-dead handle
-   so the slot frees. Called before acting on any display request. */
+/* WM_CLOSE can still be draining its workers. Transfer ownership without
+   waiting on the single API request loop. */
 static void display_reap_stale(UINT64 vm_id)
 {
     DisplayEntry *e = display_find(vm_id);
@@ -1353,6 +1352,7 @@ static int handle_request(PHTTP_REQUEST req)
         return 0;
     }
 
+    if (!g_gui_hwnd) vm_display_idd_closing(0);
     if (verb==HttpVerbGET && !wcscmp(path,L"/v1/operations")) {
         send_json(req->RequestId,200,"OK",asb_api_operations_json());return 0;
     }
@@ -1858,6 +1858,15 @@ static int handle_request(PHTTP_REQUEST req)
             api_json_get_int(body, L"snapIndex", &si);
             api_json_get_int(body, L"branchIndex", &bi);
             api_json_get_string(body, L"branchName", bname, 128);
+            VmInstance *starting = asb_vm_instance(vm);
+            if (starting && !starting->running) {
+                if (g_gui_hwnd) ui_display_close(starting->unique_id);
+                else display_drop(display_find(starting->unique_id));
+                if (vm_display_idd_closing(starting->unique_id)) {
+                    send_err(req->RequestId,409,"Conflict","display_closing","wait for the previous viewer to close");
+                    return 0;
+                }
+            }
             HRESULT hr = asb_vm_start(vm, si, bi, bname[0] ? bname : NULL);
             BOOL open_display;
             if (SUCCEEDED(hr) && api_json_get_bool(body, L"openDisplay", &open_display) && !open_display)
@@ -1865,10 +1874,15 @@ static int handle_request(PHTTP_REQUEST req)
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
         }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"shutdown") == 0)
-            { send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm)); return 0; }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"stop") == 0)
-            { send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm)); return 0; }
+        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop"))) {
+            BOOL graceful = !wcscmp(sub, L"shutdown");
+            VmInstance *instance = asb_vm_instance(vm);
+            UINT64 id = instance ? instance->unique_id : 0;
+            HRESULT hr = graceful ? asb_vm_shutdown(vm) : asb_vm_stop(vm);
+            if (SUCCEEDED(hr) && id && !g_gui_hwnd) display_drop(display_find(id));
+            send_hr(req->RequestId, graceful ? "shutdown" : "stop", nu, vm_id, hr);
+            return 0;
+        }
         if (verb == HttpVerbPOST && wcscmp(sub, L"delete") == 0) {
             /* Refuse delete while the VHDX is building: the build worker holds the
                disk open, so removing the folder would orphan it. building_vhdx
@@ -1889,6 +1903,10 @@ static int handle_request(PHTTP_REQUEST req)
             }
             if (dv && g_gui_hwnd) ui_display_close(dv->unique_id);
             if (dv) display_drop(display_find(dv->unique_id));   /* close its display window first */
+            if (dv && vm_display_idd_closing(dv->unique_id)) {
+                send_err(req->RequestId,409,"Conflict","display_closing","wait for the viewer to close before deleting");
+                return 0;
+            }
             send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
             return 0;
         }
@@ -1955,6 +1973,10 @@ static int handle_request(PHTTP_REQUEST req)
             }
             display_reap_stale(v->unique_id);   /* drop a self-closed (X) display first */
             if (verb == HttpVerbPOST) {
+                if (vm_display_idd_closing(v->unique_id)) {
+                    send_err(req->RequestId,409,"Conflict","display_closing","the previous viewer is still closing");
+                    return 0;
+                }
                 DisplayEntry *e;
                 if (!host_can_show_window()) {
                     send_err(req->RequestId, 409, "Conflict", "no_display",
@@ -2473,6 +2495,7 @@ void asb_api_stop(void)
     if (g_session) { HttpCloseServerSession(g_session); g_session = 0; }
     HttpTerminate(HTTP_INITIALIZE_SERVER, NULL);
     for (int i = 0; i < ASB_MAX_VMS; ++i) display_drop(&g_displays[i]);
+    vm_display_idd_drain();
 }
 
 /* ---- Entry ---- */

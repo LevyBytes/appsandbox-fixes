@@ -132,12 +132,13 @@ static void safe_destroy_idd(int idx)
     if (idx >= 0 && idx < ASB_MAX_VMS && g_idd_displays[idx]) {
         VmDisplayIdd *d = g_idd_displays[idx];
         g_idd_displays[idx] = NULL;
-        vm_display_idd_destroy(d);
+        vm_display_idd_retire(d);
     }
 }
 
 static void reconcile_displays(void)
 {
+    vm_display_idd_closing(0); /* reclaim completed viewers between UI actions */
     VmDisplay *rdp[ASB_MAX_VMS] = {0};
     VmDisplayIdd *idd[ASB_MAX_VMS] = {0};
     UINT64 ids[ASB_MAX_VMS] = {0};
@@ -730,6 +731,10 @@ static void do_connect_idd(int idx)
         return;
     }
     safe_destroy_idd(idx);
+    if (vm_display_idd_closing(v->unique_id)) {
+        ui_log(L"IDD: the previous viewer is still closing. Retry Connect shortly.");
+        return;
+    }
     ui_log(L"Opening IDD display for \"%s\"...", v->name);
     g_display_vm_ids[idx] = v->unique_id;
     g_idd_displays[idx] = vm_display_idd_create(v, g_hInstance, g_hwnd_main);
@@ -1276,6 +1281,12 @@ static void handle_webview2_message(const wchar_t *json)
             json_get_int(json, L"snapIndex", &si);
             json_get_int(json, L"branchIndex", &bi);
             json_get_string(json, L"branchName", bname, 128);
+            reconcile_displays();
+            VmInstance *starting = asb_vm_instance(asb_vm_get(idx));
+            if (starting && vm_display_idd_closing(starting->unique_id)) {
+                ui_show_alert(L"Wait for the previous viewer to close before starting the VM.");
+                return;
+            }
             asb_vm_start(asb_vm_get(idx), si, bi, bname);
             send_vm_list();
         }
@@ -1385,6 +1396,10 @@ static void handle_webview2_message(const wchar_t *json)
             }
             ui_log(L"Deleting VM \"%s\"...", asb_vm_name(vm));
             if (instance) ui_display_close(instance->unique_id);
+            if (instance && vm_display_idd_closing(instance->unique_id)) {
+                ui_show_alert(L"Wait for the viewer to close before deleting the VM.");
+                return;
+            }
             hr = asb_vm_delete(vm);
             if (FAILED(hr)) {
                 ui_log(L"VM deletion failed (0x%08X). Check that its disk storage is available and writable.", hr);
@@ -1997,6 +2012,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             safe_destroy_rdp(i);
             safe_destroy_idd(i);
         }
+        vm_display_idd_drain();
         asb_cleanup();
         g_hwnd_main = NULL;
         PostQuitMessage(0);
