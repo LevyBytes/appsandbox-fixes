@@ -366,7 +366,10 @@ static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
 BOOL vm_agent_reserve_shutdown(VmInstance *vm)
 {
     AcquireSRWLockExclusive(&g_command_lock);
-    BOOL ok = vm->shrink_phase != SHRINK_WORKING && !vm->disk_shutdown_reserved;
+    /* The reservation excludes disk plans for this boot. The command queue
+       coalesces outstanding shutdowns and drops sent commands on disconnect,
+       so a later explicit request can retry even if Windows refused to exit. */
+    BOOL ok = vm->shrink_phase != SHRINK_WORKING;
     if (ok) vm->disk_shutdown_reserved = TRUE;
     ReleaseSRWLockExclusive(&g_command_lock);
     return ok;
@@ -434,6 +437,13 @@ static void receive_disk_result(VmInstance *vm, DWORD result)
     LONG next = verify ? SHRINK_VERIFY_FAILED : SHRINK_FAILED;
     DWORD previous = vm->shrink_hold;
     if (!result && phase == SHRINK_IDLE && !previous) return;
+    /* A reconnect may replay the last successful restore with no new plan. */
+    if (code == DISK_CANCELED && !gb && phase == SHRINK_IDLE && !previous &&
+        !vm->shrink_target && (DWORD)vm->shrink_result == result) return;
+    /* An uncorroborated guest journal is advisory. Keep Restore available,
+       but only a host dispatch or saved hold can authorize an exclusion. */
+    if (phase == SHRINK_QUEUED || phase == SHRINK_CANCEL || phase == SHRINK_UNKNOWN) return;
+    if (phase == SHRINK_REPORTED) vm->shrink_target = 0;
     if (code == DISK_PREPARED && gb == vm->shrink_target &&
         (plan == gb || phase == SHRINK_READY) && gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
         next = SHRINK_READY;
@@ -447,7 +457,7 @@ static void receive_disk_result(VmInstance *vm, DWORD result)
     } else if (!verify && (code == DISK_HELD || (!plan && code == DISK_PREPARED)) &&
                gb >= DISK_MIN_GIB && gb < vm->hdd_gb) {
         vm->shrink_target = gb;
-        next = SHRINK_HELD;
+        next = previous || plan ? SHRINK_HELD : SHRINK_REPORTED;
     } else if (!result && !verify && !plan) {
         next = SHRINK_IDLE;
         vm->shrink_target = 0;
@@ -457,7 +467,7 @@ static void receive_disk_result(VmInstance *vm, DWORD result)
     } else if (result != DISK_SCAN_FAILED && !(result >= DISK_LAYOUT && result <= DISK_SCRIPT)) {
         result = DISK_SCRIPT;
     }
-    vm->shrink_hold = vm->shrink_target;
+    vm->shrink_hold = previous || plan ? vm->shrink_target : 0;
     if (previous != vm->shrink_hold && !vm_save_state_json(vm)) {
         if (previous) vm->shrink_target = vm->shrink_hold = previous;
         result = DISK_SAVE_FAILED;

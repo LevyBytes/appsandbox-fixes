@@ -2416,6 +2416,9 @@ static void handle_client(AsbConn *client)
         }
 
         #undef REPLY
+        /* A busy legacy peer may never time out. Give the command just read
+           first chance to schedule its plan, then check the same deadline. */
+        disk_fallback();
         }
     }
 

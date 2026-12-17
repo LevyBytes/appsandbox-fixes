@@ -333,6 +333,7 @@ static const wchar_t *disk_status(VmInstance *vm, LONG phase, wchar_t *message, 
     case SHRINK_VERIFIED: return L"Windows verified the disk capacity and filesystem.";
     case SHRINK_CANCEL: return L"Start Windows to restore the partition to the original capacity.";
     case SHRINK_HELD: return L"Automatic growth paused. Prepare again or restore the partition.";
+    case SHRINK_REPORTED: return L"Windows reports a pending partition change without a matching host record. Check the partition before preparing or restoring it.";
     case SHRINK_OLD_AGENT: return L"Upgrade the Windows guest agent for shrink support, then retry.";
     case SHRINK_INTERRUPTED: return L"Preparation interrupted. Restart Windows to check the partition.";
     case SHRINK_FAILED: break;
