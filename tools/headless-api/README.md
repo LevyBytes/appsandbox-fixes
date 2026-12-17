@@ -224,9 +224,12 @@ returns `409 display_closing` and cancels that operation even if the GUI is busy
 A pending start fails with `409 vm_changed` if the selected snapshot or branch
 index now points to a different disk. An accepted shutdown or force stop cancels
 a pending start with `409 start_canceled`, even if the VM is already off.
-Standalone Windows hosts keep the
-console attached during graceful shutdown until the VM stops or the viewer
-is explicitly closed.
+On Windows, `openDisplay: false` allows startup while an old viewer retires.
+Opening a replacement viewer still requires the old one to finish closing.
+GUI and API power-off commands both cancel pending starts. Clean API shutdown
+of the host returns `409 viewer_action_pending` until deferred operations finish.
+Standalone Windows hosts keep the console attached during graceful shutdown
+until the VM stops or the viewer is explicitly closed.
 
 ## Create and manage VMs
 

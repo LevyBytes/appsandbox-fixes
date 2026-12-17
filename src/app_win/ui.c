@@ -1082,13 +1082,13 @@ static void tray_show_menu(HWND hwnd)
         reconcile_displays();
         safe_destroy_rdp(vi);
         safe_destroy_idd(vi);
-        asb_vm_stop((AsbVm)vm);
+        if (SUCCEEDED(asb_vm_stop((AsbVm)vm))) asb_api_cancel_start(vm_ids[slot]);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_SHUTDOWN_BASE) {
         int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         if (!vm) return;
-        asb_vm_shutdown((AsbVm)vm);
+        if (SUCCEEDED(asb_vm_shutdown((AsbVm)vm))) asb_api_cancel_start(vm_ids[slot]);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {
         int slot = cmd - TRAY_CMD_CONNECT_BASE;
@@ -1304,7 +1304,8 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_vm_index(json, &idx)) {
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
-            asb_vm_shutdown(asb_vm_get(idx));
+            VmInstance *vm = asb_vm_instance(asb_vm_get(idx));
+            if (vm && SUCCEEDED(asb_vm_shutdown((AsbVm)vm))) asb_api_cancel_start(vm->unique_id);
             send_vm_list();
         }
     } else if (wcscmp(action, L"stopVm") == 0) {
@@ -1322,7 +1323,7 @@ static void handle_webview2_message(const wchar_t *json)
             }
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
-            asb_vm_stop(asb_vm_get(idx));
+            if (SUCCEEDED(asb_vm_stop((AsbVm)vm))) asb_api_cancel_start(vm->unique_id);
             send_vm_list();
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {
@@ -1770,6 +1771,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_ASB_API_REQUEST:
         return asb_api_dispatch((void *)lp);
+
+    case WM_ASB_API_RESUME:
+        asb_api_resume(wp, lp);
+        return 0;
 
     case WM_ASB_API_SHUTDOWN:
         DestroyWindow(hwnd);

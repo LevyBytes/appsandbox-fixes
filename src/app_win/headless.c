@@ -10,6 +10,7 @@
 #include <http.h>
 #pragma warning(pop)
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdarg.h>
 
@@ -451,16 +452,23 @@ typedef struct {
     AsbVmId id;
     GUID runtime;
     ULONGLONG deadline;
-    BOOL deleting, suppress, canceled;
+    BOOL deleting, suppress;
+    volatile LONG canceled;
+    volatile LONG ticket; /* 0 idle, positive queued, negative claimed or complete */
+    USHORT status;
+    char reason[64];
+    char *response;
     int snapshot, branch;
     wchar_t branch_name[128];
     wchar_t snapshot_guid[64], branch_guid[64], disk[MAX_PATH];
 } ViewerAction;
 static ViewerAction g_actions[ASB_MAX_VMS];
+static SRWLOCK g_action_lock = SRWLOCK_INIT;
+static LONG g_next_ticket;
+enum { RESUME_RUNNING = -1, RESUME_DONE = -2 };
 
 typedef struct {
     PHTTP_REQUEST request;
-    ViewerAction *resume;
     wchar_t body[65536];
     BOOL valid_body;
     USHORT status;
@@ -540,6 +548,24 @@ static ViewerAction *viewer_action(AsbVmId id)
     for (int i = 0; i < ASB_MAX_VMS; ++i)
         if (g_actions[i].id == id) return &g_actions[i];
     return NULL;
+}
+
+/* The GUI and API power commands share the same cancellation semantics.
+   A confirmed stop of an already stopped VM also vetoes a pending boot. */
+void asb_api_cancel_start(UINT64 id)
+{
+    if (!id) return;
+    AcquireSRWLockShared(&g_action_lock);
+    ViewerAction *a = viewer_action(id);
+    if (a && !a->deleting) InterlockedExchange(&a->canceled, TRUE);
+    ReleaseSRWLockShared(&g_action_lock);
+}
+
+static BOOL viewer_work_pending(void)
+{
+    for (int i = 0; i < ASB_MAX_VMS; ++i)
+        if (g_actions[i].id) return TRUE;
+    return FALSE;
 }
 
 /* Branch and snapshot indices can move while the GUI is closing a viewer.
@@ -1982,7 +2008,9 @@ static int handle_request(PHTTP_REQUEST req)
             if (starting && !starting->running) {
                 if (g_gui_hwnd) ui_display_close(starting->unique_id);
                 else display_drop(display_find(starting->unique_id));
-                if (vm_display_idd_closing(starting->unique_id)) {
+                /* Headless boots need no new viewer. The retiring viewer
+                   still reserves the display slot against explicit opens. */
+                if (!suppress && vm_display_idd_closing(starting->unique_id)) {
                     defer_viewer_action(req->RequestId, starting, FALSE, si, bi, bname, suppress);
                     return 0;
                 }
@@ -2000,9 +2028,7 @@ static int handle_request(PHTTP_REQUEST req)
             HRESULT hr = graceful ? asb_vm_shutdown(vm) : asb_vm_stop(vm);
             /* S_FALSE means already stopped. Cancel the earlier start before
                acknowledging either power-off request, even in that case. */
-            ViewerAction *pending = viewer_action(id);
-            if (SUCCEEDED(hr) && id && pending && !pending->deleting)
-                pending->canceled = TRUE;
+            if (SUCCEEDED(hr)) asb_api_cancel_start(id);
             if (!graceful && SUCCEEDED(hr) && id && !g_gui_hwnd) display_drop(display_find(id));
             send_hr(req->RequestId, graceful ? "shutdown" : "stop", nu, vm_id, hr);
             return 0;
@@ -2309,6 +2335,11 @@ static int handle_request(PHTTP_REQUEST req)
         int running = 0, p2, cnt = asb_vm_count();
         char rbuf[2048];
         api_json_get_bool(body, L"force", &force);
+        if (!force && viewer_work_pending()) {
+            send_err(req->RequestId,409,"Conflict","viewer_action_pending",
+                     "wait for pending VM operations to complete before shutting down the host");
+            return 0;
+        }
         p2 = sprintf_s(rbuf, sizeof(rbuf),
             "{\"error\":{\"code\":\"vms_active\",\"message\":\"VMs are running or still "
             "building; stop/finish them first or POST {\\\"force\\\":true} to terminate "
@@ -2500,23 +2531,15 @@ static BOOL os_supported(wchar_t *why, int whycap)
 LRESULT asb_api_dispatch(void *opaque)
 {
     ApiCall *call = opaque;
-    if (call->resume && !g_stop_all && GetTickCount64() >= call->resume->deadline) {
-        /* Do not borrow or overwrite an active GUI call's reply buffer. */
-        call->status = 409;
-        strcpy_s(call->reason, sizeof(call->reason), "Conflict");
-        call->response = asb_api_error_json("display_closing","viewer close timed out; operation canceled");
-    } else if (call->resume && !g_stop_all && (ui_command_active() || g_gui_call)) {
-        call->deferred = TRUE;
-    } else if (g_stop_all || ui_command_active() || g_gui_call) {
+    if (g_stop_all || ui_command_active() || g_gui_call) {
         call->status = g_stop_all ? 503 : 409;
         strcpy_s(call->reason, sizeof(call->reason), g_stop_all ? "Service Unavailable" : "Conflict");
         call->response = _strdup("{\"error\":{\"code\":\"busy\",\"message\":\"Application is busy; retry the request.\"}}");
     } else {
         g_gui_call = call;
-        if (call->resume) call->deferred = !resume_viewer_action(call->resume);
-        else call->stop = handle_request(call->request);
+        call->stop = handle_request(call->request);
         g_gui_call = NULL;
-        if (!call->resume || !call->deferred) ui_refresh_from_core();
+        ui_refresh_from_core();
     }
     SetEvent(call->done);
     return 0;
@@ -2539,6 +2562,64 @@ static BOOL dispatch_gui(ApiCall *call, HTTP_REQUEST_ID request)
     return call->deferred;
 }
 
+/* A posted resume contains no pointers. Only the current ticket may claim
+   this slot. A delayed message after timeout or slot reuse is harmless. */
+void asb_api_resume(WPARAM slot, LPARAM ticket)
+{
+    if (slot >= ASB_MAX_VMS || ticket <= 0 || ticket > LONG_MAX || g_stop_all) return;
+    ViewerAction *a = &g_actions[slot];
+    if (InterlockedCompareExchange(&a->ticket, RESUME_RUNNING, (LONG)ticket) != ticket) return;
+    if (ui_command_active() || g_gui_call) {
+        InterlockedExchange(&a->ticket, 0);
+        return;
+    }
+    ApiCall call = {0};
+    g_gui_call = &call;
+    BOOL done = resume_viewer_action(a);
+    g_gui_call = NULL;
+    if (!done) {
+        InterlockedExchange(&a->ticket, 0);
+        return;
+    }
+    a->status = call.status;
+    strcpy_s(a->reason, sizeof(a->reason), call.reason);
+    a->response = call.response;
+    InterlockedExchange(&a->ticket, RESUME_DONE);
+    ui_refresh_from_core();
+}
+
+/* The HTTP thread never waits for a background GUI check. Expiration and
+   GUI dispatch race for the ticket. Once claimed, only the GUI may finish
+   the operation and the HTTP thread must return its actual result. */
+static BOOL service_gui_action(ViewerAction *a, int slot)
+{
+    LONG ticket = InterlockedCompareExchange(&a->ticket, 0, 0);
+    if (ticket == RESUME_RUNNING) return TRUE;
+    if (ticket == RESUME_DONE) {
+        send_json(a->request, a->status ? a->status : 500,
+                  a->reason[0] ? a->reason : "Internal Server Error",
+                  a->response ? a->response : "{}");
+        free(a->response);
+        a->response = NULL;
+        return FALSE;
+    }
+    if (a->canceled || GetTickCount64() >= a->deadline) {
+        if (InterlockedCompareExchange(&a->ticket, 0, ticket) != ticket) return TRUE;
+        return !resume_viewer_action(a); /* terminal response only */
+    }
+    if (!ticket) {
+        if (g_next_ticket == LONG_MAX) g_next_ticket = 0;
+        ticket = ++g_next_ticket;
+        InterlockedExchange(&a->ticket, ticket);
+        if (!PostMessageW(g_gui_hwnd, WM_ASB_API_RESUME, (WPARAM)slot, ticket)) {
+            InterlockedExchange(&a->ticket, 0);
+            send_err(a->request,503,"Service Unavailable","busy","cannot dispatch GUI request");
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 static BOOL service_viewers(void)
 {
     BOOL watch = FALSE;
@@ -2551,15 +2632,14 @@ static BOOL service_viewers(void)
         }
         ViewerAction *a = &g_actions[i];
         if (!a->id) continue;
-        BOOL pending;
-        /* Terminal responses need no GUI or VM access. */
-        if (g_gui_hwnd && !a->canceled && GetTickCount64() < a->deadline) {
-            ApiCall call = {0};
-            call.resume = a;
-            pending = dispatch_gui(&call, a->request);
-        } else pending = !resume_viewer_action(a);
+        BOOL pending = g_gui_hwnd ? service_gui_action(a, i) : !resume_viewer_action(a);
         if (pending) watch = TRUE;
-        else a->id = 0;
+        else {
+            AcquireSRWLockExclusive(&g_action_lock);
+            InterlockedExchange(&a->ticket, 0);
+            a->id = 0;
+            ReleaseSRWLockExclusive(&g_action_lock);
+        }
     }
     return watch;
 }
@@ -2636,7 +2716,6 @@ static DWORD WINAPI api_thread(LPVOID unused)
         }
     }
     free(req);
-    ZeroMemory(g_actions, sizeof(g_actions));
     if (stop && g_gui_hwnd) PostMessageW(g_gui_hwnd, WM_ASB_API_SHUTDOWN, 0, 0);
     return 0;
 }
@@ -2691,6 +2770,8 @@ void asb_api_stop(void)
     EnterCriticalSection(&g_ev_cs);
     while (g_sse_count || g_headless_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
     LeaveCriticalSection(&g_ev_cs);
+    for (int i = 0; i < ASB_MAX_VMS; ++i) free(g_actions[i].response);
+    ZeroMemory(g_actions, sizeof(g_actions));
     asb_mcp_destroy(g_mcp);g_mcp=NULL;
     if (g_url_group) { HttpCloseUrlGroup(g_url_group); g_url_group = 0; }
     if (g_req_queue) { HttpCloseRequestQueue(g_req_queue); g_req_queue = NULL; }
