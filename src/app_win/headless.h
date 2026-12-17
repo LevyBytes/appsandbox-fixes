@@ -17,6 +17,7 @@ void asb_api_stop(void);
 LRESULT asb_api_dispatch(void *request);
 void asb_api_resume(WPARAM slot, LPARAM ticket);
 void asb_api_cancel_start(UINT64 id);
+BOOL asb_api_viewer_pending(UINT64 id); /* zero checks all VMs */
 BOOL asb_api_busy(void);
 void asb_api_append_network_choices(JsonBuilder *json);
 

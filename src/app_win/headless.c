@@ -543,11 +543,16 @@ static void send_hr(HTTP_REQUEST_ID id, const char *action, const char *nu, AsbV
     }
 }
 
+/* The HTTP thread can now finish an earlier action during GUI dispatch.
+   Publish the ID last, and serialize slot lookup with retirement. */
 static ViewerAction *viewer_action(AsbVmId id)
 {
+    ViewerAction *found = NULL;
+    AcquireSRWLockShared(&g_action_lock);
     for (int i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_actions[i].id == id) return &g_actions[i];
-    return NULL;
+        if (g_actions[i].id == id) { found = &g_actions[i]; break; }
+    ReleaseSRWLockShared(&g_action_lock);
+    return found;
 }
 
 /* The GUI and API power commands share the same cancellation semantics.
@@ -556,16 +561,22 @@ void asb_api_cancel_start(UINT64 id)
 {
     if (!id) return;
     AcquireSRWLockShared(&g_action_lock);
-    ViewerAction *a = viewer_action(id);
-    if (a && !a->deleting) InterlockedExchange(&a->canceled, TRUE);
+    for (int i = 0; i < ASB_MAX_VMS; ++i) {
+        ViewerAction *a = &g_actions[i];
+        if (a->id == id && !a->deleting) InterlockedExchange(&a->canceled, TRUE);
+    }
     ReleaseSRWLockShared(&g_action_lock);
 }
 
-static BOOL viewer_work_pending(void)
+BOOL asb_api_viewer_pending(UINT64 id)
 {
+    if (id) return viewer_action(id) != NULL;
+    BOOL pending = FALSE;
+    AcquireSRWLockShared(&g_action_lock);
     for (int i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_actions[i].id) return TRUE;
-    return FALSE;
+        if (g_actions[i].id) { pending = TRUE; break; }
+    ReleaseSRWLockShared(&g_action_lock);
+    return pending;
 }
 
 /* Branch and snapshot indices can move while the GUI is closing a viewer.
@@ -602,7 +613,6 @@ static void defer_viewer_action(HTTP_REQUEST_ID request, VmInstance *v, BOOL del
         return;
     }
     a->request = request;
-    a->id = v->unique_id;
     a->runtime = v->runtime_id;
     a->deadline = GetTickCount64() + 30000;
     a->deleting = deleting;
@@ -610,13 +620,15 @@ static void defer_viewer_action(HTTP_REQUEST_ID request, VmInstance *v, BOOL del
     a->snapshot = snapshot;
     a->branch = branch;
     if (!viewer_disk_matches(a, v, TRUE)) {
-        a->id = 0;
         send_err(request,400,"Bad Request","invalid_arg","snapshot or branch not found");
         return;
     }
     wcscpy_s(a->branch_name, ARRAYSIZE(a->branch_name), name);
     a->suppress = suppress;
     if (asb_api_busy()) g_gui_call->deferred = TRUE;
+    AcquireSRWLockExclusive(&g_action_lock);
+    a->id = v->unique_id;
+    ReleaseSRWLockExclusive(&g_action_lock);
 }
 
 /* Runs on the same controller thread as the original request. Never keep a
@@ -651,6 +663,31 @@ static BOOL resume_viewer_action(ViewerAction *a)
 }
 
 /* Read the request entity body explicitly (reliable) -> wide string for json_get_*. */
+static BOOL service_viewers(void);
+
+/* Keep the caller's event and buffers alive until the I/O or GUI call finishes. */
+static void wait_with_viewers(HANDLE event)
+{
+    while (WaitForSingleObject(event, 100) == WAIT_TIMEOUT) {
+        if (!g_stop_all) service_viewers();
+    }
+}
+
+static ULONG receive_body(HTTP_REQUEST_ID id, char *buffer, ULONG size, ULONG *bytes)
+{
+    if (!service_viewers())
+        return HttpReceiveRequestEntityBody(g_req_queue, id, 0, buffer, size, bytes, NULL);
+    OVERLAPPED ov = {0};
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return GetLastError();
+    ULONG rc = HttpReceiveRequestEntityBody(g_req_queue, id, 0, buffer, size, NULL, &ov);
+    if (rc == ERROR_IO_PENDING) wait_with_viewers(ov.hEvent);
+    if (rc == ERROR_IO_PENDING || rc == NO_ERROR)
+        rc = GetOverlappedResult(g_req_queue, &ov, bytes, TRUE) ? NO_ERROR : GetLastError();
+    CloseHandle(ov.hEvent);
+    return rc;
+}
+
 static BOOL body_to_wide(PHTTP_REQUEST req, wchar_t *wout, int wcap)
 {
     char body[ASB_API_BODY_MAX+1]; int pos = 0;
@@ -667,15 +704,14 @@ static BOOL body_to_wide(PHTTP_REQUEST req, wchar_t *wout, int wcap)
     }
     for (;;) {
         ULONG bytes = 0;
-        ULONG r = HttpReceiveRequestEntityBody(g_req_queue, req->RequestId, 0,
-                    body + pos, (ULONG)(sizeof(body) - pos - 1), &bytes, NULL);
+        ULONG r = receive_body(req->RequestId, body + pos, (ULONG)(sizeof(body) - pos - 1), &bytes);
         pos += (int)bytes;
         if (r==ERROR_HANDLE_EOF) break;
         if (r!=NO_ERROR || !bytes) return FALSE;
         if (pos >= ASB_API_BODY_MAX) {
             char extra;
             bytes=0;
-            r=HttpReceiveRequestEntityBody(g_req_queue,req->RequestId,0,&extra,1,&bytes,NULL);
+            r=receive_body(req->RequestId,&extra,1,&bytes);
             if (bytes || r!=ERROR_HANDLE_EOF) return FALSE;
             break;
         }
@@ -2335,7 +2371,7 @@ static int handle_request(PHTTP_REQUEST req)
         int running = 0, p2, cnt = asb_vm_count();
         char rbuf[2048];
         api_json_get_bool(body, L"force", &force);
-        if (!force && viewer_work_pending()) {
+        if (!force && asb_api_viewer_pending(0)) {
             send_err(req->RequestId,409,"Conflict","viewer_action_pending",
                      "wait for pending VM operations to complete before shutting down the host");
             return 0;
@@ -2553,7 +2589,7 @@ static BOOL dispatch_gui(ApiCall *call, HTTP_REQUEST_ID request)
         send_err(request,503,"Service Unavailable","busy","cannot dispatch GUI request");
         return FALSE;
     }
-    WaitForSingleObject(call->done, INFINITE);
+    wait_with_viewers(call->done);
     if (!call->deferred) send_json(request, call->status ? call->status : 500,
         call->status ? call->reason : "Internal Server Error",
         call->response ? call->response : "{}");
@@ -2631,7 +2667,10 @@ static BOOL service_viewers(void)
             else watch = TRUE;
         }
         ViewerAction *a = &g_actions[i];
-        if (!a->id) continue;
+        AcquireSRWLockShared(&g_action_lock);
+        BOOL active = a->id != 0;
+        ReleaseSRWLockShared(&g_action_lock);
+        if (!active) continue;
         BOOL pending = g_gui_hwnd ? service_gui_action(a, i) : !resume_viewer_action(a);
         if (pending) watch = TRUE;
         else {
@@ -2656,8 +2695,7 @@ static ULONG receive_request(PHTTP_REQUEST req, ULONG capacity, ULONG *bytes)
     if (!ov.hEvent) return GetLastError();
     ULONG rc = HttpReceiveHttpRequest(g_req_queue, HTTP_NULL_ID, 0, req, capacity, NULL, &ov);
     if (rc == ERROR_IO_PENDING) {
-        while (!g_stop_all && WaitForSingleObject(ov.hEvent, 100) == WAIT_TIMEOUT)
-            if (!service_viewers()) break;
+        wait_with_viewers(ov.hEvent);
         rc = GetOverlappedResult(g_req_queue, &ov, bytes, TRUE) ? NO_ERROR : GetLastError();
     } else if (rc == ERROR_MORE_DATA) {
         *bytes = (ULONG)ov.InternalHigh;

@@ -1069,6 +1069,11 @@ static void tray_show_menu(HWND hwnd)
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
     } else if (cmd == TRAY_CMD_EXIT) {
+        if (asb_api_viewer_pending(0)) {
+            ShowWindow(hwnd, SW_RESTORE);
+            ui_show_alert(L"Wait for the pending viewer operation to finish before exiting.");
+            return;
+        }
         DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
         int slot = cmd - TRAY_CMD_STOP_BASE;
@@ -1292,6 +1297,10 @@ static void handle_webview2_message(const wchar_t *json)
             json_get_string(json, L"branchName", bname, 128);
             reconcile_displays();
             VmInstance *starting = asb_vm_instance(asb_vm_get(idx));
+            if (starting && asb_api_viewer_pending(starting->unique_id)) {
+                ui_show_alert(L"Wait for the pending VM operation to finish before starting the VM.");
+                return;
+            }
             if (starting && vm_display_idd_closing(starting->unique_id)) {
                 ui_show_alert(L"Wait for the previous viewer to close before starting the VM.");
                 return;
@@ -2007,6 +2016,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
             ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        if (asb_api_viewer_pending(0)) {
+            ui_show_alert(L"Wait for the pending viewer operation to finish before exiting.");
             return 0;
         }
         DestroyWindow(hwnd);

@@ -228,6 +228,9 @@ On Windows, `openDisplay: false` allows startup while an old viewer retires.
 Opening a replacement viewer still requires the old one to finish closing.
 GUI and API power-off commands both cancel pending starts. Clean API shutdown
 of the host returns `409 viewer_action_pending` until deferred operations finish.
+The Windows GUI also blocks exit and starting the affected VM while a start or
+delete is pending. The timeout still applies while another request uploads its
+body or waits for GUI dispatch.
 Standalone Windows hosts keep the console attached during graceful shutdown
 until the VM stops or the viewer is explicitly closed.
 
