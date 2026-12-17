@@ -14,14 +14,16 @@ A fork of [App Sandbox](https://github.com/jamesstringer90/appsandbox) by James 
 
 ### Multiple displays
 
-- A Windows VM can have up to 16 displays, each in its own window. A Displays column in the VM list has remove and add buttons, and the row's context menu offers the same.
-- On a running VM, Add plugs a monitor into the guest and opens its window, and Remove unplugs the highest-numbered display. On a stopped VM, the buttons set how many displays it starts with.
-- The pointer moves between a VM's windows as between monitors, following the guest's own display layout, and stays inside the VM until Alt+Tab. The window the pointer enters comes to the front.
-- A new display takes display 1's resolution, refresh rate, window size and Match window size setting. Every display's window has display 1's options and its own agent overlay. Audio and clipboard are shared across the VM's windows.
-- Every display also offers portrait resolutions (1050x1680, 1080x1920, 1200x1920, 1440x2560, 1600x2560 and 2160x3840), so a display can stand on its side and its window becomes tall.
+- A Windows VM supports up to 16 displays. In the VM list, click **+** under **Displays** and enter the width and height before the monitor connects. Click the display count to edit a resolution, even while the VM runs. The row menu also has **Add Display** and **Edit Displays**.
+- Display 1 defaults to 1920x1080. For a portrait second screen, enter 1080x1920. Each virtual monitor advertises one resolution at 60 Hz. Applying a change reconnects that monitor and may briefly blank its window. Resizing a host window leaves the guest resolution alone.
+- The guest display helper uses separate desktop sources by default. Keep automatic display management enabled for this behavior. The minus button removes the highest numbered display.
+- The clicked viewer keeps mouse capture even if a game moves the guest cursor onto another display. To switch, press Alt+Tab and click inside the other viewer. Opening or reconnecting an extra display leaves the active window alone.
+- When a click starts capture, the guest input helper releases a cursor restriction confined entirely outside the selected display. A game can impose another restriction later. If the helper cannot return the cursor, it withholds presses on the wrong display.
+- Each display has its own agent overlay. Audio and clipboard are shared across the VM's windows.
 - Closing an extra display's window unplugs that monitor. Closing display 1 unplugs every extra display.
-- The count is kept in `vms.cfg` as `DisplayCount=`. Each window's position and maximized state are kept in `display_windows.json` in the VM's folder.
-- Multiple displays need this fork's guest display driver (`tools/vdd`) and input helper (`tools/agent/appsandbox-input.c`) inside the VM. With older guest components, display 1 works as before and Add is disabled.
+- The VM stores each resolution in `vms.cfg` as `DisplaySize2=1080x1920`, for example. Older `DisplayCount` entries have no sizes, so add those extra displays again. Window positions and maximized state remain in `display_windows.json`.
+- The host also saves connector sizes by VM ID in `vms.cfg.displays`. Keep this file beside `vms.cfg` during rollback. An older host ignores the sizes. When you return to this version it restores sizes for VMs whose entries lost them.
+- Use matching builds of the host, the guest display driver (`tools/vdd`), the guest display helper and the input helper. The new driver waits for a primary resolution from the host. Older hosts cannot supply it.
 
 ### Hardware identity, protection and isolation
 

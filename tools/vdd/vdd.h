@@ -6,11 +6,8 @@ Module Name:
 
 Abstract:
 
-    AppSandbox Virtual Display Driver - Single 1920x1080 monitor with
-    direct HvSocket frame transport to the host (no agent middleman).
-
-    Single fixed-resolution monitor with framebuffer readback sent directly
-    over Hyper-V sockets.
+    AppSandbox Virtual Display Driver. Each Hyper-V connector advertises
+    the resolution supplied by the host and streams its own framebuffer.
 
 Environment:
 
@@ -284,7 +281,7 @@ typedef struct _VDD_SWAP_PROC {
 } VDD_SWAP_PROC;
 
 /* ============================================================================
- *  Display: one monitor of the adapter. Display 0 is always plugged in; the
+ *  Display: one monitor of the adapter. Display 0 stays after its first plug; the
  *  host plugs and unplugs displays 1 to VDD_MAX_DISPLAYS - 1 (Add Display).
  *  Each has its own monitor, swap chain processor, D3D device, frame channel,
  *  work item and recovery timer.
@@ -296,7 +293,7 @@ typedef struct _VDD_DISPLAY {
     UINT                index;              /* 0 to VDD_MAX_DISPLAYS - 1; also the connector index */
     int                 channel;            /* frame channel: ASB_DISPLAY_CHANNEL(index) */
     volatile LONG       plugged;            /* wanted by the host; always 1 for display 0 */
-    UINT                plugWidth;          /* first mode of an extra display when plugged */
+    UINT                plugWidth;          /* requested width, zero until configured */
     UINT                plugHeight;
     UINT                plugRefresh;
     BOOL                plugReplyPending;   /* under swapLock: PLUG awaiting a stable monitor */
@@ -371,7 +368,6 @@ struct MonitorContextWrapper
     VDD_DISPLAY* pContext;
     ResolutionEntry modes[VDD_MAX_MODES];
     UINT modeCount;
-    BOOL initialPlug;
     BOOL matchWindow;
     BOOL hdr;
     BOOL directRefresh;

@@ -20,6 +20,9 @@
 #define INPUT_MOUSE_POSITION_REPLY 11
 #define INPUT_UNICODE          12
 #define INPUT_MOUSE_CAPABILITIES 13 /* host to Windows helper, param1 = supported reply flags, no reply */
+/* Viewer click starting capture. param1 is the zero based display index.
+   An older helper ignores this hint and still receives the ordinary move. */
+#define INPUT_MOUSE_FOCUS     14
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
 #define INPUT_MOUSE_DISPLAY_VERSION 3
@@ -107,6 +110,13 @@ typedef struct {
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
 
+static inline int display_size_valid(unsigned width, unsigned height)
+{
+    return (width == 1280 && height == 720) ||
+        (width >= DISPLAY_MIN_WIDTH && width <= DISPLAY_MAX_WIDTH &&
+         height >= DISPLAY_MIN_HEIGHT && height <= DISPLAY_MAX_HEIGHT);
+}
+
 /* Display control (Add Display): host <-> guest display driver on channel
  * ASB_CH_DISPLAY_CONTROL. The host sends HELLO on connecting; the driver
  * answers STATE (index = number of displays it supports, status = bit mask of
@@ -115,18 +125,19 @@ typedef struct {
  * removal is still being retried). STATE height marks slots in transition:
  * keep tracking their presence but wait to open new windows for them.
  * PLUG asks for display `index`
- * (1 or more; display 0 is always there) at width x height @ refresh; UNPLUG
+ * including display 0 at width x height @ refresh. UNPLUG (extras only)
  * takes it away. RESULT reports creation or removal (0), adoption at the
  * existing mode (DISPLAY_CONTROL_ADOPTED), or a failing NTSTATUS,
  * and then a fresh STATE. The open connection is the host's presence: when it
  * closes, the driver unplugs every extra display after a short grace period. */
 #define DISPLAY_CONTROL_MAGIC   0x43445341u /* ASDC */
-#define DISPLAY_CONTROL_VERSION 1u
+#define DISPLAY_CONTROL_VERSION 2u
 #define DISPLAY_CONTROL_HELLO   1u
 #define DISPLAY_CONTROL_STATE   2u
 #define DISPLAY_CONTROL_PLUG    3u
 #define DISPLAY_CONTROL_UNPLUG  4u
 #define DISPLAY_CONTROL_RESULT  5u
+#define DISPLAY_CONTROL_BOOT    6u /* primary only, ignored after the first PLUG */
 #define DISPLAY_CONTROL_ADOPTED 1u
 
 #pragma pack(push, 1)

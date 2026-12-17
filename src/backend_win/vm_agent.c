@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "vm_agent.h"
+#include "headless_vm.h"
 #include "agent_version.h"
 #include "asb_events.h"
 #include "file_transfer.h"
@@ -52,6 +53,8 @@ typedef struct AgentConn {
     HANDLE         thread;
     SOCKET         sock;
     volatile BOOL  stop;
+    UINT boot_attempts;
+    ULONGLONG boot_due;
     /* Command synchronization */
     volatile BOOL  cmd_pending;
     HANDLE         cmd_done;     /* Event: signaled when response is ready */
@@ -204,6 +207,65 @@ static SOCKET connect_to_agent(VmInstance *vm, int timeout_ms)
     return s;
 }
 
+/* A headless VM also needs the primary monitor for capture. A viewer
+   can connect before this packet arrives, so BOOT never replaces a mode. */
+/* The control socket is nonblocking. Ask for STATE even when the driver
+   ignored BOOT because a viewer had already configured display 1. */
+static BOOL primary_arrived(AgentConn *conn, VmInstance *vm, SOCKET fd)
+{
+    DisplayControlPacket state;
+    int have = 0;
+    ULONGLONG end = GetTickCount64() + 250;
+    while (!conn->stop && !vm->shutdown_requested) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end) break;
+        struct timeval timeout = {0, (long)(end - now) * 1000};
+        fd_set reads;
+        FD_ZERO(&reads);
+        FD_SET(fd, &reads);
+        if (select(0, &reads, NULL, NULL, &timeout) <= 0) break;
+        int n = recv(fd, (char *)&state + have, (int)sizeof(state) - have, 0);
+        if (n <= 0) break;
+        have += n;
+        if (have != sizeof(state)) continue;
+        if (state.magic != DISPLAY_CONTROL_MAGIC || state.version != DISPLAY_CONTROL_VERSION) break;
+        if (state.type == DISPLAY_CONTROL_STATE && (state.status & 1) && !(state.height & 1))
+            return TRUE;
+        have = 0;
+    }
+    return FALSE;
+}
+
+/* One attempt per due tick of the existing agent loop. Never wait for
+   another idd_status message and never connect to the frame channel. */
+static void start_primary_display(AgentConn *conn, VmInstance *vm)
+{
+    AsbHeadlessTarget target = {0};
+    if (conn->stop || !vm->running || vm->shutdown_requested || !vm->idd_ready ||
+        vm->primary_ready || GetTickCount64() < conn->boot_due ||
+        _wcsicmp(vm->os_type, L"Windows")) return;
+    /* After the startup burst, keep checking at a low rate. A recovered
+       listener need not produce a new agent or driver status message. */
+    if (conn->boot_attempts < 10) ++conn->boot_attempts;
+    conn->boot_due = GetTickCount64() + (conn->boot_attempts == 10 ? 30000u :
+                                         min(conn->boot_attempts * 1000u, 5000u));
+    if (!get_vm_runtime_id(vm, &target.runtime)) return;
+    wcscpy_s(target.os_type, ARRAYSIZE(target.os_type), vm->os_type);
+    SOCKET fd = asb_channel_connect(&target, ASB_CH_DISPLAY_CONTROL, 500);
+    if (fd == INVALID_SOCKET) return;
+    if (!conn->stop && !vm->shutdown_requested && vm->running && !vm->primary_ready) {
+        UINT size = asb_vm_display_size((AsbVm)vm, 0);
+        DisplayControlPacket packets[] = {
+            {DISPLAY_CONTROL_MAGIC, DISPLAY_CONTROL_BOOT, DISPLAY_CONTROL_VERSION, 0,
+             LOWORD(size), HIWORD(size), 60, 0},
+            {DISPLAY_CONTROL_MAGIC, DISPLAY_CONTROL_HELLO, DISPLAY_CONTROL_VERSION}
+        };
+        if (!asb_channel_write(fd, packets, sizeof(packets)) && primary_arrived(conn, vm, fd))
+            InterlockedExchange(&vm->primary_ready, TRUE);
+    }
+    closesocket(fd);
+}
+
 /* ---- Notify UI of agent status change ---- */
 
 static void notify_agent_status(VmInstance *vm)
@@ -330,6 +392,11 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
            steal the single consumer slot or blank the display. asb_vm_idd_ready
            gates display-open on it. */
         vm->idd_ready = (strcmp(buf + 11, "ok") == 0);
+        if (!vm->idd_ready) {
+            InterlockedExchange(&vm->primary_ready, FALSE);
+            conn->boot_attempts = 0;
+            conn->boot_due = 0;
+        }
         ui_log(L"[%s] IDD driver: %S", vm->name, buf + 11);
         asb_events_changed();
     } else if (strncmp(buf, "hyperv_video:", 13) == 0) {
@@ -444,6 +511,8 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         if (InterlockedExchange(&vm->disk_resize_supported, FALSE)) state_changed = TRUE;
         conn->shim_delivery.requested = 0;
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
+        conn->boot_attempts = 0;
+        conn->boot_due = 0;
         vm->agent_online = TRUE;
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
@@ -535,6 +604,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                 continue;
             }
 
+            start_primary_display(conn, vm);
             /* Wait for data with 200ms timeout */
             FD_ZERO(&rfds);
             FD_SET(s, &rfds);
@@ -555,6 +625,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
 
         disconnected:
         /* Connection lost */
+        InterlockedExchange(&vm->primary_ready, FALSE);
         vm->agent_online = FALSE;
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_monitor_state, 0);
@@ -637,6 +708,7 @@ void vm_agent_stop(VmInstance *instance)
 
     instance->agent_online = FALSE;
     instance->idd_ready = FALSE;
+    InterlockedExchange(&instance->primary_ready, FALSE);
     free_conn(conn);
     notify_agent_status(instance);
 }

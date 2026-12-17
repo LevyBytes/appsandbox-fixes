@@ -1022,6 +1022,7 @@ function trapModalFocus(event, overlay) {
 }
 
 document.addEventListener('keydown', function(e) {
+    if (document.querySelector('dialog.display-editor[open]')) return;
     var confirmOverlay = document.getElementById('modal-overlay');
     if (confirmOverlay.classList.contains('active')) {
         if (e.key === 'Escape') { e.preventDefault(); modalResolve(false); }
@@ -1258,7 +1259,7 @@ function renderVmTable() {
             vm.sshEnabled, vm.sshState, vm.sshPort,
             vm.osType, vm.osName, vm.ramMb, vm.hddGb, vm.cpuCores,
             vm.gpuMode, vm.gpuId, vm.gpuName, vm.networkMode,
-            vm.displayCount, vm.displayMax, vm.displaysState,
+            vm.displayCount, vm.displayMax, vm.displaysState, JSON.stringify(vm.displaySizes),
             selectedSnap.get(vm.id) || 'current',
             /* Snapshot tree: take/delete/rename/branch must trigger a row rebuild
                so makeSnapCell re-runs. These fields only change on user snapshot
@@ -1300,7 +1301,7 @@ function renderVmTable() {
         if (tbody.children[i] !== tr) {
             tbody.insertBefore(tr, tbody.children[i] || null);
         }
-        if (action === 'add-display' || action === 'remove-display') {
+        if (action === 'add-display' || action === 'remove-display' || action === 'edit-displays') {
             var replacement = tr.querySelector('[data-vm-action="' + action + '"]');
             if (replacement && !replacement.disabled) replacement.focus({preventScroll: true});
         }
@@ -1314,77 +1315,100 @@ function makeCell(text, title) {
     return td;
 }
 
-/* Add Display: the number of displays the VM shows, with buttons to remove
- * and add one. On a running VM the open display window plugs or unplugs a
- * monitor; with the VM off it sets how many it starts with. */
-/* The count each VM was last asked for, until the host's list shows it (or
- * 5 seconds pass, timed for each click on its own, since the row is rebuilt
- * only when the host's fields change): clicks before that refresh count from
- * it, not from the row's older count. */
-var displayCountPending = {};
+function saveDisplaySize(vm, slot, width, height) {
+    sendCmd('setDisplaySize', {vmId: vm.id, slot: slot, width: width, height: height,
+        expected: vm.displaySizes[slot]});
+}
+
+function displaySizeValid(width, height) {
+    return Number.isInteger(width) && Number.isInteger(height) &&
+        ((width === 1280 && height === 720) ||
+         (width >= 1024 && width <= 7680 && height >= 768 && height <= 4320));
+}
+
+function openDisplayEditor(vm, adding) {
+    var dialog = document.createElement('dialog');
+    dialog.className = 'display-editor';
+    dialog.setAttribute('aria-labelledby', 'display-heading');
+    dialog.innerHTML = '<form><h2 id="display-heading"></h2>' +
+        '<label>Display<select name="slot"></select></label>' +
+        '<div class="display-dimensions">' +
+        '<label>Width (px)<input required type="number" min="1024" max="7680" name="width"></label>' +
+        '<label>Height (px)<input required type="number" min="720" max="4320" name="height"></label></div>' +
+        '<p>Use 1024\u20137680 by 768\u20134320 pixels, or 1280 \u00d7 720. For portrait, try 1080 \u00d7 1920.</p>' +
+        '<p class="display-note"></p><footer><button type="button">Cancel</button>' +
+        '<button type="submit" class="primary"></button></footer></form>';
+    var form = dialog.querySelector('form');
+    var fields = form.elements;
+    var title = adding ? 'Add Display' : 'Edit Displays';
+    dialog.querySelector('h2').textContent = title + ' \u00b7 ' + vm.name;
+    dialog.querySelector('.display-note').textContent = vm.running ?
+        'Applying a resolution reconnects that display. The guest screen may briefly go blank.' :
+        'The VM will use these settings when its display opens.';
+    dialog.querySelector('[type=submit]').textContent = adding ? 'Add Display' : 'Apply';
+    dialog.querySelector('[type=button]').onclick = function() { dialog.close(); };
+    vm.displaySizes.forEach(function(size, index) {
+        if (adding ? index !== vm.displaySizes.indexOf(0) : !size) return;
+        var label = 'Display ' + (index + 1);
+        if (size) label += '  (' + (size & 65535) + ' \u00d7 ' + (size >>> 16) + ')';
+        fields.slot.add(new Option(label, String(index)));
+    });
+    fields.slot.disabled = adding;
+    fields.slot.onchange = function() {
+        var size = vm.displaySizes[Number(fields.slot.value)];
+        fields.width.value = size ? size & 65535 : '';
+        fields.height.value = size ? size >>> 16 : '';
+        fields.height.setCustomValidity('');
+    };
+    fields.slot.onchange();
+    form.oninput = function() { fields.height.setCustomValidity(''); };
+    form.onsubmit = function(event) {
+        event.preventDefault();
+        var width = fields.width.valueAsNumber, height = fields.height.valueAsNumber;
+        if (!displaySizeValid(width, height)) {
+            fields.height.setCustomValidity('Use at least 768 pixels high, or enter 1280 by 720.');
+            fields.height.reportValidity();
+            return;
+        }
+        saveDisplaySize(vm, Number(fields.slot.value), width, height);
+        dialog.close();
+    };
+    dialog.onclose = function() { dialog.remove(); };
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    (adding ? fields.width : fields.slot).focus();
+}
 
 function makeDisplayCell(vm, bld) {
-    var max = vm.displayMax || 1;
-    var pending = displayCountPending[vm.id];
-    if (pending && pending.count === (vm.displayCount || 1)) {
-        delete displayCountPending[vm.id];
-        pending = null;
-    }
-    var count = pending ? pending.count : vm.displayCount || 1;
-    var unsupported = vm.running && vm.displaysState === 'unsupported';
     var td = document.createElement('td');
     td.className = 'display-cell';
-    function change(delta) {
-        var now = displayCountPending[vm.id];
-        var base = now ? now.count : count;
-        var next = Math.max(1, Math.min(max, base + delta));
-        if (next === base) return;
-        var entry = {count: next};
-        displayCountPending[vm.id] = entry;
-        update(next);
-        sendCmd('setDisplayCount', {vmId: vm.id, count: next});
-        /* Not shown by the host in time: the row shows the host's count
-         * again, rebuilt though the host's fields have not changed. */
-        setTimeout(function() {
-            if (displayCountPending[vm.id] !== entry) return;
-            delete displayCountPending[vm.id];
-            delete rowSigCache[vm.id];
-            renderVmTable();
-        }, 5000);
+    if (!vm.displaySizes || vm.displayMax <= 1) {
+        td.textContent = '1';
+        return td;
     }
-    function button(cls, label, text, delta, title) {
+    var unsupported = vm.running && vm.displaysState === 'unsupported';
+    var last = vm.displaySizes.length - 1;
+    while (last > 0 && !vm.displaySizes[last]) --last;
+    function button(action, label, text, disabled, click) {
         var btn = document.createElement('button');
-        btn.className = 'icon-btn ' + cls;
+        btn.className = 'icon-btn ' + action;
         btn.textContent = text;
-        btn.dataset.vmAction = cls;
+        btn.dataset.vmAction = action;
         btn.dataset.menuLabel = label;
         btn.setAttribute('aria-label', label);
-        btn.title = title;
-        btn.onclick = function() { change(delta); };
-        return btn;
+        btn.title = unsupported && action !== 'remove-display' ?
+            'Update the VM display driver and helpers, then restart the VM.' : label;
+        btn.disabled = bld || vm.shuttingDown || disabled;
+        btn.classList.toggle('inactive', btn.disabled);
+        btn.onclick = click;
+        td.appendChild(btn);
     }
-    function update(value) {
-        shown.textContent = value;
-        remove.disabled = bld || value <= 1;
-        add.disabled = bld || unsupported || value >= max;
-        remove.classList.toggle('inactive', remove.disabled);
-        add.classList.toggle('inactive', add.disabled);
-    }
-    var shown = document.createElement('span');
-    shown.className = 'display-count';
-    td.title = unsupported
-        ? 'This VM\'s display driver or input helper cannot add displays. Update the VM\'s driver and helpers, then restart the VM.'
-        : max > 1 ? 'Displays this VM shows (up to ' + max + ')' : 'This VM shows one display';
-    /* With live display control unsupported the saved count can still be
-       lowered; only adding waits for an updated guest. */
-    var remove = button('remove-display', 'Remove Display', '\u2212', -1,
-        'Remove a display (unplugs the highest-numbered display)');
-    var add = button('add-display', 'Add Display', '+', 1,
-        'Add a display (plugs in another monitor; each opens in its own window)');
-    update(count);
-    td.appendChild(remove);
-    td.appendChild(shown);
-    td.appendChild(add);
+    button('remove-display', 'Remove Display ' + (last + 1), '\u2212', !last,
+        function() { saveDisplaySize(vm, last, 0, 0); });
+    button('edit-displays', 'Edit Displays', vm.displayCount + ' \u270e', unsupported,
+        function() { openDisplayEditor(vm, false); });
+    button('add-display', 'Add Display', '+', unsupported || vm.displaySizes.indexOf(0) < 0,
+        function() { openDisplayEditor(vm, true); });
     return td;
 }
 
@@ -1408,7 +1432,7 @@ function vmContextItems(id) {
     var row = rowCache[id], index = vmIndexById(id);
     if (!row || index < 0) return null;
     if (index !== selectedVm) selectVm(index);
-    var order = ['start', 'connect-idd', 'add-display', 'remove-display', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
+    var order = ['start', 'connect-idd', 'add-display', 'edit-displays', 'remove-display', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
     var buttons = order.map(function(action) { return row.querySelector('[data-vm-action="' + action + '"]'); })
         .filter(function(btn) { return btn && !btn.disabled && !btn.classList.contains('hidden'); });
     return { vmId: id, items: buttons.map(function(btn) { return { action: btn.dataset.vmAction, label: btn.dataset.menuLabel }; }) };
@@ -2158,6 +2182,20 @@ function onPrereqResult(msg) {
 /* ---- Modal ---- */
 
 function showModal(title, message, confirmText, opts) {
+    // Native dialogs make the rest of the document inert. Wait until
+    // the editor closes before showing or focusing an overlay behind it.
+    var editor = document.querySelector('dialog.display-editor[open]');
+    if (editor) {
+        if (!editor.afterClose) {
+            editor.afterClose = new Promise(function(resolve) {
+                editor.addEventListener('close', resolve, {once: true});
+            });
+        }
+        editor.afterClose = editor.afterClose.then(function() {
+            return showModal(title, message, confirmText, opts);
+        });
+        return editor.afterClose;
+    }
     var previousFocus = document.activeElement;
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-message').textContent = message;

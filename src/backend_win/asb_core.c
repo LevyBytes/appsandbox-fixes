@@ -1,4 +1,5 @@
 #include "../core/linux_provision.h"
+#include "../core/protocol.h"
 /*
  * asb_core.c -- App Sandbox Core Library implementation.
  *
@@ -755,8 +756,123 @@ done:
     return error;
 }
 
+static BOOL prepare_config_file(FILE *f, const wchar_t *temporary, DWORD *grant_error)
+{
+    BOOL ok = !ferror(f) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
+    if (fclose(f) != 0) ok = FALSE;
+    if (ok) {
+        DWORD error=config_allow_user_write(temporary);
+        if (error) {
+            *grant_error=error;
+            ok=FALSE;
+        }
+    }
+    if (!ok) DeleteFileW(temporary);
+    return ok;
+}
+
+/* A rollback host rewrites vms.cfg without DisplaySize keys. Keep only
+   the connector settings in a sibling file, keyed by persistent VM ID. */
+static BOOL layout_path(wchar_t path[MAX_PATH])
+{
+    get_config_path(path, MAX_PATH);
+    return wcslen(path) + ARRAYSIZE(L".displays") <= MAX_PATH &&
+           !wcscat_s(path, MAX_PATH, L".displays");
+}
+
+/* An explicit primary also represents a layout with no extra displays.
+   A rollback host strips every DisplaySize key, including this one. */
+static UINT saved_display_size(const VmInstance *vm, int slot)
+{
+    UINT size = vm->display_sizes[slot];
+    return slot || size ? size : (UINT)MAKELONG(1920, 1080);
+}
+
+static BOOL save_layout_copy(void)
+{
+    wchar_t path[MAX_PATH], directory[MAX_PATH], temporary[MAX_PATH];
+    if (!layout_path(path)) return FALSE;
+    wcscpy_s(directory, MAX_PATH, path);
+    wchar_t *slash = wcsrchr(directory, L'\\');
+    if (!slash) return FALSE;
+    *slash = 0;
+    if (!GetTempFileNameW(directory, L"asd", 0, temporary)) return FALSE;
+    FILE *f = NULL;
+    if (_wfopen_s(&f, temporary, L"w,ccs=UTF-8")) {
+        DeleteFileW(temporary);
+        return FALSE;
+    }
+    for (int i = 0; i < g_vm_count; ++i) {
+        VmInstance *vm = &VM_AT(i);
+        if (vm->building_vhdx || vm->is_template) continue;
+        wchar_t id[ASB_VM_ID_TEXT_SIZE];
+        asb_vm_id_format_w(vm->unique_id, id);
+        for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot) {
+            UINT size = saved_display_size(vm, slot);
+            if (size) fwprintf(f, L"%ls %d %ux%u\n", id, slot + 1, LOWORD(size), HIWORD(size));
+        }
+    }
+    DWORD error = 0;
+    if (!prepare_config_file(f, temporary, &error)) return FALSE;
+    if (MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return TRUE;
+    DeleteFileW(temporary);
+    return FALSE;
+}
+
+static void restore_layout_copy(void)
+{
+    wchar_t path[MAX_PATH], line[128], id[ASB_VM_ID_TEXT_SIZE];
+    FILE *f = NULL;
+    if (!layout_path(path) || _wfopen_s(&f, path, L"r,ccs=UTF-8")) return;
+    /* Any valid size is authoritative, including older records that
+       contain only extras and implicitly use the default primary. */
+    BOOL missing[ASB_MAX_VMS] = {0};
+    for (int i = 0; i < g_vm_count; ++i) {
+        missing[i] = !VM_AT(i).is_template;
+        for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot)
+            if (VM_AT(i).display_sizes[slot]) missing[i] = FALSE;
+    }
+    while (fgetws(line, ARRAYSIZE(line), f)) {
+        unsigned slot, width, height;
+        wchar_t tail[2];
+        if (swscanf_s(line, L"%19ls %2u %4ux%4u %1ls", id, (unsigned)ARRAYSIZE(id),
+                      &slot, &width, &height, tail, 2u) != 4 ||
+            !slot || slot > ASB_DISPLAY_MAX || !display_size_valid(width, height)) continue;
+        AsbVmId key = asb_vm_id_parse_w(id);
+        for (int i = 0; key && i < g_vm_count; ++i)
+            if (missing[i] && VM_AT(i).unique_id == key)
+                VM_AT(i).display_sizes[slot - 1] = MAKELONG(width, height);
+    }
+    fclose(f);
+}
+
+/* Publish the rollback layout before replacing vms.cfg. Keep the previous
+   copy for an ordinary failure of the second rename. The two renames are
+   separate: after interruption an intact marked vms.cfg still wins. */
+static BOOL publish_vm_list(const wchar_t *directory, const wchar_t *temporary, const wchar_t *path)
+{
+    wchar_t layout[MAX_PATH], previous[MAX_PATH];
+    if (!layout_path(layout) || !GetTempFileNameW(directory, L"old", 0, previous)) return FALSE;
+    BOOL existed = CopyFileW(layout, previous, FALSE);
+    if (!existed && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        DeleteFileW(previous);
+        return FALSE;
+    }
+    BOOL ok = FALSE;
+    if (save_layout_copy()) {
+        ok = MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!ok && !(existed ? MoveFileExW(previous, layout, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                             : DeleteFileW(layout))) {
+            asb_alert(L"Could not restore the previous display backup. Check the layout before rolling back.");
+            return FALSE;
+        }
+    }
+    DeleteFileW(previous);
+    return ok;
+}
+
 /* Writes vms.cfg from the records in memory. Called only by save_vm_list,
-   under g_save_lock. *grant_error is set when the file's access could not
+   under g_config_lock. *grant_error is set when the file's access could not
    be granted. */
 static BOOL write_vm_list(DWORD *grant_error)
 {
@@ -845,24 +961,17 @@ static BOOL write_vm_list(DWORD *grant_error)
             fwprintf(f, L"Protected=1\n");
         if (VM_AT(i).guest_isolation_off)
             fwprintf(f, L"GuestStateIsolation=0\n");
-        if (VM_AT(i).display_count > 1)
-            fwprintf(f, L"DisplayCount=%ld\n", VM_AT(i).display_count);
+        for (int slot = 0; slot < ASB_DISPLAY_MAX; ++slot) {
+            UINT size = saved_display_size(&VM_AT(i), slot);
+            if (size) fwprintf(f, L"DisplaySize%d=%ux%u\n", slot + 1, LOWORD(size), HIWORD(size));
+        }
         if (VM_AT(i).legacy_disk_resize_supported)
             fwprintf(f, L"DiskResizeSupported=1\n");
         fwprintf(f, L"\n");
     }
 
-    BOOL ok = !ferror(f) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
-    if (fclose(f) != 0) ok = FALSE;
-    if (ok) {
-        DWORD error=config_allow_user_write(temporary);
-        if (error) {
-            *grant_error=error;
-            ok=FALSE;
-        }
-    }
-    if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return TRUE;
+    if (!prepare_config_file(f, temporary, grant_error)) return FALSE;
+    if (publish_vm_list(directory, temporary, path)) return TRUE;
     DeleteFileW(temporary);
     return FALSE;
 }
@@ -1097,9 +1206,12 @@ static void load_vm_list(void)
             vm->protected_vm = (_wtoi(line + 10) != 0);
         else if (wcsncmp(line, L"GuestStateIsolation=", 20) == 0)
             vm->guest_isolation_off = (_wtoi(line + 20) == 0);
-        else if (wcsncmp(line, L"DisplayCount=", 13) == 0) {
-            int count = _wtoi(line + 13);
-            vm->display_count = count < 1 ? 1 : count > ASB_DISPLAY_MAX ? ASB_DISPLAY_MAX : count;
+        else if (wcsncmp(line, L"DisplaySize", 11) == 0) {
+            unsigned slot, width, height;
+            wchar_t tail[2];
+            if (swscanf_s(line + 11, L"%2u=%4ux%4u%1ls", &slot, &width, &height, tail, 2u) == 3 &&
+                slot && slot <= ASB_DISPLAY_MAX && display_size_valid(width, height))
+                vm->display_sizes[slot - 1] = MAKELONG(width, height);
         }
         else if (wcscmp(line, L"DiskResizeSupported=1") == 0) {
             vm->disk_resize_supported = TRUE;
@@ -1139,6 +1251,7 @@ static void load_vm_list(void)
         return;
     }
     for (int i = 0; i < g_vm_count; ++i) VM_AT(i).unique_id = ids[i];
+    restore_layout_copy();
     AsbVmId template_ids[ASB_MAX_TEMPLATES];
     for (int i=0;i<g_template_count;++i) template_ids[i]=g_templates[i].unique_id;
     int templates_migrated=asb_vm_ids_ensure(template_ids,(size_t)g_template_count);
@@ -4113,40 +4226,69 @@ ASB_API int asb_vm_display_max(AsbVm vm)
     return inst && !_wcsicmp(inst->os_type, L"Windows") ? ASB_DISPLAY_MAX : 1;
 }
 
-ASB_API int asb_vm_display_count(AsbVm vm)
+ASB_API UINT asb_vm_display_size(AsbVm vm, int index)
 {
     VmInstance *inst = vm_inst(vm);
-    LONG count = inst ? InterlockedCompareExchange(&inst->display_count, 0, 0) : 1;
-    int max = asb_vm_display_max(vm);
-    return count < 1 ? 1 : count > max ? max : (int)count;
+    if (!inst || index < 0 || index >= asb_vm_display_max(vm)) return 0;
+    config_lock();
+    UINT size = saved_display_size(inst, index);
+    config_unlock();
+    return size;
 }
 
-/* Callers: the VM list (VM off, or no display window open) and display 1's
-   window thread (every change while its window is open), so one VM's live and
-   saved counts change in one order. The configuration lock makes set, save
-   and rollback one step. */
+ASB_API int asb_vm_display_count(AsbVm vm)
+{
+    int count = 1;
+    for (int i = 1; i < asb_vm_display_max(vm); ++i)
+        if (asb_vm_display_size(vm, i)) ++count;
+    return count;
+}
 
-ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count)
+/* A stale editor cannot overwrite another edit or reopen a closed display. */
+ASB_API HRESULT asb_vm_set_display_size(AsbVm vm, int index, UINT size, UINT expected)
 {
     VmInstance *inst = vm_inst(vm);
+    if (!inst || index < 0 || index >= asb_vm_display_max(vm) ||
+        (size ? !display_size_valid(LOWORD(size), HIWORD(size)) : !index)) return E_INVALIDARG;
     HRESULT hr = S_OK;
-    if (!inst || count < 1 || count > asb_vm_display_max(vm)) return E_INVALIDARG;
     config_lock();
-    if (asb_vm_display_count(vm) != count) {
-        LONG previous = InterlockedExchange(&inst->display_count, count);
+    UINT previous = inst->display_sizes[index];
+    if (expected != asb_vm_display_size(vm, index)) hr = E_ABORT;
+    else if (size != expected) {
+        inst->display_sizes[index] = size;
         if (!save_vm_list()) {
-            InterlockedExchange(&inst->display_count, previous);
+            inst->display_sizes[index] = previous;
             hr = E_FAIL;
+        } else {
+            ++inst->display_revision[index];
         }
-    } else {
-        count = 0;
     }
     config_unlock();
-    /* The save announced the new count before writing it: announce the
-       restored one too. */
     if (FAILED(hr)) asb_events_changed();
-    if (hr == S_OK && count)
-        asb_log(L"VM \"%s\": %d display%s.", inst->name, count, count == 1 ? L"" : L"s");
+    return hr;
+}
+
+/* Snapshot the saved connector at WM_CLOSE, independent of when the
+   primary applies the refresh. A remove and re-add can reuse the same size. */
+ASB_API UINT64 asb_vm_display_stamp(AsbVm vm, UINT index)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !index || index >= ASB_DISPLAY_MAX) return 0;
+    config_lock();
+    UINT64 stamp = ((UINT64)inst->display_revision[index] << 32) | inst->display_sizes[index];
+    config_unlock();
+    return stamp;
+}
+
+ASB_API HRESULT asb_vm_close_display(AsbVm vm, UINT index, UINT64 stamp)
+{
+    config_lock();
+    UINT64 current = asb_vm_display_stamp(vm, index);
+    HRESULT hr = !(UINT)current ? S_OK : current != stamp ? E_ABORT :
+        asb_vm_set_display_size(vm, index, 0, (UINT)stamp);
+    config_unlock();
+    if (hr == E_ABORT)
+        asb_alert(L"The display changed after its window closed. The newer display settings were kept.");
     return hr;
 }
 

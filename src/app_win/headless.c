@@ -2012,13 +2012,12 @@ static int handle_request(PHTTP_REQUEST req)
                 return 0;
             }
             if (verb == HttpVerbGET) {
-                /* Pollable state -- NO window, and NO frame-channel contact. "ready" is
-                   asb_vm_idd_ready: running + agent-online + the agent's latched
-                   idd_status flag, so a client can poll this on an interval (it disturbs
-                   nothing) and POST to open once ready. */
+                /* POST can open a viewer as soon as the driver is healthy.
+                   Windows readiness requires a stable primary, even with no viewer. */
                 char b[192];
                 BOOL open = display_is_open(v->unique_id);
-                BOOL ready = open || asb_vm_idd_ready(vm);
+                BOOL ready = _wcsicmp(v->os_type, L"Windows") ? open || asb_vm_idd_ready(vm) :
+                    asb_vm_idd_ready(vm) && !v->shutdown_requested && v->primary_ready;
                 int monitor = asb_vm_display_monitor_state(vm);
                 sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
                           open ? "true" : "false", ready ? "true" : "false",

@@ -206,13 +206,13 @@ ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled);
 ASB_API BOOL    asb_vm_sas_supported(AsbVm vm);
 ASB_API HRESULT asb_vm_send_sas(AsbVm vm);
 ASB_API void    asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed);
-/* Add Display: how many displays a Windows VM shows, 1 to ASB_DISPLAY_MAX.
-   asb_vm_set_display_count persists the count in vms.cfg without changing
-   open windows. For live changes use vm_display_idd_set_display_count on
-   display 1, which saves and applies the request. Other guests have 1. */
+/* Zero based connectors. A zero size removes an extra display. */
 ASB_API int     asb_vm_display_count(AsbVm vm);
 ASB_API int     asb_vm_display_max(AsbVm vm);
-ASB_API HRESULT asb_vm_set_display_count(AsbVm vm, int count);
+ASB_API UINT    asb_vm_display_size(AsbVm vm, int index);
+ASB_API UINT64  asb_vm_display_stamp(AsbVm vm, UINT index);
+ASB_API HRESULT asb_vm_close_display(AsbVm vm, UINT index, UINT64 stamp);
+ASB_API HRESULT asb_vm_set_display_size(AsbVm vm, int index, UINT size, UINT expected);
 ASB_API BOOL    asb_vm_is_building(AsbVm vm);
 ASB_API DWORD   asb_vm_ram_mb(AsbVm vm);
 ASB_API DWORD   asb_vm_hdd_gb(AsbVm vm);

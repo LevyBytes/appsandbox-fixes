@@ -20,11 +20,70 @@ static BOOL is_appsandbox_display(const DISPLAYCONFIG_PATH_INFO *path)
         !_wcsicmp(target.monitorFriendlyDeviceName, L"AppSandboxVDD");
 }
 
+static BOOL same_adapter(LUID a, LUID b)
+{
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+/* QDC_ALL_PATHS includes alternate sources for a target. Keep active
+   assignments first. Give each cloned or inactive target a free source. */
+static LONG select_extended_paths(const DISPLAYCONFIG_PATH_INFO *paths, UINT32 count,
+                                  DISPLAYCONFIG_PATH_INFO *selected, UINT32 *used,
+                                  BOOL *changed)
+{
+    *used = 0;
+    *changed = FALSE;
+    for (UINT32 i = 0; i < count; ++i) {
+        const DISPLAYCONFIG_PATH_INFO *path = &paths[i];
+        if (!path->targetInfo.targetAvailable || !is_appsandbox_display(path)) continue;
+        UINT32 j;
+        for (j = 0; j < *used; ++j) {
+            if (selected[j].targetInfo.id == path->targetInfo.id &&
+                same_adapter(selected[j].targetInfo.adapterId, path->targetInfo.adapterId)) break;
+        }
+        if (j == *used) ++*used;
+        else if (!(path->flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        selected[j] = *path;
+    }
+    for (UINT32 i = 0; i < *used; ++i) {
+        DISPLAYCONFIG_PATH_INFO *path = &selected[i];
+        BOOL active = (path->flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+        if (active) {
+            if (path->targetInfo.rotation != DISPLAYCONFIG_ROTATION_IDENTITY)
+                *changed = TRUE;
+            UINT32 j;
+            for (j = 0; j < i; ++j)
+                if (selected[j].sourceInfo.id == path->sourceInfo.id &&
+                    same_adapter(selected[j].sourceInfo.adapterId, path->sourceInfo.adapterId)) break;
+            if (j == i) continue;
+        }
+        UINT32 k;
+        for (k = 0; k < count; ++k) {
+            const DISPLAYCONFIG_PATH_INFO *candidate = &paths[k];
+            if (!candidate->targetInfo.targetAvailable ||
+                candidate->targetInfo.id != path->targetInfo.id ||
+                !same_adapter(candidate->targetInfo.adapterId, path->targetInfo.adapterId)) continue;
+            UINT32 j;
+            for (j = 0; j < *used; ++j) {
+                if (i == j || !(selected[j].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+                if (selected[j].sourceInfo.id == candidate->sourceInfo.id &&
+                    same_adapter(selected[j].sourceInfo.adapterId, candidate->sourceInfo.adapterId)) break;
+            }
+            if (j == *used) break;
+        }
+        if (k == count) return ERROR_NOT_READY;
+        *path = paths[k];
+        path->flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        *changed = TRUE;
+    }
+    return ERROR_SUCCESS;
+}
+
 static int disable_extra_displays(void)
 {
     HDESK original_desktop = GetThreadDesktop(GetCurrentThreadId());
     HDESK input_desktop = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_PATH_INFO *paths = NULL, *selected = NULL;
     DISPLAYCONFIG_MODE_INFO *modes = NULL;
     UINT32 path_count = 0, mode_count = 0;
     LONG result = ERROR_INSUFFICIENT_BUFFER;
@@ -55,27 +114,33 @@ static int disable_extra_displays(void)
     if (result == ERROR_SUCCESS && paths && modes) {
         UINT32 kept = 0, active = 0;
         BOOL activate = FALSE;
-        for (UINT32 i = 0; i < path_count; i++) {
-            if (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) active++;
-            if (!paths[i].targetInfo.targetAvailable || !is_appsandbox_display(&paths[i])) continue;
-            UINT32 j;
-            for (j = 0; j < kept; j++) {
-                if (paths[j].targetInfo.id == paths[i].targetInfo.id &&
-                    paths[j].targetInfo.adapterId.LowPart == paths[i].targetInfo.adapterId.LowPart &&
-                    paths[j].targetInfo.adapterId.HighPart == paths[i].targetInfo.adapterId.HighPart) break;
-            }
-            if (j < kept) continue;
-            if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) {
-                activate = TRUE;
-                paths[i].flags |= DISPLAYCONFIG_PATH_ACTIVE;
-            }
-            paths[kept++] = paths[i];
+        for (UINT32 i = 0; i < path_count; ++i)
+            if (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) ++active;
+        selected = calloc(path_count, sizeof(*selected));
+        if (!selected) {
+            result = ERROR_NOT_ENOUGH_MEMORY;
+            goto done;
         }
-        if (kept && (activate || kept < active)) {
+        result = select_extended_paths(paths, path_count, selected, &kept, &activate);
+        if (result != ERROR_SUCCESS) goto done;
+        if (kept && activate) {
+            /* Distinct source IDs define an extended desktop. Let Windows
+               place the displays using each monitor's sole preferred mode. */
+            for (UINT32 i = 0; i < kept; ++i) {
+                selected[i].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                selected[i].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                selected[i].targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+                selected[i].targetInfo.refreshRate = (DISPLAYCONFIG_RATIONAL){0, 0};
+                selected[i].targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+            }
+            if (WaitForSingleObject(g_display_stop, 0) != WAIT_OBJECT_0)
+                result = SetDisplayConfig(kept, selected, 0, NULL,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE);
+        } else if (kept && kept < active) {
             POINTL origin = {0};
             BOOL have_origin = FALSE;
             for (UINT32 i = 0; i < kept; i++) {
-                UINT32 index = paths[i].sourceInfo.modeInfoIdx;
+                UINT32 index = selected[i].sourceInfo.modeInfoIdx;
                 if (index == DISPLAYCONFIG_PATH_MODE_IDX_INVALID) continue;
                 if (index >= mode_count || modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
                     result = ERROR_INVALID_DATA;
@@ -94,12 +159,12 @@ static int disable_extra_displays(void)
                 }
             }
             if (WaitForSingleObject(g_display_stop, 0) != WAIT_OBJECT_0)
-                result = SetDisplayConfig(kept, paths, mode_count, modes,
-                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE |
-                    (activate ? SDC_ALLOW_CHANGES : 0));
+                result = SetDisplayConfig(kept, selected, mode_count, modes,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE);
         }
     }
 done:
+    free(selected);
     free(modes);
     free(paths);
     if (input_desktop) {
@@ -115,6 +180,11 @@ static DWORD WINAPI display_worker(LPVOID parameter)
     HANDLE events[] = {g_display_stop, g_display_changed};
     while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
         DWORD result = (DWORD)disable_extra_displays();
+        /* A monitor may arrive before Windows publishes the alternate paths. */
+        for (int retry = 0; result == ERROR_NOT_READY && retry < 4; ++retry) {
+            if (WaitForSingleObject(g_display_stop, 250) != WAIT_TIMEOUT) return 0;
+            result = (DWORD)disable_extra_displays();
+        }
         if (result != ERROR_SUCCESS) {
             PostMessageW(window, WM_CLOSE, 0, 0);
             return result;
