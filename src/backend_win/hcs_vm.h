@@ -88,6 +88,7 @@ typedef struct {
     BOOL        network_cleaned;  /* TRUE after network teardown (idempotent guard) */
     BOOL        agent_online;     /* TRUE when persistent agent connection is active */
     volatile LONG display_monitor_state;
+    volatile LONG display_hdr_state;
     volatile LONG sas_supported;
     volatile LONG primary_ready; /* stable display 1 confirmed by driver STATE */
     BOOL        idd_ready;        /* TRUE once the agent reports the display driver is up (idd_status:ok) */

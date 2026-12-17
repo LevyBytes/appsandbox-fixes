@@ -1,5 +1,7 @@
 #include "headless_vm.h"
 #include "../core/file_transfer.h"
+#include "../../tools/transport/asb_transport.h"
+#include <strings.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -14,7 +16,7 @@
 
 struct AsbMacInput {
     atomic_int references,stop;
-    pthread_mutex_t lock,actions;
+    pthread_mutex_t lock;
     pthread_cond_t changed;
     pthread_t thread;
     AsbMacHeadlessTarget target;
@@ -54,7 +56,7 @@ static int emit(void *context,const InputPacket *packet)
         }
         return 1;
     }
-    if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+    if (packet->type!=INPUT_PAD_REMOVE && n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
         if (s->router.write_blocked>=0) s->router.write_blocked=1;
         return 0;
     }
@@ -66,7 +68,7 @@ void asb_mac_input_release(AsbMacInput *s)
 {
     if (s && atomic_fetch_sub(&s->references,1)==1) {
         asb_mac_channel_release(s->target.channel);
-        pthread_mutex_destroy(&s->lock);pthread_mutex_destroy(&s->actions);
+        pthread_mutex_destroy(&s->lock);
         pthread_cond_destroy(&s->changed);free(s);
     }
 }
@@ -79,19 +81,20 @@ static int input_stopped(void *context)
 static void *input_worker(void *context)
 {
     AsbMacInput *s=context;
+    int native=!strcasecmp(s->target.os_type,"macOS");
     while (!atomic_load(&s->stop)) {
         pthread_mutex_lock(&s->lock);
         int needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition || s->held_buttons;
         if (!needed) wait_changed(s,100);
         pthread_mutex_unlock(&s->lock);
         if (!needed) continue;
-        int fd=asb_mac_channel_connect(&s->target,3,1000);
+        int fd=native?asb_mac_native_input_connect(&s->target):asb_mac_channel_connect(&s->target,ASB_CH_INPUT,1000);
         if (fd<0) { usleep(100000);continue; }
-        int keyboard=1,mouse=0;
+        int keyboard=1,mouse=0,pad=0;
         pthread_mutex_lock(&s->lock);
         if (s->retired) { pthread_mutex_unlock(&s->lock);close(fd);break; }
         s->fd=fd;pthread_mutex_unlock(&s->lock);
-        int good=asb_mac_input_versions(fd,input_stopped,s,&keyboard,&mouse);
+        int good=asb_mac_input_versions(fd,input_stopped,s,&keyboard,&mouse,native?NULL:&pad);
         /* A legacy version 2 router can set the handover bit by counting.
            Advertise refusal handling separately, before any input. */
         if (good && mouse==INPUT_MOUSE_NORMALIZED_VERSION && !strcasecmp(s->target.os_type,"Windows")) {
@@ -104,6 +107,7 @@ static void *input_worker(void *context)
         }
         fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);
         pthread_mutex_lock(&s->lock);
+        s->router.gamepads.version=pad;
         s->fd=fd;s->connected=1;s->keyboard=keyboard;s->mouse=mouse;
         /* Before publishing this connection, finish presses left down in
            older helpers. A failed write leaves the remaining bits intact. */
@@ -138,13 +142,13 @@ static void *input_worker(void *context)
             count=0;
             if (response.magic!=INPUT_MAGIC) break;
             pthread_mutex_lock(&s->lock);
-            asb_input_router_reply(&s->router,&response);
+            int handled=asb_input_router_reply(&s->router,&response);
             if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) {
                 s->barrier_withheld=response.param3&INPUT_MOUSE_REPLY_WITHHELD;
                 s->barrier_unreleased=(response.param3&INPUT_MOUSE_REPLY_UNRELEASED)!=0;
                 s->barrier_done=response.param2;
             }
-            else if (s->viewer>=0 && send(s->viewer,&response,sizeof(response),0)!=(ssize_t)sizeof(response))
+            else if (!handled && s->viewer>=0 && send(s->viewer,&response,sizeof(response),0)!=(ssize_t)sizeof(response))
                 shutdown(s->viewer,SHUT_RDWR);
             pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
         }
@@ -184,7 +188,7 @@ AsbMacInput *asb_mac_input_session(const AsbMacHeadlessTarget *target)
         result=calloc(1,sizeof(*result));
         if (result) {
             atomic_init(&result->references,1);result->fd=result->viewer=-1;
-            pthread_mutex_init(&result->lock,NULL);pthread_mutex_init(&result->actions,NULL);pthread_cond_init(&result->changed,NULL);
+            pthread_mutex_init(&result->lock,NULL);pthread_cond_init(&result->changed,NULL);
             result->target=*target;asb_mac_channel_retain(target->channel);
             asb_input_router_init(&result->router,emit,result);
             result->router.mouse_offer=INPUT_MOUSE_NORMALIZED_VERSION;
@@ -206,6 +210,7 @@ void asb_mac_input_status(AsbMacInput *s,AsbMacInputStatus *out)
     pthread_mutex_lock(&s->lock);*out=s->labels;
     out->flags=asb_input_router_flags(&s->router);out->generation=s->router.generation;out->work_id=s->router.work_id;
     out->x=s->router.cursor_x;out->y=s->router.cursor_y;out->keyboard_version=s->keyboard;out->mouse_version=s->mouse;
+    out->gamepads=s->router.gamepads;
     out->connected=s->connected;pthread_mutex_unlock(&s->lock);
 }
 
@@ -308,18 +313,47 @@ static uint32_t flush_releases_locked(AsbMacInput *s,uint32_t lease,unsigned tim
     return error;
 }
 
-uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,unsigned timeout)
+uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,uint32_t devices,unsigned timeout)
 {
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
-    uint32_t error=barrier_locked(s,lease,timeout);
-    if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && flush_releases_locked(s,lease,timeout))
-        error=ASB_WITHHELD_UNRELEASED;
+    uint32_t error;
+    if (devices==ASB_BATCH_DESKTOP) {
+        error=barrier_locked(s,lease,timeout);
+        if ((error==ASB_WITHHELD || error==ASB_WITHHELD_UNRELEASED) && flush_releases_locked(s,lease,timeout))
+            error=ASB_WITHHELD_UNRELEASED;
+    } else {
+        uint32_t *pending=NULL;
+        error=s->retired?ASB_NOT_READY:asb_input_router_barrier(&s->router,lease,devices,&pending);
+        if (!error) {
+            uint64_t deadline=asb_mac_milliseconds()+timeout;
+            while (*pending && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
+            error=asb_input_router_result(&s->router,lease,devices,pending);
+        }
+    }
     pthread_mutex_unlock(&s->lock);return error;
 }
 
-uint32_t asb_mac_input_begin_batch(AsbMacInput *s) { return s && !pthread_mutex_trylock(&s->actions)?0:ASB_BUSY; }
-void asb_mac_input_end_batch(AsbMacInput *s) { pthread_mutex_unlock(&s->actions); }
+uint32_t asb_mac_input_begin_batch(AsbMacInput *s,uint32_t lease,uint32_t devices)
+{
+    if (!s) return ASB_NOT_READY;
+    pthread_mutex_lock(&s->lock);
+    uint64_t deadline=asb_mac_milliseconds()+10000;
+    uint32_t error;
+    while ((error=s->retired?ASB_NOT_READY:asb_input_router_begin_batch(&s->router,lease,devices))==ASB_BUSY &&
+           devices!=ASB_BATCH_DESKTOP) {
+        uint64_t now=asb_mac_milliseconds();
+        if (now>=deadline) { error=ASB_TIMEOUT;break; }
+        wait_changed(s,(unsigned)(deadline-now));
+    }
+    pthread_mutex_unlock(&s->lock);return error;
+}
+
+void asb_mac_input_end_batch(AsbMacInput *s,uint32_t devices)
+{
+    pthread_mutex_lock(&s->lock);s->router.batches&=~devices;
+    pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
+}
 
 static void *viewer_worker(void *context)
 {
