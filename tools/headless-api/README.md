@@ -210,8 +210,12 @@ Both hosts derive `state` using the same order:
 
 Use `running` to check whether the VM is powered on and `agentOnline` for guest
 agent availability. `building` and `progress` report provisioning progress.
-`displayOpen` reports viewer presence. Desktop input ownership is reported
-separately by `input_status()`.
+`displayOpen` reports viewer presence. On Windows it stays true while a requested
+close is pending. A `200` response to `close_display` confirms closure. A `202`
+response with `closing: true` means the viewer may still be visible or hold input.
+Poll `display_status` until both `closing` and `open` are false before treating the
+window as closed. Reopening during cleanup can return `409 display_closing`.
+Desktop input ownership is reported separately by `input_status()`.
 
 ## Create and manage VMs
 

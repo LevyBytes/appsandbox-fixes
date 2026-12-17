@@ -1517,6 +1517,10 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         AsbInputStatus status;
         asb_input_status(input,&status);
         AcquireSRWLockExclusive(&d->input_lock);
+        if (d->stop) {
+            ReleaseSRWLockExclusive(&d->input_lock);
+            break;
+        }
         BOOL reconnected=d->input_socket!=status.connection;
         BOOL changed=reconnected || d->keyboard_version!=(int)status.keyboard_version;
         if (changed) ZeroMemory(d->held_down,sizeof(d->held_down));
@@ -1527,15 +1531,24 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         if (changed) PostMessageW(d->hwnd,WM_IDD_INPUT_READY,(WPARAM)reconnected,0);
         Sleep(100);
     }
+    /* The window owns the session until WM_CLOSE has sent its releases.
+       stop can be published well before the window handles that message. */
+    return 0;
+}
+
+/* After the receiver has joined its input thread, including late startup. */
+static void idd_release_input(VmDisplayIdd *d)
+{
     AcquireSRWLockExclusive(&d->input_lock);
+    AsbInputSession *input = d->input;
     d->input=NULL;d->input_socket=INVALID_SOCKET;
     d->keyboard_version=1;d->mouse_version=0;
     ZeroMemory(d->held_down,sizeof(d->held_down));
     ReleaseSRWLockExclusive(&d->input_lock);
-    asb_input_viewer(input,FALSE);
-    asb_input_release(input);
-    PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
-    return 0;
+    if (input) {
+        asb_input_viewer(input,FALSE);
+        asb_input_release(input);
+    }
 }
 
 /* ==================================================================
@@ -4769,6 +4782,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 CloseHandle(d->recv_thread);
                 d->recv_thread = NULL;
             }
+            idd_release_input(d);
 
             /* Display 1 closes the VM's other display windows. The guest
                unplugs their monitors once the control connection is gone. */
@@ -5515,6 +5529,10 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
     if (display->recv_thread) {
         idd_join_thread(display->recv_thread, L"frame");
         CloseHandle(display->recv_thread);
+    }
+    if (display->input) {
+        idd_flush_held_keys(display);
+        idd_release_input(display);
     }
 
     /* Clipboard is cleaned up by WM_CLOSE handler, but guard */

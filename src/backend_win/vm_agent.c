@@ -46,6 +46,14 @@ void vm_agent_set_hwnd(HWND hwnd)
 
 /* ---- Per-VM connection state ---- */
 
+typedef struct AgentReply {
+    HANDLE done;
+    char text[256];
+} AgentReply;
+
+/* Protect slot ownership and waiter lifetime, never socket I/O or waits. */
+static SRWLOCK g_command_lock = SRWLOCK_INIT;
+
 typedef struct AgentConn {
     /* Stable VM identifier; survives g_vms[] compaction. The actual
        VmInstance* is resolved via asb_find_vm_by_id() at each use. */
@@ -56,8 +64,9 @@ typedef struct AgentConn {
     UINT boot_attempts;
     ULONGLONG boot_due;
     /* Command synchronization */
-    volatile BOOL  cmd_pending;
-    HANDLE         cmd_done;     /* Event: signaled when response is ready */
+    BOOL           cmd_pending;
+    BOOL           shutdown_queued;
+    AgentReply    *waiter;       /* optional, owned by the waiting caller */
     char           cmd[64];
     char           rsp[256];
     unsigned int   cmd_seq;      /* Monotonic sequence ID for tagged commands */
@@ -89,7 +98,6 @@ static AgentConn *alloc_conn(VmInstance *vm)
             g_conns[i].vm_id = vm->unique_id;
             wcscpy_s(g_conns[i].disk, MAX_PATH, vm->vhdx_path);
             g_conns[i].sock = INVALID_SOCKET;
-            g_conns[i].cmd_done = CreateEventW(NULL, FALSE, FALSE, NULL);
             return &g_conns[i];
         }
     }
@@ -98,10 +106,26 @@ static AgentConn *alloc_conn(VmInstance *vm)
 
 static void free_conn(AgentConn *conn)
 {
-    if (conn->cmd_done) CloseHandle(conn->cmd_done);
     if (conn->thread) CloseHandle(conn->thread);
     memset(conn, 0, sizeof(AgentConn));
     conn->sock = INVALID_SOCKET;
+}
+
+/* The socket thread owns the slot from publication through the tagged
+   reply or disconnect. Timing out only detaches the caller. */
+static void finish_command(AgentConn *conn, BOOL success)
+{
+    AcquireSRWLockExclusive(&g_command_lock);
+    if (conn->waiter) {
+        if (success)
+            strcpy_s(conn->waiter->text, sizeof(conn->waiter->text), conn->rsp);
+        SetEvent(conn->waiter->done);
+        conn->waiter = NULL;
+    }
+    conn->cmd_pending = success && conn->shutdown_queued && !conn->stop;
+    if (conn->cmd_pending) strcpy_s(conn->cmd, sizeof(conn->cmd), "shutdown");
+    conn->shutdown_queued = FALSE;
+    ReleaseSRWLockExclusive(&g_command_lock);
 }
 
 /* ---- Line I/O ---- */
@@ -570,7 +594,10 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             int ret;
 
             /* Check for pending command first */
-            if (conn->cmd_pending) {
+            AcquireSRWLockShared(&g_command_lock);
+            BOOL pending = conn->cmd_pending;
+            ReleaseSRWLockShared(&g_command_lock);
+            if (pending) {
                 char tagged[512];
                 conn->cmd_seq++;
                 sprintf_s(tagged, sizeof(tagged), "%u:%s", conn->cmd_seq, conn->cmd);
@@ -578,12 +605,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                 /* Read lines until we get our tagged response */
                 for (;;) {
                     n = recv_line(s, conn->rsp, sizeof(conn->rsp));
-                    if (n <= 0) {
-                        conn->rsp[0] = '\0';
-                        conn->cmd_pending = FALSE;
-                        SetEvent(conn->cmd_done);
-                        goto disconnected;
-                    }
+                    if (n <= 0) goto disconnected;
                     /* Check for our sequence tag */
                     {
                         char prefix[32];
@@ -599,8 +621,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                     /* Untagged = async message, process inline */
                     process_async_message(conn, vm, s, conn->rsp);
                 }
-                conn->cmd_pending = FALSE;
-                SetEvent(conn->cmd_done);
+                finish_command(conn, TRUE);
                 continue;
             }
 
@@ -644,11 +665,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         notify_agent_status(vm);
 
         /* Wake up any blocked command sender */
-        if (conn->cmd_pending) {
-            conn->rsp[0] = '\0';
-            conn->cmd_pending = FALSE;
-            SetEvent(conn->cmd_done);
-        }
+        finish_command(conn, FALSE);
 
         /* Don't reconnect if the VM is no longer running */
         if (!vm->running)
@@ -671,25 +688,31 @@ void vm_agent_start(VmInstance *instance)
     }
 
     /* Already running? */
+    AcquireSRWLockExclusive(&g_command_lock);
     conn = find_conn(instance);
-    if (conn && conn->thread) return;
-
-    conn = alloc_conn(instance);
-    if (!conn) {
-        ui_log(L"Agent: too many connections");
+    if (conn && conn->thread) {
+        ReleaseSRWLockExclusive(&g_command_lock);
         return;
     }
-
-    conn->stop = FALSE;
-    conn->thread = CreateThread(NULL, 0, agent_thread_proc, conn, 0, NULL);
+    conn = alloc_conn(instance);
+    if (conn) {
+        conn->thread = CreateThread(NULL, 0, agent_thread_proc, conn, 0, NULL);
+        if (!conn->thread) {
+            free_conn(conn);
+            conn = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_command_lock);
+    if (!conn) ui_log(L"Agent: could not start connection thread");
 }
 
 void vm_agent_stop(VmInstance *instance)
 {
+    AcquireSRWLockExclusive(&g_command_lock);
     AgentConn *conn = find_conn(instance);
+    if (conn) conn->stop = TRUE;
+    ReleaseSRWLockExclusive(&g_command_lock);
     if (!conn) return;
-
-    conn->stop = TRUE;
 
     /* Unblock recv/select by closing the socket. Atomically claim it so we
        never double-close a handle the agent thread may close concurrently at
@@ -709,54 +732,60 @@ void vm_agent_stop(VmInstance *instance)
     instance->agent_online = FALSE;
     instance->idd_ready = FALSE;
     InterlockedExchange(&instance->primary_ready, FALSE);
+    AcquireSRWLockExclusive(&g_command_lock);
     free_conn(conn);
+    ReleaseSRWLockExclusive(&g_command_lock);
     notify_agent_status(instance);
 }
 
 BOOL vm_agent_send(VmInstance *instance, const char *command,
                    char *response, int response_max, DWORD timeout_ms)
 {
-    AgentConn *conn = find_conn(instance);
-    BOOL ok;
-
-    if (!conn || !instance->agent_online) {
-        ui_log(L"Agent: not connected to \"%s\"", instance->name);
-        return FALSE;
+    AgentReply reply = {0};
+    if (timeout_ms) {
+        reply.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!reply.done) return FALSE;
     }
 
-    /* Hand the command to the connection thread (it owns the socket and is the
-       sole sender). NOTE: this is a single slot per VM (conn->cmd), not a queue,
-       so concurrent callers for the SAME VM would clobber -- safe here because
-       per VM only one caller exists (shutdown). */
-    ResetEvent(conn->cmd_done);
+    AcquireSRWLockExclusive(&g_command_lock);
+    AgentConn *conn = find_conn(instance);
+    if (!conn || conn->stop || !instance->agent_online) {
+        ReleaseSRWLockExclusive(&g_command_lock);
+        if (reply.done) CloseHandle(reply.done);
+        return FALSE;
+    }
+    if (conn->cmd_pending) {
+        /* Keep one shutdown behind an already accepted command. In
+           particular, don't turn a racing idd_connect into Force Stop. */
+        BOOL queue = !timeout_ms && strcmp(command, "shutdown") == 0;
+        if (queue && strcmp(conn->cmd, "shutdown") != 0) conn->shutdown_queued = TRUE;
+        ReleaseSRWLockExclusive(&g_command_lock);
+        if (reply.done) CloseHandle(reply.done);
+        return queue;
+    }
     strcpy_s(conn->cmd, sizeof(conn->cmd), command);
+    conn->waiter = timeout_ms ? &reply : NULL;
     conn->cmd_pending = TRUE;
+    ReleaseSRWLockExclusive(&g_command_lock);
 
-    /* timeout_ms == 0  =>  FIRE-AND-FORGET. Used for shutdown/restart, which ride
-       the guest powering off: the agent replies "ok" then kills itself, so there
-       is no reliable synchronous reply to wait for. The connection thread sends
-       the queued command and consumes the (ignored) reply on its OWN read loop;
-       we return immediately, so we never block the single-threaded HTTP request
-       loop / the GUI thread. Delivery is confirmed by the HCS SystemExited
-       monitor, not by this reply. */
-    if (timeout_ms == 0)
-        return TRUE;
+    /* Shutdown/restart return on acceptance. The connection thread still
+       owns the slot, so a late viewer startup cannot replace the command. */
+    if (!timeout_ms) return TRUE;
 
-    /* Otherwise wait up to timeout_ms for the agent's tagged reply (idd_connect
-       expects a prompt "ok"). A real disconnect unblocks us: agent_thread_proc
-       SetEvent()s cmd_done with an empty rsp on recv<=0, so we return FALSE. */
-    if (WaitForSingleObject(conn->cmd_done, timeout_ms) != WAIT_OBJECT_0) {
+    DWORD result = WaitForSingleObject(reply.done, timeout_ms);
+    AcquireSRWLockExclusive(&g_command_lock);
+    if (conn->waiter == &reply) conn->waiter = NULL;
+    ReleaseSRWLockExclusive(&g_command_lock);
+    CloseHandle(reply.done);
+    if (result != WAIT_OBJECT_0) {
         ui_log(L"Agent: command \"%S\" timed out", command);
-        conn->cmd_pending = FALSE;
         return FALSE;
     }
 
     if (response && response_max > 0)
-        strncpy_s(response, response_max, conn->rsp, _TRUNCATE);
-
-    ok = (strcmp(conn->rsp, "ok") == 0);
-    ui_log(L"Agent: %S -> %S", command, conn->rsp);
-    return ok;
+        strncpy_s(response, response_max, reply.text, _TRUNCATE);
+    ui_log(L"Agent: %S -> %S", command, reply.text);
+    return strcmp(reply.text, "ok") == 0;
 }
 
 BOOL vm_agent_shutdown(VmInstance *instance)

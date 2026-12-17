@@ -298,7 +298,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
         v->gpu_mode, v->network_mode,
-        display_is_open(v->unique_id) ? "true" : "false");
+        (display_is_open(v->unique_id) || vm_display_idd_closing(v->unique_id)) ? "true" : "false");
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
     pos = append_wstr(out, cap, pos, v->gpu_name);
@@ -1999,9 +1999,12 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
                 if (g_gui_hwnd) {
-                    if (!ui_display_open(v->unique_id))
+                    if (ui_display_open(v->unique_id))
+                        send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":true}");
+                    else if (vm_display_idd_closing(v->unique_id))
+                        send_err(req->RequestId, 409, "Conflict", "display_closing", "the previous viewer is still closing");
+                    else
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed", "failed to open display");
-                    else send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":true}");
                     return 0;
                 }
                 e = display_find(v->unique_id);   /* present => still open (a closed one was reaped above) */
@@ -2030,19 +2033,25 @@ static int handle_request(PHTTP_REQUEST req)
             if (verb == HttpVerbDELETE) {
                 if (g_gui_hwnd) ui_display_close(v->unique_id);
                 else display_drop(display_find(v->unique_id));
-                send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
+                /* Retirement only signals the window. Until its thread exits
+                   it may still own input and have visible guest pixels. */
+                if (vm_display_idd_closing(v->unique_id))
+                    send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true,\"closing\":true}");
+                else
+                    send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
                 return 0;
             }
             if (verb == HttpVerbGET) {
                 /* POST can open a viewer as soon as the driver is healthy.
                    Windows readiness requires a stable primary, even with no viewer. */
-                char b[192];
-                BOOL open = display_is_open(v->unique_id);
+                char b[224];
+                BOOL closing = vm_display_idd_closing(v->unique_id);
+                BOOL open = closing || display_is_open(v->unique_id);
                 BOOL ready = _wcsicmp(v->os_type, L"Windows") ? open || asb_vm_idd_ready(vm) :
                     asb_vm_idd_ready(vm) && !v->shutdown_requested && v->primary_ready;
                 int monitor = asb_vm_display_monitor_state(vm);
-                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
-                          open ? "true" : "false", ready ? "true" : "false",
+                sprintf_s(b, sizeof(b), "{\"open\":%s,\"closing\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
+                          open ? "true" : "false", closing ? "true" : "false", ready ? "true" : "false",
                           monitor < 0 ? "null" : monitor ? "true" : "false",
                           asb_vm_sas_supported(vm) ? "true" : "false",display_is_fullscreen(v->unique_id)?"true":"false");
                 send_json(req->RequestId, 200, "OK", b);
