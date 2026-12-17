@@ -10,6 +10,7 @@
 #include <http.h>
 #pragma warning(pop)
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdarg.h>
 
@@ -95,7 +96,7 @@ static DisplayEntry *display_find(UINT64 vm_id)
 static void display_drop(DisplayEntry *e)   /* destroy the window + free the slot */
 {
     if (!e) return;
-    if (e->disp) vm_display_idd_destroy(e->disp);
+    if (e->disp) vm_display_idd_retire(e->disp);
     e->disp = NULL; e->vm_id = 0;
 }
 /* TRUE if this VM has a live (not user-closed) display window. */
@@ -104,6 +105,13 @@ static BOOL display_is_open(UINT64 vm_id)
     if (g_gui_hwnd) return ui_display_is_open(vm_id);
     DisplayEntry *e = display_find(vm_id);
     return e && e->disp && vm_display_idd_is_open(e->disp);
+}
+static BOOL display_is_closing(UINT64 vm_id)
+{
+    if (vm_display_idd_closing(vm_id)) return TRUE;
+    if (g_gui_hwnd) return ui_display_is_closing(vm_id);
+    DisplayEntry *e = display_find(vm_id);
+    return e && vm_display_idd_is_closing(e->disp);
 }
 static BOOL display_is_fullscreen(UINT64 vm_id)
 {
@@ -117,9 +125,8 @@ static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
     DisplayEntry *e=display_find(vm_id);
     return e && vm_display_idd_set_fullscreen(e->disp,enabled);
 }
-/* If the user closed the window (X), vm_display_idd has already stopped its threads
-   and freed the vsock frame connection (WM_CLOSE handler); drop our now-dead handle
-   so the slot frees. Called before acting on any display request. */
+/* WM_CLOSE can still be draining its workers. Transfer ownership without
+   waiting on the single API request loop. */
 static void display_reap_stale(UINT64 vm_id)
 {
     DisplayEntry *e = display_find(vm_id);
@@ -272,6 +279,8 @@ static const char *derive_state(VmInstance *v)
 /* Cheap per-VM status object (no disk I/O -- snapshot tree is a separate route). */
 static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
 {
+    BOOL open = display_is_open(v->unique_id);
+    BOOL closing = display_is_closing(v->unique_id);
     wchar_t disk_directory[MAX_PATH];
     char id[ASB_VM_ID_TEXT_SIZE];
     char version[ASB_AGENT_VERSION_TEXT_SIZE];
@@ -290,7 +299,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
-        "\"displayOpen\":%s,\"gpuId\":",
+        "\"displayOpen\":%s,\"displayClosing\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
         v->install_complete ? "true" : "false", v->building_vhdx ? "true" : "false",
@@ -299,7 +308,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
         v->gpu_mode, v->network_mode,
-        display_is_open(v->unique_id) ? "true" : "false");
+        (open || closing) ? "true" : "false", closing ? "true" : "false");
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
     pos = append_wstr(out, cap, pos, v->gpu_name);
@@ -436,6 +445,28 @@ static HTTP_SERVER_SESSION_ID g_session;
 static HTTP_URL_GROUP_ID      g_url_group;
 static char                   g_token[48];
 
+/* Keep the original HTTP request outstanding while its viewer retires.
+   The request loop remains available for status and unrelated VMs. */
+typedef struct {
+    HTTP_REQUEST_ID request;
+    AsbVmId id;
+    GUID runtime;
+    ULONGLONG deadline;
+    BOOL deleting, suppress;
+    volatile LONG canceled;
+    volatile LONG ticket; /* 0 idle, positive queued, negative claimed or complete */
+    USHORT status;
+    char reason[64];
+    char *response;
+    int snapshot, branch;
+    wchar_t branch_name[128];
+    wchar_t snapshot_guid[64], branch_guid[64], disk[MAX_PATH];
+} ViewerAction;
+static ViewerAction g_actions[ASB_MAX_VMS];
+static SRWLOCK g_action_lock = SRWLOCK_INIT;
+static LONG g_next_ticket;
+enum { RESUME_RUNNING = -1, RESUME_DONE = -2 };
+
 typedef struct {
     PHTTP_REQUEST request;
     wchar_t body[65536];
@@ -512,7 +543,151 @@ static void send_hr(HTTP_REQUEST_ID id, const char *action, const char *nu, AsbV
     }
 }
 
+/* The HTTP thread can now finish an earlier action during GUI dispatch.
+   Publish the ID last, and serialize slot lookup with retirement. */
+static ViewerAction *viewer_action(AsbVmId id)
+{
+    ViewerAction *found = NULL;
+    AcquireSRWLockShared(&g_action_lock);
+    for (int i = 0; i < ASB_MAX_VMS; ++i)
+        if (g_actions[i].id == id) { found = &g_actions[i]; break; }
+    ReleaseSRWLockShared(&g_action_lock);
+    return found;
+}
+
+/* The GUI and API power commands share the same cancellation semantics.
+   A confirmed stop of an already stopped VM also vetoes a pending boot. */
+void asb_api_cancel_start(UINT64 id)
+{
+    if (!id) return;
+    AcquireSRWLockShared(&g_action_lock);
+    for (int i = 0; i < ASB_MAX_VMS; ++i) {
+        ViewerAction *a = &g_actions[i];
+        if (a->id == id && !a->deleting) InterlockedExchange(&a->canceled, TRUE);
+    }
+    ReleaseSRWLockShared(&g_action_lock);
+}
+
+BOOL asb_api_viewer_pending(UINT64 id)
+{
+    if (id) return viewer_action(id) != NULL;
+    BOOL pending = FALSE;
+    AcquireSRWLockShared(&g_action_lock);
+    for (int i = 0; i < ASB_MAX_VMS; ++i)
+        if (g_actions[i].id) { pending = TRUE; break; }
+    ReleaseSRWLockShared(&g_action_lock);
+    return pending;
+}
+
+/* Branch and snapshot indices can move while the GUI is closing a viewer.
+   Match the selection rules in asb_vm_start, including base branches (-2)
+   and new branches (a negative branch index). Names are editable labels. */
+static BOOL viewer_disk_matches(ViewerAction *a, VmInstance *v, BOOL capture)
+{
+    if (a->deleting) return TRUE;
+    if (a->snapshot < 0 && a->snapshot != -2) {
+        if (capture) wcscpy_s(a->disk, ARRAYSIZE(a->disk), v->vhdx_path);
+        return !wcscmp(a->disk, v->vhdx_path);
+    }
+    if (a->snapshot >= 0) {
+        AsbSnapshotInfo snap;
+        if (!asb_snap_get_info((AsbVm)v, a->snapshot, &snap) || !snap.guid[0]) return FALSE;
+        if (capture) wcscpy_s(a->snapshot_guid, ARRAYSIZE(a->snapshot_guid), snap.guid);
+        if (wcscmp(a->snapshot_guid, snap.guid)) return FALSE;
+    }
+    if (a->branch >= 0) {
+        AsbBranchInfo branch;
+        if (!asb_snap_get_branch_info((AsbVm)v, a->snapshot, a->branch, &branch) || !branch.guid[0]) return FALSE;
+        if (capture) wcscpy_s(a->branch_guid, ARRAYSIZE(a->branch_guid), branch.guid);
+        if (wcscmp(a->branch_guid, branch.guid)) return FALSE;
+    }
+    return TRUE;
+}
+
+static void defer_viewer_action(HTTP_REQUEST_ID request, VmInstance *v, BOOL deleting,
+                                int snapshot, int branch, const wchar_t *name, BOOL suppress)
+{
+    ViewerAction *a = viewer_action(0);
+    if (!a) {
+        send_err(request,503,"Service Unavailable","busy","too many pending viewer operations");
+        return;
+    }
+    a->request = request;
+    a->runtime = v->runtime_id;
+    a->deadline = GetTickCount64() + 30000;
+    a->deleting = deleting;
+    a->canceled = FALSE;
+    a->snapshot = snapshot;
+    a->branch = branch;
+    if (!viewer_disk_matches(a, v, TRUE)) {
+        send_err(request,400,"Bad Request","invalid_arg","snapshot or branch not found");
+        return;
+    }
+    wcscpy_s(a->branch_name, ARRAYSIZE(a->branch_name), name);
+    a->suppress = suppress;
+    if (asb_api_busy()) g_gui_call->deferred = TRUE;
+    AcquireSRWLockExclusive(&g_action_lock);
+    a->id = v->unique_id;
+    ReleaseSRWLockExclusive(&g_action_lock);
+}
+
+/* Runs on the same controller thread as the original request. Never keep a
+   VmInstance pointer or a list index across the asynchronous close. */
+static BOOL resume_viewer_action(ViewerAction *a)
+{
+    if (a->canceled) {
+        send_err(a->request,409,"Conflict","start_canceled","start canceled by a power-off request");
+        return TRUE;
+    }
+    if (GetTickCount64() >= a->deadline) {
+        send_err(a->request, 409, "Conflict", "display_closing", "viewer close timed out; operation canceled");
+        return TRUE;
+    }
+    if (display_is_closing(a->id)) return FALSE;
+    VmInstance *v = asb_find_vm_by_id(a->id);
+    if (!v || v->is_template || v->starting || v->building_vhdx ||
+        (a->deleting ? v->protected_vm : v->running) ||
+        memcmp(&v->runtime_id, &a->runtime, sizeof(GUID)) || display_is_open(a->id) ||
+        !viewer_disk_matches(a, v, FALSE)) {
+        send_err(a->request,409,"Conflict","vm_changed","VM changed during viewer close; operation canceled");
+        return TRUE;
+    }
+    char name[256] = {0};
+    WideCharToMultiByte(CP_UTF8,0,v->name,-1,name,sizeof(name),NULL,NULL);
+    HRESULT hr = a->deleting ? asb_vm_delete((AsbVm)v) :
+        asb_vm_start((AsbVm)v, a->snapshot, a->branch, a->branch_name[0] ? a->branch_name : NULL);
+    if (SUCCEEDED(hr) && !a->deleting && a->suppress)
+        asb_vm_set_display_suppressed((AsbVm)v, TRUE);
+    send_hr(a->request, a->deleting ? "delete" : "start", name, a->id, hr);
+    return TRUE;
+}
+
 /* Read the request entity body explicitly (reliable) -> wide string for json_get_*. */
+static BOOL service_viewers(void);
+
+/* Keep the caller's event and buffers alive until the I/O or GUI call finishes. */
+static void wait_with_viewers(HANDLE event)
+{
+    while (WaitForSingleObject(event, 100) == WAIT_TIMEOUT) {
+        if (!g_stop_all) service_viewers();
+    }
+}
+
+static ULONG receive_body(HTTP_REQUEST_ID id, char *buffer, ULONG size, ULONG *bytes)
+{
+    if (!service_viewers())
+        return HttpReceiveRequestEntityBody(g_req_queue, id, 0, buffer, size, bytes, NULL);
+    OVERLAPPED ov = {0};
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return GetLastError();
+    ULONG rc = HttpReceiveRequestEntityBody(g_req_queue, id, 0, buffer, size, NULL, &ov);
+    if (rc == ERROR_IO_PENDING) wait_with_viewers(ov.hEvent);
+    if (rc == ERROR_IO_PENDING || rc == NO_ERROR)
+        rc = GetOverlappedResult(g_req_queue, &ov, bytes, TRUE) ? NO_ERROR : GetLastError();
+    CloseHandle(ov.hEvent);
+    return rc;
+}
+
 static BOOL body_to_wide(PHTTP_REQUEST req, wchar_t *wout, int wcap)
 {
     char body[ASB_API_BODY_MAX+1]; int pos = 0;
@@ -529,15 +704,14 @@ static BOOL body_to_wide(PHTTP_REQUEST req, wchar_t *wout, int wcap)
     }
     for (;;) {
         ULONG bytes = 0;
-        ULONG r = HttpReceiveRequestEntityBody(g_req_queue, req->RequestId, 0,
-                    body + pos, (ULONG)(sizeof(body) - pos - 1), &bytes, NULL);
+        ULONG r = receive_body(req->RequestId, body + pos, (ULONG)(sizeof(body) - pos - 1), &bytes);
         pos += (int)bytes;
         if (r==ERROR_HANDLE_EOF) break;
         if (r!=NO_ERROR || !bytes) return FALSE;
         if (pos >= ASB_API_BODY_MAX) {
             char extra;
             bytes=0;
-            r=HttpReceiveRequestEntityBody(g_req_queue,req->RequestId,0,&extra,1,&bytes,NULL);
+            r=receive_body(req->RequestId,&extra,1,&bytes);
             if (bytes || r!=ERROR_HANDLE_EOF) return FALSE;
             break;
         }
@@ -1353,6 +1527,7 @@ static int handle_request(PHTTP_REQUEST req)
         return 0;
     }
 
+    if (!g_gui_hwnd) vm_display_idd_closing(0);
     if (verb==HttpVerbGET && !wcscmp(path,L"/v1/operations")) {
         send_json(req->RequestId,200,"OK",asb_api_operations_json());return 0;
     }
@@ -1646,6 +1821,11 @@ static int handle_request(PHTTP_REQUEST req)
         vm = by_id ? (AsbVm)asb_find_vm_by_id(asb_vm_id_parse_w(name)) : asb_vm_find(name);
         if (!vm || asb_vm_instance(vm)->is_template) { send_err(req->RequestId, 404, "Not Found", "not_found", "no such VM"); return 0; }
         vm_id = asb_vm_instance(vm)->unique_id;
+        if (verb != HttpVerbGET && viewer_action(vm_id) &&
+            (!sub || (wcscmp(sub,L"shutdown") && wcscmp(sub,L"stop")))) {
+            send_err(req->RequestId,409,"Conflict","display_closing","a VM operation is awaiting viewer close");
+            return 0;
+        }
         if (verb != HttpVerbGET && asb_vm_instance(vm)->starting) {
             send_err(req->RequestId, 409, "Conflict", "vm_starting", "VM start is in progress; retry once it completes");
             return 0;
@@ -1858,17 +2038,37 @@ static int handle_request(PHTTP_REQUEST req)
             api_json_get_int(body, L"snapIndex", &si);
             api_json_get_int(body, L"branchIndex", &bi);
             api_json_get_string(body, L"branchName", bname, 128);
+            BOOL open_display = TRUE;
+            BOOL suppress = api_json_get_bool(body, L"openDisplay", &open_display) && !open_display;
+            VmInstance *starting = asb_vm_instance(vm);
+            if (starting && !starting->running) {
+                if (g_gui_hwnd) ui_display_close(starting->unique_id);
+                else display_drop(display_find(starting->unique_id));
+                /* Headless boots need no new viewer. The retiring viewer
+                   still reserves the display slot against explicit opens. */
+                if (!suppress && vm_display_idd_closing(starting->unique_id)) {
+                    defer_viewer_action(req->RequestId, starting, FALSE, si, bi, bname, suppress);
+                    return 0;
+                }
+            }
             HRESULT hr = asb_vm_start(vm, si, bi, bname[0] ? bname : NULL);
-            BOOL open_display;
-            if (SUCCEEDED(hr) && api_json_get_bool(body, L"openDisplay", &open_display) && !open_display)
+            if (SUCCEEDED(hr) && suppress)
                 asb_vm_set_display_suppressed(vm, TRUE);
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
         }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"shutdown") == 0)
-            { send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm)); return 0; }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"stop") == 0)
-            { send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm)); return 0; }
+        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop"))) {
+            BOOL graceful = !wcscmp(sub, L"shutdown");
+            VmInstance *instance = asb_vm_instance(vm);
+            UINT64 id = instance ? instance->unique_id : 0;
+            HRESULT hr = graceful ? asb_vm_shutdown(vm) : asb_vm_stop(vm);
+            /* S_FALSE means already stopped. Cancel the earlier start before
+               acknowledging either power-off request, even in that case. */
+            if (SUCCEEDED(hr)) asb_api_cancel_start(id);
+            if (!graceful && SUCCEEDED(hr) && id && !g_gui_hwnd) display_drop(display_find(id));
+            send_hr(req->RequestId, graceful ? "shutdown" : "stop", nu, vm_id, hr);
+            return 0;
+        }
         if (verb == HttpVerbPOST && wcscmp(sub, L"delete") == 0) {
             /* Refuse delete while the VHDX is building: the build worker holds the
                disk open, so removing the folder would orphan it. building_vhdx
@@ -1889,6 +2089,10 @@ static int handle_request(PHTTP_REQUEST req)
             }
             if (dv && g_gui_hwnd) ui_display_close(dv->unique_id);
             if (dv) display_drop(display_find(dv->unique_id));   /* close its display window first */
+            if (dv && vm_display_idd_closing(dv->unique_id)) {
+                defer_viewer_action(req->RequestId, dv, TRUE, -1, -1, L"", FALSE);
+                return 0;
+            }
             send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
             return 0;
         }
@@ -1955,6 +2159,10 @@ static int handle_request(PHTTP_REQUEST req)
             }
             display_reap_stale(v->unique_id);   /* drop a self-closed (X) display first */
             if (verb == HttpVerbPOST) {
+                if (vm_display_idd_closing(v->unique_id)) {
+                    send_err(req->RequestId,409,"Conflict","display_closing","the previous viewer is still closing");
+                    return 0;
+                }
                 DisplayEntry *e;
                 if (!host_can_show_window()) {
                     send_err(req->RequestId, 409, "Conflict", "no_display",
@@ -1977,9 +2185,12 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
                 if (g_gui_hwnd) {
-                    if (!ui_display_open(v->unique_id))
+                    if (ui_display_open(v->unique_id))
+                        send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":true}");
+                    else if (vm_display_idd_closing(v->unique_id))
+                        send_err(req->RequestId, 409, "Conflict", "display_closing", "the previous viewer is still closing");
+                    else
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed", "failed to open display");
-                    else send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":true}");
                     return 0;
                 }
                 e = display_find(v->unique_id);   /* present => still open (a closed one was reaped above) */
@@ -2008,19 +2219,25 @@ static int handle_request(PHTTP_REQUEST req)
             if (verb == HttpVerbDELETE) {
                 if (g_gui_hwnd) ui_display_close(v->unique_id);
                 else display_drop(display_find(v->unique_id));
-                send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
+                /* Retirement only signals the window. Until its thread exits
+                   it may still own input and have visible guest pixels. */
+                if (vm_display_idd_closing(v->unique_id))
+                    send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true,\"closing\":true}");
+                else
+                    send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
                 return 0;
             }
             if (verb == HttpVerbGET) {
                 /* POST can open a viewer as soon as the driver is healthy.
                    Windows readiness requires a stable primary, even with no viewer. */
-                char b[192];
+                char b[224];
                 BOOL open = display_is_open(v->unique_id);
+                BOOL closing = display_is_closing(v->unique_id);
                 BOOL ready = _wcsicmp(v->os_type, L"Windows") ? open || asb_vm_idd_ready(vm) :
                     asb_vm_idd_ready(vm) && !v->shutdown_requested && v->primary_ready;
                 int monitor = asb_vm_display_monitor_state(vm);
-                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
-                          open ? "true" : "false", ready ? "true" : "false",
+                sprintf_s(b, sizeof(b), "{\"open\":%s,\"closing\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
+                          (open || closing) ? "true" : "false", closing ? "true" : "false", ready ? "true" : "false",
                           monitor < 0 ? "null" : monitor ? "true" : "false",
                           asb_vm_sas_supported(vm) ? "true" : "false",display_is_fullscreen(v->unique_id)?"true":"false");
                 send_json(req->RequestId, 200, "OK", b);
@@ -2154,6 +2371,11 @@ static int handle_request(PHTTP_REQUEST req)
         int running = 0, p2, cnt = asb_vm_count();
         char rbuf[2048];
         api_json_get_bool(body, L"force", &force);
+        if (!force && asb_api_viewer_pending(0)) {
+            send_err(req->RequestId,409,"Conflict","viewer_action_pending",
+                     "wait for pending VM operations to complete before shutting down the host");
+            return 0;
+        }
         p2 = sprintf_s(rbuf, sizeof(rbuf),
             "{\"error\":{\"code\":\"vms_active\",\"message\":\"VMs are running or still "
             "building; stop/finish them first or POST {\\\"force\\\":true} to terminate "
@@ -2359,6 +2581,129 @@ LRESULT asb_api_dispatch(void *opaque)
     return 0;
 }
 
+static BOOL dispatch_gui(ApiCall *call, HTTP_REQUEST_ID request)
+{
+    call->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!call->done || !PostMessageW(g_gui_hwnd, WM_ASB_API_REQUEST, 0, (LPARAM)call)) {
+        if (call->done) CloseHandle(call->done);
+        send_err(request,503,"Service Unavailable","busy","cannot dispatch GUI request");
+        return FALSE;
+    }
+    wait_with_viewers(call->done);
+    if (!call->deferred) send_json(request, call->status ? call->status : 500,
+        call->status ? call->reason : "Internal Server Error",
+        call->response ? call->response : "{}");
+    CloseHandle(call->done);
+    free(call->response);
+    return call->deferred;
+}
+
+/* A posted resume contains no pointers. Only the current ticket may claim
+   this slot. A delayed message after timeout or slot reuse is harmless. */
+void asb_api_resume(WPARAM slot, LPARAM ticket)
+{
+    if (slot >= ASB_MAX_VMS || ticket <= 0 || ticket > LONG_MAX || g_stop_all) return;
+    ViewerAction *a = &g_actions[slot];
+    if (InterlockedCompareExchange(&a->ticket, RESUME_RUNNING, (LONG)ticket) != ticket) return;
+    if (ui_command_active() || g_gui_call) {
+        InterlockedExchange(&a->ticket, 0);
+        return;
+    }
+    ApiCall call = {0};
+    g_gui_call = &call;
+    BOOL done = resume_viewer_action(a);
+    g_gui_call = NULL;
+    if (!done) {
+        InterlockedExchange(&a->ticket, 0);
+        return;
+    }
+    a->status = call.status;
+    strcpy_s(a->reason, sizeof(a->reason), call.reason);
+    a->response = call.response;
+    InterlockedExchange(&a->ticket, RESUME_DONE);
+    ui_refresh_from_core();
+}
+
+/* The HTTP thread never waits for a background GUI check. Expiration and
+   GUI dispatch race for the ticket. Once claimed, only the GUI may finish
+   the operation and the HTTP thread must return its actual result. */
+static BOOL service_gui_action(ViewerAction *a, int slot)
+{
+    LONG ticket = InterlockedCompareExchange(&a->ticket, 0, 0);
+    if (ticket == RESUME_RUNNING) return TRUE;
+    if (ticket == RESUME_DONE) {
+        send_json(a->request, a->status ? a->status : 500,
+                  a->reason[0] ? a->reason : "Internal Server Error",
+                  a->response ? a->response : "{}");
+        free(a->response);
+        a->response = NULL;
+        return FALSE;
+    }
+    if (a->canceled || GetTickCount64() >= a->deadline) {
+        if (InterlockedCompareExchange(&a->ticket, 0, ticket) != ticket) return TRUE;
+        return !resume_viewer_action(a); /* terminal response only */
+    }
+    if (!ticket) {
+        if (g_next_ticket == LONG_MAX) g_next_ticket = 0;
+        ticket = ++g_next_ticket;
+        InterlockedExchange(&a->ticket, ticket);
+        if (!PostMessageW(g_gui_hwnd, WM_ASB_API_RESUME, (WPARAM)slot, ticket)) {
+            InterlockedExchange(&a->ticket, 0);
+            send_err(a->request,503,"Service Unavailable","busy","cannot dispatch GUI request");
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOL service_viewers(void)
+{
+    BOOL watch = FALSE;
+    for (int i = 0; i < ASB_MAX_VMS && !g_stop_all; ++i) {
+        DisplayEntry *e = &g_displays[i];
+        if (!g_gui_hwnd && e->disp) {
+            VmInstance *v = asb_find_vm_by_id(e->vm_id);
+            if (!v || !v->running || !vm_display_idd_is_active(e->disp)) display_drop(e);
+            else watch = TRUE;
+        }
+        ViewerAction *a = &g_actions[i];
+        AcquireSRWLockShared(&g_action_lock);
+        BOOL active = a->id != 0;
+        ReleaseSRWLockShared(&g_action_lock);
+        if (!active) continue;
+        BOOL pending = g_gui_hwnd ? service_gui_action(a, i) : !resume_viewer_action(a);
+        if (pending) watch = TRUE;
+        else {
+            AcquireSRWLockExclusive(&g_action_lock);
+            InterlockedExchange(&a->ticket, 0);
+            a->id = 0;
+            ReleaseSRWLockExclusive(&g_action_lock);
+        }
+    }
+    return watch;
+}
+
+/* While watching a console or a pending operation, wait for HTTP and
+   viewer progress together. Never join a viewer on the request loop. */
+static ULONG receive_request(PHTTP_REQUEST req, ULONG capacity, ULONG *bytes)
+{
+    if (!service_viewers())
+        return HttpReceiveHttpRequest(g_req_queue, HTTP_NULL_ID, 0, req, capacity, bytes, NULL);
+
+    OVERLAPPED ov = {0};
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return GetLastError();
+    ULONG rc = HttpReceiveHttpRequest(g_req_queue, HTTP_NULL_ID, 0, req, capacity, NULL, &ov);
+    if (rc == ERROR_IO_PENDING) {
+        wait_with_viewers(ov.hEvent);
+        rc = GetOverlappedResult(g_req_queue, &ov, bytes, TRUE) ? NO_ERROR : GetLastError();
+    } else if (rc == ERROR_MORE_DATA) {
+        *bytes = (ULONG)ov.InternalHigh;
+    }
+    CloseHandle(ov.hEvent);
+    return rc;
+}
+
 static DWORD WINAPI api_thread(LPVOID unused)
 {
     ULONG capacity = sizeof(HTTP_REQUEST) + 16384;
@@ -2368,8 +2713,13 @@ static DWORD WINAPI api_thread(LPVOID unused)
     while (req && !stop && !g_stop_all) {
         ULONG bytes = 0;
         HTTP_REQUEST_ID id = HTTP_NULL_ID;
-        ULONG rc = HttpReceiveHttpRequest(g_req_queue, id, 0, req, capacity, &bytes, NULL);
-        if (rc == ERROR_MORE_DATA) {
+        ULONG rc = receive_request(req, capacity, &bytes);
+        if (rc == ERROR_MORE_DATA && bytes <= capacity) {
+            /* Some asynchronous completions omit the required length.
+               Query that same request synchronously before reallocating. */
+            rc = HttpReceiveHttpRequest(g_req_queue, req->RequestId, 0, req, capacity, &bytes, NULL);
+        }
+        if (rc == ERROR_MORE_DATA && bytes > capacity) {
             PHTTP_REQUEST grown;
             id = req->RequestId;
             capacity = bytes;
@@ -2399,17 +2749,8 @@ static DWORD WINAPI api_thread(LPVOID unused)
                 g_request_body=NULL;
                 continue;
             }
-            call.done = CreateEventW(NULL, TRUE, FALSE, NULL);
-            if (!call.done) break;
-            if (PostMessageW(g_gui_hwnd, WM_ASB_API_REQUEST, 0, (LPARAM)&call)) {
-                WaitForSingleObject(call.done, INFINITE);
-                if (!call.deferred) send_json(req->RequestId, call.status ? call.status : 500,
-                          call.status ? call.reason : "Internal Server Error",
-                          call.response ? call.response : "{}");
-                stop = call.stop;
-            }
-            CloseHandle(call.done);
-            free(call.response);
+            dispatch_gui(&call, req->RequestId);
+            stop = call.stop;
         }
     }
     free(req);
@@ -2467,12 +2808,15 @@ void asb_api_stop(void)
     EnterCriticalSection(&g_ev_cs);
     while (g_sse_count || g_headless_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
     LeaveCriticalSection(&g_ev_cs);
+    for (int i = 0; i < ASB_MAX_VMS; ++i) free(g_actions[i].response);
+    ZeroMemory(g_actions, sizeof(g_actions));
     asb_mcp_destroy(g_mcp);g_mcp=NULL;
     if (g_url_group) { HttpCloseUrlGroup(g_url_group); g_url_group = 0; }
     if (g_req_queue) { HttpCloseRequestQueue(g_req_queue); g_req_queue = NULL; }
     if (g_session) { HttpCloseServerSession(g_session); g_session = 0; }
     HttpTerminate(HTTP_INITIALIZE_SERVER, NULL);
     for (int i = 0; i < ASB_MAX_VMS; ++i) display_drop(&g_displays[i]);
+    vm_display_idd_drain();
 }
 
 /* ---- Entry ---- */

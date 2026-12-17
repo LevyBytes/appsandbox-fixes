@@ -210,8 +210,29 @@ Both hosts derive `state` using the same order:
 
 Use `running` to check whether the VM is powered on and `agentOnline` for guest
 agent availability. `building` and `progress` report provisioning progress.
-`displayOpen` reports viewer presence. Desktop input ownership is reported
-separately by `input_status()`.
+`displayOpen` reports viewer presence. On Windows it stays true alongside
+`displayClosing` during a pending close, including one initiated in the GUI.
+A `200` response to `close_display` confirms closure. A `202`
+response with `closing: true` means the viewer may still be visible or hold input.
+Poll `display_status` until both `closing` and `open` are false before treating the
+window as closed. Reopening during cleanup can return `409 display_closing`.
+Desktop input ownership is reported separately by `input_status()`.
+
+On Windows a start or delete request that needs viewer cleanup stays pending
+for up to 30 seconds and continues automatically after closure. A timeout
+returns `409 display_closing` and cancels that operation even if the GUI is busy.
+A pending start fails with `409 vm_changed` if the selected snapshot or branch
+index now points to a different disk. An accepted shutdown or force stop cancels
+a pending start with `409 start_canceled`, even if the VM is already off.
+On Windows, `openDisplay: false` allows startup while an old viewer retires.
+Opening a replacement viewer still requires the old one to finish closing.
+GUI and API power-off commands both cancel pending starts. Clean API shutdown
+of the host returns `409 viewer_action_pending` until deferred operations finish.
+The Windows GUI also blocks exit and starting the affected VM while a start or
+delete is pending. The timeout still applies while another request uploads its
+body or waits for GUI dispatch.
+Standalone Windows hosts keep the console attached during graceful shutdown
+until the VM stops or the viewer is explicitly closed.
 
 ## Create and manage VMs
 

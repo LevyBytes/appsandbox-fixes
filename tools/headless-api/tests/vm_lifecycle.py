@@ -193,8 +193,20 @@ def run_vm_lifecycle(spec):
                 check("display open -> 200", oc == 200, "%s %s" % (oc, ob))
                 check("displayOpen true after open", bool(st()) and st().get("displayOpen") is True)
                 cc, cb = c.close_display(name)
-                check("display close -> 200", cc == 200, "%s %s" % (cc, cb))
-                check("displayOpen false after close", bool(st()) and st().get("displayOpen") is False)
+                if cc == 202:
+                    check("display close pending", cb.get("closing") is True and
+                          cb.get("displayOpen") is not False, str(cb))
+                    deadline = time.monotonic() + 30
+                    while True:
+                        state = c.display_status(name)
+                        if state.get("closing") is not True or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.2)
+                    check("display close completed", state.get("closing") is False and
+                          state.get("open") is False, str(state))
+                else:
+                    check("display close -> 200", cc == 200, "%s %s" % (cc, cb))
+                check("displayOpen false after close", (st() or {}).get("displayOpen") is False)
             check("daemon alive after display open/close", bool(c.version().get("product")))
 
         # --- duplicate name rejected ---

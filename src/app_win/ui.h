@@ -28,6 +28,7 @@ ASB_API HINSTANCE ui_get_instance(void);
 BOOL ui_command_active(void);
 void ui_refresh_from_core(void);
 BOOL ui_display_is_open(UINT64 id);
+BOOL ui_display_is_closing(UINT64 id);
 BOOL ui_display_is_fullscreen(UINT64 id);
 BOOL ui_display_set_fullscreen(UINT64 id, BOOL enabled);
 BOOL ui_display_open(UINT64 id);

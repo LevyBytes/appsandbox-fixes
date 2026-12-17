@@ -132,12 +132,13 @@ static void safe_destroy_idd(int idx)
     if (idx >= 0 && idx < ASB_MAX_VMS && g_idd_displays[idx]) {
         VmDisplayIdd *d = g_idd_displays[idx];
         g_idd_displays[idx] = NULL;
-        vm_display_idd_destroy(d);
+        vm_display_idd_retire(d);
     }
 }
 
 static void reconcile_displays(void)
 {
+    vm_display_idd_closing(0); /* reclaim completed viewers between UI actions */
     VmDisplay *rdp[ASB_MAX_VMS] = {0};
     VmDisplayIdd *idd[ASB_MAX_VMS] = {0};
     UINT64 ids[ASB_MAX_VMS] = {0};
@@ -730,6 +731,10 @@ static void do_connect_idd(int idx)
         return;
     }
     safe_destroy_idd(idx);
+    if (vm_display_idd_closing(v->unique_id)) {
+        ui_log(L"IDD: the previous viewer is still closing. Retry Connect shortly.");
+        return;
+    }
     ui_log(L"Opening IDD display for \"%s\"...", v->name);
     g_display_vm_ids[idx] = v->unique_id;
     g_idd_displays[idx] = vm_display_idd_create(v, g_hInstance, g_hwnd_main);
@@ -773,6 +778,15 @@ BOOL ui_display_is_open(UINT64 id)
     for (i = 0; i < ASB_MAX_VMS; ++i)
         if (g_display_vm_ids[i] == id && g_idd_displays[i])
             return vm_display_idd_is_open(g_idd_displays[i]);
+    return FALSE;
+}
+/* A user close can precede WM_VM_DISPLAY_CLOSED. Observe the slot without
+   retiring it here, so the notification still records display suppression. */
+BOOL ui_display_is_closing(UINT64 id)
+{
+    for (int i = 0; i < ASB_MAX_VMS; ++i)
+        if (g_display_vm_ids[i] == id && g_idd_displays[i])
+            return vm_display_idd_is_closing(g_idd_displays[i]);
     return FALSE;
 }
 BOOL ui_display_open(UINT64 id)
@@ -1055,6 +1069,11 @@ static void tray_show_menu(HWND hwnd)
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
     } else if (cmd == TRAY_CMD_EXIT) {
+        if (asb_api_viewer_pending(0)) {
+            ShowWindow(hwnd, SW_RESTORE);
+            ui_show_alert(L"Wait for the pending viewer operation to finish before exiting.");
+            return;
+        }
         DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
         int slot = cmd - TRAY_CMD_STOP_BASE;
@@ -1068,13 +1087,13 @@ static void tray_show_menu(HWND hwnd)
         reconcile_displays();
         safe_destroy_rdp(vi);
         safe_destroy_idd(vi);
-        asb_vm_stop((AsbVm)vm);
+        if (SUCCEEDED(asb_vm_stop((AsbVm)vm))) asb_api_cancel_start(vm_ids[slot]);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_SHUTDOWN_BASE) {
         int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         if (!vm) return;
-        asb_vm_shutdown((AsbVm)vm);
+        if (SUCCEEDED(asb_vm_shutdown((AsbVm)vm))) asb_api_cancel_start(vm_ids[slot]);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {
         int slot = cmd - TRAY_CMD_CONNECT_BASE;
@@ -1276,6 +1295,16 @@ static void handle_webview2_message(const wchar_t *json)
             json_get_int(json, L"snapIndex", &si);
             json_get_int(json, L"branchIndex", &bi);
             json_get_string(json, L"branchName", bname, 128);
+            reconcile_displays();
+            VmInstance *starting = asb_vm_instance(asb_vm_get(idx));
+            if (starting && asb_api_viewer_pending(starting->unique_id)) {
+                ui_show_alert(L"Wait for the pending VM operation to finish before starting the VM.");
+                return;
+            }
+            if (starting && vm_display_idd_closing(starting->unique_id)) {
+                ui_show_alert(L"Wait for the previous viewer to close before starting the VM.");
+                return;
+            }
             asb_vm_start(asb_vm_get(idx), si, bi, bname);
             send_vm_list();
         }
@@ -1284,7 +1313,8 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_vm_index(json, &idx)) {
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
-            asb_vm_shutdown(asb_vm_get(idx));
+            VmInstance *vm = asb_vm_instance(asb_vm_get(idx));
+            if (vm && SUCCEEDED(asb_vm_shutdown((AsbVm)vm))) asb_api_cancel_start(vm->unique_id);
             send_vm_list();
         }
     } else if (wcscmp(action, L"stopVm") == 0) {
@@ -1302,7 +1332,7 @@ static void handle_webview2_message(const wchar_t *json)
             }
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
-            asb_vm_stop(asb_vm_get(idx));
+            if (SUCCEEDED(asb_vm_stop((AsbVm)vm))) asb_api_cancel_start(vm->unique_id);
             send_vm_list();
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {
@@ -1385,6 +1415,10 @@ static void handle_webview2_message(const wchar_t *json)
             }
             ui_log(L"Deleting VM \"%s\"...", asb_vm_name(vm));
             if (instance) ui_display_close(instance->unique_id);
+            if (instance && vm_display_idd_closing(instance->unique_id)) {
+                ui_show_alert(L"Wait for the viewer to close before deleting the VM.");
+                return;
+            }
             hr = asb_vm_delete(vm);
             if (FAILED(hr)) {
                 ui_log(L"VM deletion failed (0x%08X). Check that its disk storage is available and writable.", hr);
@@ -1747,6 +1781,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ASB_API_REQUEST:
         return asb_api_dispatch((void *)lp);
 
+    case WM_ASB_API_RESUME:
+        asb_api_resume(wp, lp);
+        return 0;
+
     case WM_ASB_API_SHUTDOWN:
         DestroyWindow(hwnd);
         return 0;
@@ -1980,6 +2018,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
+        if (asb_api_viewer_pending(0)) {
+            ui_show_alert(L"Wait for the pending viewer operation to finish before exiting.");
+            return 0;
+        }
         DestroyWindow(hwnd);
         return 0;
     }
@@ -1997,6 +2039,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             safe_destroy_rdp(i);
             safe_destroy_idd(i);
         }
+        vm_display_idd_drain();
         asb_cleanup();
         g_hwnd_main = NULL;
         PostQuitMessage(0);
