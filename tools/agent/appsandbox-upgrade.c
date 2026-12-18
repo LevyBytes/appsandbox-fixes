@@ -528,6 +528,11 @@ int wmain(int argc, wchar_t **argv)
         }
         format_version(current, drivers[i].version);
         version_row(name, current, package);
+        if (i == PAD_DRIVER && drivers[i].version > target) {
+            report(L"Keeping the newer installed gamepad driver.");
+            skip_pad = TRUE;
+            continue;
+        }
         if (drivers[i].version != package) up_to_date = FALSE;
         if (drivers[i].version > target) compatible = FALSE;
     }
@@ -666,6 +671,10 @@ int wmain(int argc, wchar_t **argv)
                 else report(L"Could not restore the previous gamepad binding.");
             } else if (remove_new_driver(devcon, &drivers[i], &reboot)) drivers[i].attempted = FALSE;
             else report(L"Could not confirm removal of the new gamepad device.");
+            if (drivers[i].attempted) {
+                restored = FALSE;
+                report(L"Gamepad recovery incomplete. Keeping staged files and backups in %ls.", work);
+            }
             if (!restore_files(PAD_FIRST, PAD_END, backup, live, guid, existed, changed)) restored = FALSE;
         }
     }

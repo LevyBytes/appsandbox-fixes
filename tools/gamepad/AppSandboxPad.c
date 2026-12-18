@@ -476,6 +476,11 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
     ULONG_PTR count=0;
     WdfWaitLockAcquire(bus->mutex,NULL);
     BOOLEAN restart=FALSE;
+    /* The asynchronous restart owns this bus until the device is recreated. */
+    if (bus->restartRequested) {
+        result=STATUS_RETRY;
+        goto complete;
+    }
     if (!bus->owner) {
         result=clear_ports(bus);
         restart=needs_restart(bus,result,milliseconds());
