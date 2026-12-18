@@ -364,6 +364,49 @@ static BOOL replace_named(const wchar_t *src, const wchar_t *dst, const wchar_t 
     return FALSE;
 }
 
+enum { PAD_FIRST = DEVCON_FILE + 1 + PAD_DRIVER * DRIVER_FILE_COUNT, PAD_END = PAD_FIRST + DRIVER_FILE_COUNT };
+
+static BOOL prepare_file(size_t i, const wchar_t *resources, const wchar_t *source, const wchar_t *staged,
+    const wchar_t *live, const wchar_t *backup, ULONGLONG target, BOOL *existed)
+{
+    wchar_t path[PATH_CAP];
+    ULONGLONG installed;
+    if (!copy_named(i < AGENT_FILE_COUNT ? resources : source, staged, files[i])) return FALSE;
+    if (!path_join(path, staged, files[i])) return FALSE;
+    if (i < AGENT_FILE_COUNT && (!signed_by(path, L"App Sandbox LLC") ||
+        !native_binary(path) || !file_version(path, &installed) || installed != target)) {
+        report(L"Invalid agent payload: %ls", files[i]);
+        return FALSE;
+    }
+    if (i == DEVCON_FILE && (!signed_by(path, L"Microsoft Corporation") || !native_binary(path))) return FALSE;
+    if (i > DEVCON_FILE && wcsstr(files[i], L".cat") &&
+        !signed_by(path, L"Microsoft Windows Hardware Compatibility Publisher")) return FALSE;
+    if (!path_join(path, live, files[i])) return FALSE;
+    DWORD attr = GetFileAttributesW(path);
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        if (!normal_path(path, FALSE) || !copy_named(live, backup, files[i])) return FALSE;
+        *existed = TRUE;
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return FALSE;
+    return TRUE;
+}
+
+static BOOL restore_files(size_t first, size_t end, const wchar_t *backup, const wchar_t *live,
+    const wchar_t *guid, const BOOL *existed, BOOL *changed)
+{
+    BOOL ok = TRUE;
+    wchar_t path[PATH_CAP];
+    for (size_t i = first; i < end; ++i) {
+        if (!changed[i]) continue;
+        if (existed[i] ? replace_named(backup, live, files[i], guid) :
+            (path_join(path, live, files[i]) && DeleteFileW(path))) changed[i] = FALSE;
+        else {
+            report(L"Could not restore %ls. Keep the backup in %ls.", files[i], backup);
+            ok = FALSE;
+        }
+    }
+    return ok;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     wchar_t own[PATH_CAP], source[PATH_CAP], resources[PATH_CAP], windows[PATH_CAP], live[PATH_CAP], work[PATH_CAP],
@@ -457,6 +500,10 @@ int wmain(int argc, wchar_t **argv)
         ULONGLONG package;
         if (!path_join(path, source, drivers[i].inf) || !driver_version(path, &package) || package != target) {
             report(L"Invalid package version: %ls", drivers[i].inf);
+            if (i == PAD_DRIVER) {
+                skip_pad = TRUE;
+                continue;
+            }
             goto done;
         }
         const wchar_t *name = wcsrchr(drivers[i].inf, L'\\') + 1;
@@ -524,22 +571,13 @@ int wmain(int argc, wchar_t **argv)
     if (!path_join(devcon, staged, files[DEVCON_FILE]) ||
         !path_join(pnputil, windows, L"System32\\pnputil.exe")) goto done;
     for (size_t i = 0; i < COUNT(files); ++i) {
-        if (!copy_named(i < AGENT_FILE_COUNT ? resources : source, staged, files[i])) goto done;
-        if (!path_join(path, staged, files[i])) goto done;
-        if (i < AGENT_FILE_COUNT && (!signed_by(path, L"App Sandbox LLC") ||
-            !native_binary(path) || !file_version(path, &installed) || installed != target)) {
-            report(L"Invalid agent payload: %ls", files[i]);
-            goto done;
+        BOOL pad = i >= PAD_FIRST && i < PAD_END;
+        if (pad && skip_pad) continue;
+        if (!prepare_file(i, resources, source, staged, live, backup, target, &existed[i])) {
+            if (!pad) goto done;
+            report(L"Could not prepare %ls. Skipping the optional gamepad update.", files[i]);
+            skip_pad = TRUE;
         }
-        if (i == DEVCON_FILE && (!signed_by(path, L"Microsoft Corporation") || !native_binary(path))) goto done;
-        if (i > DEVCON_FILE && wcsstr(files[i], L".cat") &&
-            !signed_by(path, L"Microsoft Windows Hardware Compatibility Publisher")) goto done;
-        if (!path_join(path, live, files[i])) goto done;
-        DWORD attr = GetFileAttributesW(path);
-        if (attr != INVALID_FILE_ATTRIBUTES) {
-            if (!normal_path(path, FALSE) || !copy_named(live, backup, files[i])) goto done;
-            existed[i] = TRUE;
-        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) goto done;
     }
     for (size_t i = 0; i < COUNT(drivers); ++i) {
         if (skip_pad && i == PAD_DRIVER) continue;
@@ -563,7 +601,12 @@ int wmain(int argc, wchar_t **argv)
         }
         if (drivers[i].present) report(L"Installed driver: %ls (%ls, %ls)", drivers[i].hardware_id, drivers[i].instance, drivers[i].previous);
         if (!path_join(path, staged, drivers[i].inf) ||
-            !driver_version(path, &installed) || installed != target) goto done;
+            !driver_version(path, &installed) || installed != target) {
+            if (i != PAD_DRIVER) goto done;
+            report(L"Invalid staged gamepad driver. Skipping the optional update.");
+            skip_pad = TRUE;
+            continue;
+        }
         SP_INF_SIGNER_INFO_W signer = {0};
         signer.cbSize = sizeof(signer);
         if (!SetupVerifyInfFileW(path, NULL, &signer) ||
@@ -586,12 +629,17 @@ int wmain(int argc, wchar_t **argv)
     }
     stopped = TRUE;
     for (size_t i = 0; i < COUNT(files); ++i) {
-        if (skip_pad && i > DEVCON_FILE && (i - DEVCON_FILE - 1) / DRIVER_FILE_COUNT == PAD_DRIVER) continue;
+        BOOL pad = i >= PAD_FIRST && i < PAD_END;
+        if (pad && skip_pad) continue;
         if (i > DEVCON_FILE && (i - DEVCON_FILE - 1) / DRIVER_FILE_COUNT == SHM_DRIVER &&
             !drivers[SHM_DRIVER].present) continue;
         if (!replace_named(staged, live, files[i], guid)) {
             report(L"Could not replace %ls (error %lu).", files[i], GetLastError());
-            goto rollback;
+            if (!pad) goto rollback;
+            report(L"Restoring only the optional gamepad files.");
+            skip_pad = TRUE;
+            if (!restore_files(PAD_FIRST, PAD_END, backup, live, guid, existed, changed)) restored = FALSE;
+            continue;
         }
         changed[i] = TRUE;
     }
@@ -618,6 +666,7 @@ int wmain(int argc, wchar_t **argv)
                 else report(L"Could not restore the previous gamepad binding.");
             } else if (remove_new_driver(devcon, &drivers[i], &reboot)) drivers[i].attempted = FALSE;
             else report(L"Could not confirm removal of the new gamepad device.");
+            if (!restore_files(PAD_FIRST, PAD_END, backup, live, guid, existed, changed)) restored = FALSE;
         }
     }
     if (!start_agent(service)) {
@@ -640,12 +689,7 @@ rollback:
                 if (!remove_new_driver(devcon, &drivers[i], &reboot)) restored = FALSE;
             }
         }
-        for (size_t i = 0; i < COUNT(files); ++i) {
-            if (!changed[i]) continue;
-            if (existed[i]) {
-                if (!replace_named(backup, live, files[i], guid)) restored = FALSE;
-            } else if (!path_join(path, live, files[i]) || !DeleteFileW(path)) restored = FALSE;
-        }
+        restored = restore_files(0, COUNT(files), backup, live, guid, existed, changed) && restored;
     } else restored = FALSE;
     ready = start_agent(service);
     report(L"Previous agent restart: %ls. Recovery: %ls.", ready ? L"OK" : L"failed",
@@ -661,7 +705,7 @@ done:
     } else if (restart_after) {
         report(L"Windows requires a restart to activate the drivers.");
     }
-    if (!result || result == 3010 || !stopped) {
+    if (restored && (!result || result == 3010 || !stopped)) {
         const wchar_t *dirs[] = {staged, backup};
         for (size_t d = 0; d < COUNT(dirs); ++d) {
             if (!dirs[d][0]) continue;

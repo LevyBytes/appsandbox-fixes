@@ -570,7 +570,7 @@ static int recv_full(AsbConn *c, void *buf, int len, GamepadWorker *worker)
 
 typedef struct {
     HANDLE handle;
-    DWORD attached,active,sequence[INPUT_PAD_SLOTS];
+    DWORD attached,active,sequence[INPUT_PAD_SLOTS],probeError;
 } Pads;
 
 static BOOL poll_pads(Pads *pads,GamepadWorker *w)
@@ -584,7 +584,7 @@ static BOOL poll_pads(Pads *pads,GamepadWorker *w)
         input_log("Gamepad driver unavailable: %lu",error);
         CloseHandle(pads->handle);
         *pads=(Pads){INVALID_HANDLE_VALUE};
-        if (!w) { SetLastError(error);return FALSE; }
+        if (!w) { pads->probeError=error;return FALSE; }
         for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
             if (!(affected&(1u<<i))) continue;
             InputPacket reply=input_pad_status(0,error,i);
@@ -891,6 +891,7 @@ int main(void)
 {
     AsbListener *l;
     UINT pending_buttons = 0;
+    BOOL waiting_for_release = FALSE;
 
     if (!initialize_dpi_awareness()) return 1;
 
@@ -918,12 +919,20 @@ int main(void)
             Sleep(100);
             continue;
         }
-        /* A failed USB unplug may still owe Windows button releases. Only
-           that explicit retry blocks desktop input on a pad-less guest. */
+        /* An absent optional driver is normal except during recovery. Its
+           temporary disappearance during restart cannot prove a release. */
         Pads probe={INVALID_HANDLE_VALUE};
-        SetLastError(ERROR_SUCCESS);
-        if (open_pads(&probe)) CloseHandle(probe.handle);
-        else if (GetLastError()==ERROR_RETRY) {
+        if (open_pads(&probe)) {
+            CloseHandle(probe.handle);
+            waiting_for_release=FALSE;
+        } else if (probe.probeError==ERROR_BUSY) {
+            /* Neutral reports completed, but the old port is still attached. */
+            waiting_for_release=FALSE;
+        } else if (probe.probeError==ERROR_RETRY) {
+            if (!waiting_for_release) input_log("Waiting for virtual gamepad release or device restart.");
+            waiting_for_release=TRUE;
+        }
+        if (waiting_for_release) {
             asb_close(c);
             Sleep(100);
             continue;

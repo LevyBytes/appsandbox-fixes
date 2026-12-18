@@ -25,6 +25,8 @@ typedef struct {
 typedef struct {
     WDFWAITLOCK mutex;
     WDFWORKITEM releaseWork;
+    ULONGLONG releaseDeadline;
+    BOOLEAN restartRequested;
     WDFSPINLOCK lock;
     WDFFILEOBJECT owner;
     Port ports[ASB_PAD_COUNT];
@@ -432,6 +434,20 @@ static NTSTATUS clear_ports(Bus *bus)
     return result;
 }
 
+/* Called under the bus wait lock. A broken USB reader may never post
+   another IN. Escalate only a persistent release failure on an unowned bus. */
+static BOOLEAN needs_restart(Bus *bus,NTSTATUS result,ULONGLONG now)
+{
+    if (result!=STATUS_RETRY) {
+        bus->releaseDeadline=0;
+        return FALSE;
+    }
+    if (!bus->releaseDeadline) bus->releaseDeadline=now+5000;
+    if (now<bus->releaseDeadline || bus->restartRequested) return FALSE;
+    bus->restartRequested=TRUE;
+    return TRUE;
+}
+
 void cleanup(WDFFILEOBJECT file)
 {
     Bus *bus=bus_context(WdfFileObjectGetDevice(file));
@@ -459,8 +475,11 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
     NTSTATUS result=STATUS_SUCCESS;
     ULONG_PTR count=0;
     WdfWaitLockAcquire(bus->mutex,NULL);
-    if (!bus->owner) result=clear_ports(bus);
-    if (bus->owner && bus->owner!=file) result=STATUS_DEVICE_BUSY;
+    BOOLEAN restart=FALSE;
+    if (!bus->owner) {
+        result=clear_ports(bus);
+        restart=needs_restart(bus,result,milliseconds());
+    } else if (bus->owner!=file) result=STATUS_SHARING_VIOLATION;
     if (!NT_SUCCESS(result)) goto complete;
     if (code==ASB_PAD_UPDATE) {
         AsbPadUpdate *update;
@@ -506,6 +525,7 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
     }
 complete:
     WdfWaitLockRelease(bus->mutex);
+    if (restart) WdfDeviceSetFailed(device,WdfDeviceFailedAttemptRestart);
     WdfRequestCompleteWithInformation(req,result,count);
 }
 
