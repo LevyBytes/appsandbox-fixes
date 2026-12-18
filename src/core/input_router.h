@@ -40,6 +40,7 @@ void asb_input_router_observe(AsbInputRouter *router,int agent,const InputPacket
 uint32_t asb_input_router_begin_batch(AsbInputRouter *,uint32_t lease,uint32_t devices);
 uint32_t asb_input_router_barrier(AsbInputRouter *,uint32_t lease,uint32_t devices,uint32_t **pending);
 uint32_t asb_input_router_result(AsbInputRouter *,uint32_t lease,uint32_t devices,uint32_t *pending);
+/* Negative requires disconnect, zero forwards the packet, positive consumes it. */
 int asb_input_router_reply(AsbInputRouter *router,const InputPacket *packet);
 void asb_input_router_disconnect(AsbInputRouter *router);
 /* Releases every key and button the router saw held; 0 when a release could not be sent. */

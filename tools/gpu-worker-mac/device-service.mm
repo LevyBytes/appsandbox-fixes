@@ -2461,11 +2461,15 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     if(existing!=original->topologyVariants.end() && existing->second!=projected)
                         return failure(invalidArgument);
                 }
+                // Allocate every node before publishing any view. Merging equal
+                // keys leaves previously registered and shared views untouched.
+                std::array<decltype(base->topologyVariants),MaxViewInstances> staged;
+                for(std::uint32_t i=0;i<childCount;++i)
+                    staged[i].emplace(VertexAdjacencyVariantKey,views?variant->viewPipelines[i]:variant);
                 for(std::uint32_t i=0;i<childCount;++i){
                     const auto &original=views?base->viewPipelines[i]:base;
-                    const auto &projected=views?variant->viewPipelines[i]:variant;
                     std::lock_guard<std::mutex> lock(original->companionMutex);
-                    original->topologyVariants.emplace(VertexAdjacencyVariantKey,projected);
+                    original->topologyVariants.merge(staged[i]);
                 }
                 break;
             }

@@ -169,6 +169,7 @@ static DWORD WINAPI worker(void *context)
             if (packet.magic!=INPUT_MAGIC) break;
             AcquireSRWLockExclusive(&s->lock);
             int handled=asb_input_router_reply(&s->router,&packet);
+            if (handled<0) { ReleaseSRWLockExclusive(&s->lock);break; }
             if (packet.type==INPUT_MOUSE_REPLY && (packet.param2&0x80000000u)) {
                 s->barrier_withheld=packet.param3&INPUT_MOUSE_REPLY_WITHHELD;
                 s->barrier_unreleased=(packet.param3&INPUT_MOUSE_REPLY_UNRELEASED)!=0;

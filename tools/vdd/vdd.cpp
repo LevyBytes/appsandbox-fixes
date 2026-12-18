@@ -1457,6 +1457,9 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                     proc->bGpuSourceCompatible = VddGpuTextureCompatible(proc, pTexture);
                     ++proc->desktopFrameSeq;
                     BOOL hadGpuTexture = proc->bGpuPoolReady;
+                    /* Direct publish can clear its own flags on allocation failure. */
+                    if (proc->gpuTextureSupported && proc->bGpuPresented && proc->hClientConn)
+                        bSentFullFrame = FALSE;
                     if (VddPublishGpuFrame(proc, pTexture)) {
                         asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
                             proc->desktopFrameSeq, TRUE, 0);

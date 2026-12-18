@@ -412,6 +412,7 @@ struct SubmissionQueue::PreparedRecording {
     std::shared_ptr<SubmissionInputs> inputs;
     std::uint64_t serial=0;
     bool serialPreparation=false,scheduled=false,ready=false,boundedStatistics=false;
+    bool captureTextures=false;
     bool modernCandidate=false,segmentedCandidate=false,modernFallback=false,groupFallback=false;
     std::shared_ptr<RecordingSequence> sequence;
     std::vector<std::shared_ptr<PreparedRecording>> parts;
@@ -2513,6 +2514,8 @@ SubmissionResult SubmissionQueue::submit(std::vector<RecordingRange> recording,s
         const bool textureSource=viewer_&&viewer_->textureSource(viewerKey_);
         const auto policy=recordingPreparationPolicy(recording,*inputs,viewer_!=nullptr,textureSource);
         work->serialPreparation=policy.serial;work->modernCandidate=policy.modern;
+        // Parallel parts never acquire a viewer slot, even if HELLO arrives later.
+        work->captureTextures=textureSource&&policy.serial;
         work->segmentedCandidate=policy.segmented;
         work->boundedStatistics=policy.boundedStatistics;
         work->ranges=std::move(recording);work->inputs=std::move(inputs);
@@ -5031,7 +5034,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             }
                             return encodeWholeTextureCopy(submission,from,to,lifetime->orderingFence,wait,encoder);
                         };
-                        if(viewer_&&!modern&&!planar&&dt->second.poolBacking&&viewer_->textureSource(viewerKey_))
+                        if(work.captureTextures&&viewer_&&!modern&&!planar&&dt->second.poolBacking&&viewer_->textureSource(viewerKey_))
                             viewer_->capture(viewerPid_,viewerKey_,submission,destination,lifetime->orderingFence,true);
                         const auto status=copyTexture(source,destination,waitNext);
                         if(status!=SubmissionStatus::Submitted)return {status,0};

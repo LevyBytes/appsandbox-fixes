@@ -143,6 +143,7 @@ static void *input_worker(void *context)
             if (response.magic!=INPUT_MAGIC) break;
             pthread_mutex_lock(&s->lock);
             int handled=asb_input_router_reply(&s->router,&response);
+            if (handled<0) { pthread_mutex_unlock(&s->lock);break; }
             if (response.type==INPUT_MOUSE_REPLY && (response.param2&0x80000000u)) {
                 s->barrier_withheld=response.param3&INPUT_MOUSE_REPLY_WITHHELD;
                 s->barrier_unreleased=(response.param3&INPUT_MOUSE_REPLY_UNRELEASED)!=0;

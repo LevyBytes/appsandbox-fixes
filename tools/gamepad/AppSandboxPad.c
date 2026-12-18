@@ -349,13 +349,36 @@ static NTSTATUS connect_port(WDFDEVICE device,Port *p,ULONG slot)
     return status;
 }
 
+/* The wait lock serializes cleanup and acquisition. An unowned USB
+   device is a failed unplug, never a port the next file may inherit. */
+static NTSTATUS clear_ports(Bus *bus)
+{
+    NTSTATUS result=STATUS_SUCCESS;
+    for (ULONG i=0;i<ASB_PAD_COUNT;++i) {
+        Port *p=&bus->ports[i];
+        if (!p->usb) continue;
+        NTSTATUS status=remove_port(p);
+        if (!NT_SUCCESS(status)) {
+            WdfSpinLockAcquire(bus->lock);
+            RtlZeroMemory(&p->state,sizeof(p->state));
+            p->dirty=1;
+            WdfSpinLockRelease(bus->lock);
+            pump(bus,p);
+            result=status;
+        }
+    }
+    WdfSpinLockAcquire(bus->lock);
+    RtlZeroMemory(&bus->feedback,sizeof(bus->feedback));
+    WdfSpinLockRelease(bus->lock);
+    return result;
+}
+
 void cleanup(WDFFILEOBJECT file)
 {
     Bus *bus=bus_context(WdfFileObjectGetDevice(file));
     WdfWaitLockAcquire(bus->mutex,NULL);
     if (bus->owner==file) {
-        for (ULONG i=0;i<ASB_PAD_COUNT;++i) remove_port(&bus->ports[i]);
-        RtlZeroMemory(&bus->feedback,sizeof(bus->feedback));
+        clear_ports(bus);
         bus->owner=NULL;
     }
     WdfWaitLockRelease(bus->mutex);
@@ -377,7 +400,8 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
     NTSTATUS result=STATUS_SUCCESS;
     ULONG_PTR count=0;
     WdfWaitLockAcquire(bus->mutex,NULL);
-    if (bus->owner && bus->owner!=file) result=STATUS_DEVICE_BUSY;
+    if (!bus->owner) result=clear_ports(bus);
+    if (!NT_SUCCESS(result) || (bus->owner && bus->owner!=file)) result=STATUS_DEVICE_BUSY;
     else if (code==ASB_PAD_UPDATE) {
         AsbPadUpdate *update;
         result=WdfRequestRetrieveInputBuffer(req,sizeof(*update),(PVOID *)&update,NULL);
@@ -390,7 +414,9 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
                 Port *p=&bus->ports[update->slot];
                 if (!update->connected) {
                     result=remove_port(p);
+                    WdfSpinLockAcquire(bus->lock);
                     RtlZeroMemory(&bus->feedback.motors[update->slot],sizeof(bus->feedback.motors[0]));
+                    WdfSpinLockRelease(bus->lock);
                 } else {
                     if (!p->usb) result=connect_port(device,p,update->slot);
                     if (NT_SUCCESS(result)) {

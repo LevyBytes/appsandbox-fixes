@@ -13,6 +13,7 @@
 #include <array>
 #include <cstring>
 #include <deque>
+#include <list>
 
 namespace asb::ddi11 {
 namespace {
@@ -348,11 +349,13 @@ private:
             status = device.keep(references[i].resource);
             if (FAILED(status)) return status;
         }
+        std::list<PendingStatus> staged;
+        staged.push_back(std::move(receipt));
         device.commands.append(recording);
         status = device.flush();
         if (FAILED(status)) return status;
-        receipt.completion = device.lastSubmitted();
-        pending.push_back(std::move(receipt));
+        staged.front().completion = device.lastSubmitted();
+        pending.splice(pending.end(), staged);
         for (unsigned i = 0; i != retained.size(); ++i)
             if (!retained[i]) references[i] = {};
         references[currentPicture] = std::move(referenceOutput);
@@ -364,7 +367,7 @@ private:
     std::array<VideoSurface, 255> references{};
     std::array<FrameBuffer, 4> buffers{};
     bool extendedReferences = false;
-    std::deque<PendingStatus> pending;
+    std::list<PendingStatus> pending;
     std::deque<DecodeStatus> completed;
     std::vector<Resource> freeStatusBuffers;
 };

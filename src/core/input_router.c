@@ -228,7 +228,10 @@ int asb_input_router_reply(AsbInputRouter *r,const InputPacket *p)
     } else if ((p->type==INPUT_MOUSE_REPLY || p->type==INPUT_PAD_REPLY) && (p->param2&0x80000000u)) {
         if (r->transition && p->param2==r->transition_id) {
             if (p->type==INPUT_MOUSE_REPLY) r->handoff_pending&=~1u;
-            else if (p->param1==INPUT_PAD_VERSION && !p->param3) r->handoff_pending&=~2u;
+            else if ((r->handoff_pending&2u) && !p->param3) {
+                if (!p->param1) return -1;
+                if (p->param1==INPUT_PAD_VERSION) r->handoff_pending&=~2u;
+            }
             if (!r->handoff_pending) {
                 r->owner=r->transition-1;
                 r->transition=0;
@@ -247,7 +250,7 @@ void asb_input_router_disconnect(AsbInputRouter *r)
     memset(r->vk,0,sizeof(r->vk));
     memset(r->legacy,0,sizeof(r->legacy));
     memset(&r->gamepads,0,sizeof(r->gamepads));
-    r->buttons=r->transition=r->unreleased=0;
+    r->buttons=r->transition=r->handoff_pending=r->unreleased=0;
     r->owner=ASB_CONTROL_USER;
     if (r->working) r->paused=1;
 }

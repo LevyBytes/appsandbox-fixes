@@ -397,7 +397,8 @@ bool ResolvePipelines::blitColor(id<MTLCommandBuffer> submission,id<MTLTexture> 
     if(scaled && source.pixelFormat==MTLPixelFormatR32Float && !device_.supports32BitFloatFiltering)return false;
     auto sampleFormat=source.pixelFormat;
     if(preserveEncoded && (destination.pixelFormat==MTLPixelFormatRGBA8Unorm ||
-                           destination.pixelFormat==MTLPixelFormatBGRA8Unorm)){
+                           destination.pixelFormat==MTLPixelFormatBGRA8Unorm ||
+                           destination.pixelFormat==MTLPixelFormatRGB10A2Unorm)){
         if(sampleFormat==MTLPixelFormatRGBA8Unorm_sRGB)sampleFormat=MTLPixelFormatRGBA8Unorm;
         if(sampleFormat==MTLPixelFormatBGRA8Unorm_sRGB)sampleFormat=MTLPixelFormatBGRA8Unorm;
     }

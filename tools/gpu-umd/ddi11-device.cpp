@@ -99,11 +99,12 @@ try {
             commands.reset();
             graphics->submitted(submitted_);
             for (auto &entry : resources_) if (entry.generation == entry.resource->generation) {
-                entry.resource->pendingUse = false;
+                if (!hasInitialCopies()) entry.resource->pendingUse = false;
                 entry.resource->descriptorStages = 0;
                 entry.resource->invalidateIndices();
             }
-            resources_.clear();
+            // Retain upload pages and destinations until their submission completes.
+            if (!hasInitialCopies()) resources_.clear();
             for (auto &entry : constantPools_) entry.second.pending = 0;
             for (auto &segment : pendingQueries_) segment->failure = status;
             pendingQueries_.clear();
@@ -121,11 +122,13 @@ try {
         if (FAILED(status)) return status;
     }
     UINT64 completion = 0;
-    ObjectId remote = 0;
-    const GpuPvTransport::Recording recording{remote, commands};
-    auto status = transport.submitRecordings(queue_, &recording, 1, completion);
-    if (remote) {
-        const auto released = transport.release(remote);
+    ObjectId uploads = 0, remote = 0;
+    const GpuPvTransport::Recording recordings[]{{uploads, initialCopies}, {remote, commands}};
+    const auto firstRecording = hasInitialCopies() ? 0u : 1u;
+    const auto end = !commands.chunks().empty() && commands.chunks().back().used ? 2u : 1u;
+    auto status = transport.submitRecordings(queue_, recordings + firstRecording, end - firstRecording, completion);
+    for (const auto &recording : recordings) if (recording.remote) {
+        const auto released = transport.release(recording.remote);
         if (SUCCEEDED(status) && FAILED(released)) error(released);
     }
     if (FAILED(status)) return status;
@@ -133,6 +136,7 @@ try {
     if (graphics) graphics->submitted(completion);
     for (auto &segment : pendingQueries_) segment->completion = completion;
     pendingQueries_.clear();
+    initialCopies.reset();
     commands.reset();
     for (auto &entry : resources_) {
         if (entry.generation != entry.resource->generation) continue;
@@ -520,15 +524,6 @@ void *ResourceStorage::bufferData() const
     return uploadPage ? static_cast<BYTE *>(uploadPage->mapped.allocation.cpu) + uploadOffset : mapped.allocation.cpu;
 }
 
-void Device::appendInitialCopy(CommandStream &copy)
-{
-    // Restore the same predicate after the unconditional creation upload.
-    auto &restore = copy.reserveCommand<PredicationCommand>(CommandOpcode::SetPredication);
-    restore.resource = predicate_->identity;
-    restore.operation = predicateValue_ ? D3D12_PREDICATION_OP_NOT_EQUAL_ZERO : D3D12_PREDICATION_OP_EQUAL_ZERO;
-    commands.append(copy);
-}
-
 HRESULT Device::uploadBuffer(const Resource &destination, UINT offset, const void *data, UINT bytes, bool initial)
 try {
     Resource source;
@@ -813,10 +808,9 @@ try {
     auto status = device.keep(destination);
     if (SUCCEEDED(status)) status = device.keep(source->identity ? source : source->uploadPage);
     if (FAILED(status)) return status;
-    CommandStream creation;
-    const bool suspend = initial && device.predicated();
-    auto &stream = suspend ? creation : device.commands;
-    if (suspend) stream.reserveCommand<PredicationCommand>(CommandOpcode::SetPredication);
+    // A newly created destination cannot be referenced by earlier commands.
+    // Keep these unconditional uploads independent of predication and failed draws.
+    auto &stream = initial ? device.initialCopies : device.commands;
     const auto copyOverlapping = [&](UINT64 width, UINT height, UINT depth) -> HRESULT {
         auto temporary = std::make_shared<ResourceStorage>(device);
         auto &d = temporary->description;
@@ -843,7 +837,6 @@ try {
             return copyOverlapping(end - start, 1, 1);
         stream.CopyBufferRegion(destination->identity, destination->uploadOffset + UINT64(x),
             source->identity, source->uploadOffset + start, end - start);
-        if (suspend) device.appendInitialCopy(creation);
         if (upload && (initial || !device.predicated())) destination->trackIndexUpload(x, static_cast<const BYTE *>(source->mapped.allocation.cpu) + start, end - start);
         else destination->invalidateIndices();
         return S_OK;
@@ -895,7 +888,6 @@ try {
         src.format == dst.format && src.sampleCount == 1 &&
         srcSubCount == 1 && dstSubCount == 1 && !box && !x && !y && !z && sw == dw && sh == dh && sd == dd) {
         stream.CopyResource(destination->identity, source->identity, dst.format, src.format);
-        if (suspend) device.appendInitialCopy(creation);
         return S_OK;
     }
     const auto planes = packedBytes && !rawSource && !rawDestination ? 2u : videoPlanes;
@@ -932,7 +924,6 @@ try {
         if (box) packet.box = {region.left >> sx, region.top >> sy, region.front,
             region.right >> sx, region.bottom >> sy, region.back};
     }
-    if (suspend) device.appendInitialCopy(creation);
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
@@ -1277,6 +1268,7 @@ void APIENTRY copyTileMappings(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE desti
     if (!dst || !src || !dst->totalTiles || !src->totalTiles || !dstCoord || !srcCoord || !size ||
         (flags & ~D3DWDDM1_3DDI_TILE_MAPPING_NO_OVERWRITE)) return device.error(E_INVALIDARG);
     if (!size->NumTiles) return;
+    if (dst->tilePool && src->tilePool && dst->tilePool != src->tilePool) return device.error(E_INVALIDARG);
     const TileMappingCopy copy{tileCoordinate(*dstCoord), tileCoordinate(*srcCoord), tileRegion(*size), flags};
     const auto status = device.submitMappings(*dst, src->tilePool, false, [&](ObjectId queue, UINT64 *completion) {
         return device.transport.copySparseMappings(queue, dst->identity, src->identity, copy, completion);

@@ -504,6 +504,12 @@ HRESULT Device::bindPredicate(const Query &query, BOOL value)
             }
         } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
     }
+    // Commit outstanding source queries and reductions before publishing the
+    // binding. Queue ordering suffices, without a CPU wait or a replay on failure.
+    if (result != query->segments.front()->result || !query->segments.front()->completion) {
+        const auto status = flush();
+        if (FAILED(status)) return status;
+    }
     predicate_ = std::move(result);
     predicateValue_ = value;
     return recordPredicate();

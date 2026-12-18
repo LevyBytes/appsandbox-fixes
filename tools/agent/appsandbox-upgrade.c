@@ -327,6 +327,15 @@ static BOOL update_driver(const wchar_t *devcon, const wchar_t *inf, Driver *dri
     return code <= 1;
 }
 
+static BOOL remove_new_driver(const wchar_t *devcon, const Driver *driver, BOOL *reboot)
+{
+    wchar_t args[PATH_CAP * 2];
+    if (swprintf_s(args, COUNT(args), L"remove \"%ls\"", driver->hardware_id) < 0) return FALSE;
+    DWORD code = run_tool(devcon, args);
+    if (code == 1) *reboot = TRUE;
+    return code <= 1;
+}
+
 static BOOL request_restart(BOOL force)
 {
     HANDLE token;
@@ -367,6 +376,7 @@ int wmain(int argc, wchar_t **argv)
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, FALSE};
     BOOL existed[COUNT(files)] = {0}, changed[COUNT(files)] = {0};
+    BOOL skip_pad = FALSE;
     BOOL reboot = FALSE, stopped = FALSE, restored = TRUE, ready = FALSE, up_to_date = TRUE;
     BOOL restart_after = FALSE, force_restart = FALSE;
     int result = 1;
@@ -456,8 +466,8 @@ int wmain(int argc, wchar_t **argv)
         const wchar_t *name = wcsrchr(drivers[i].inf, L'\\') + 1;
         if (!drivers[i].present) {
             version_row(name, i == SHM_DRIVER ? L"Not applicable" : L"Not installed", package);
-            if (i == PAD_DRIVER) up_to_date = FALSE;
-            else if (i != SHM_DRIVER) compatible = FALSE;
+            // A missing optional pad must not trigger repeated upgrades and reboots.
+            if (i != PAD_DRIVER && i != SHM_DRIVER) compatible = FALSE;
             continue;
         }
         format_version(current, drivers[i].version);
@@ -544,6 +554,11 @@ int wmain(int argc, wchar_t **argv)
             swprintf_s(args, COUNT(args), L"/add-driver \"%ls\"", path) < 0 ||
             run_tool(pnputil, args) != 0) {
             report(L"Could not validate and stage %ls", path);
+            if (i == PAD_DRIVER && !drivers[i].present) {
+                report(L"Skipping optional gamepad installation.");
+                skip_pad = TRUE;
+                continue;
+            }
             goto done;
         }
     }
@@ -555,6 +570,7 @@ int wmain(int argc, wchar_t **argv)
     }
     stopped = TRUE;
     for (size_t i = 0; i < COUNT(files); ++i) {
+        if (skip_pad && i > DEVCON_FILE && (i - DEVCON_FILE - 1) / DRIVER_FILE_COUNT == PAD_DRIVER) continue;
         if (i > DEVCON_FILE && (i - DEVCON_FILE - 1) / DRIVER_FILE_COUNT == SHM_DRIVER &&
             !drivers[SHM_DRIVER].present) continue;
         if (!replace_named(staged, live, files[i], guid)) {
@@ -565,20 +581,24 @@ int wmain(int argc, wchar_t **argv)
     }
     for (size_t i = 0; i < COUNT(drivers); ++i) {
         if (!drivers[i].present && i == SHM_DRIVER) continue;
+        if (skip_pad && i == PAD_DRIVER) continue;
+        if (!path_join(path, staged, drivers[i].inf)) goto rollback;
         drivers[i].attempted = TRUE;
         BOOL driver_reboot = FALSE;
-        if (!path_join(path, staged, drivers[i].inf) ||
-            !update_driver(devcon, path, &drivers[i], &driver_reboot)) goto rollback;
+        BOOL bound = update_driver(devcon, path, &drivers[i], &driver_reboot);
         if (driver_reboot) reboot = TRUE;
-        if (!driver_reboot) {
+        if (bound && !driver_reboot) {
             Driver check = {0};
             check.hardware_id = drivers[i].hardware_id;
-            if (!inspect_driver(&check, windows) || !check.present ||
-                !check.started || check.version != target ||
-                (drivers[i].present && _wcsicmp(check.instance, drivers[i].instance))) {
-                report(L"New driver binding could not be verified: %ls", drivers[i].hardware_id);
-                goto rollback;
-            }
+            bound = inspect_driver(&check, windows) && check.present && check.started &&
+                check.version == target && (!drivers[i].present || !_wcsicmp(check.instance, drivers[i].instance));
+        }
+        if (!bound) {
+            report(L"Driver installation or binding failed for %ls.", drivers[i].hardware_id);
+            if (i != PAD_DRIVER || drivers[i].present) goto rollback;
+            report(L"Continuing without optional gamepad support.");
+            if (remove_new_driver(devcon, &drivers[i], &reboot)) drivers[i].attempted = FALSE;
+            else report(L"Could not confirm removal of the new gamepad device.");
         }
     }
     if (!start_agent(service)) {
@@ -598,13 +618,7 @@ rollback:
             if (drivers[i].present) {
                 if (!update_driver(devcon, drivers[i].previous, &drivers[i], &reboot)) restored = FALSE;
             } else {
-                if (swprintf_s(args, COUNT(args), L"remove \"%ls\"", drivers[i].hardware_id) < 0) {
-                    restored = FALSE;
-                    continue;
-                }
-                DWORD code = run_tool(devcon, args);
-                if (code == 1) reboot = TRUE;
-                if (code > 1) restored = FALSE;
+                if (!remove_new_driver(devcon, &drivers[i], &reboot)) restored = FALSE;
             }
         }
         for (size_t i = 0; i < COUNT(files); ++i) {

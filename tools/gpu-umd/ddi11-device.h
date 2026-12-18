@@ -26,7 +26,7 @@ public:
     Device &operator=(const Device &) = delete;
 
     HRESULT initialize();
-    bool hasCommands() const noexcept { return !commands.chunks().empty() && commands.chunks().back().used; }
+    bool hasCommands() const noexcept { return hasInitialCopies() || (!commands.chunks().empty() && commands.chunks().back().used); }
     HRESULT flush();
     HRESULT wait(bool noWait, const ResourceStorage *resource = nullptr);
     template<class F> HRESULT submitMappings(ResourceStorage &, const std::shared_ptr<TilePool> &, bool updatePool, F submit);
@@ -38,7 +38,7 @@ public:
     HRESULT reserveConstantBuffer(ResourceStorage &, UINT64 completed);
     HRESULT uploadBuffer(const std::shared_ptr<ResourceStorage> &, UINT offset, const void *, UINT bytes, bool initial = false);
     bool predicated() const { return bool(predicate_); }
-    void appendInitialCopy(CommandStream &);
+    bool hasInitialCopies() const noexcept { return !initialCopies.chunks().empty() && initialCopies.chunks().back().used; }
     HRESULT beginQuery(const std::shared_ptr<NativeQuery> &);
     HRESULT endQuery(const std::shared_ptr<NativeQuery> &);
     HRESULT queryData(const std::shared_ptr<NativeQuery> &, void *, UINT, UINT);
@@ -46,7 +46,7 @@ public:
     HRESULT discardQuery(const std::shared_ptr<NativeQuery> &);
 
     GpuPvTransport transport;
-    CommandStream commands;
+    CommandStream initialCopies, commands;
     std::unique_ptr<GraphicsState> graphics;
     D3D10DDI_HRTDEVICE runtime{};
     D3D10DDI_HRTCORELAYER core{};
