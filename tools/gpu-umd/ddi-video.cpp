@@ -970,7 +970,7 @@ UINT nativeVideoFeatureVersion(Device &device)
         if (device.interfaceVersion < D3D12DDI_SUPPORTED_0094) return;
         std::uint64_t features = 0;
         for (UINT i = 0; i != std::size(profiles); ++i)
-            if (supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, 0, DXGI_FORMAT_UNKNOWN, &features) &&
+            if (supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, 0, profiles[i].format, &features) &&
                 (profiles[i].alternate == DXGI_FORMAT_UNKNOWN ||
                     supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, 0, profiles[i].alternate))) {
                 device.nativeVideoProfiles |= 1u << i;

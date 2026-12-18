@@ -1,5 +1,6 @@
 #if defined(_WIN32)
 #include "ddi11-device.h"
+#include <set>
 #include "ddi11-graphics.h"
 #include "ddi-trace.h"
 #include "presentation-surface.h"
@@ -93,7 +94,27 @@ try {
     if (!queue_) return E_UNEXPECTED;
     if (graphics) {
         const auto status = graphics->resolvePipelines();
-        if (FAILED(status)) return status;
+        if (FAILED(status)) {
+            // No command containing an unresolved pipeline may be submitted.
+            commands.reset();
+            graphics->submitted(submitted_);
+            for (auto &entry : resources_) if (entry.generation == entry.resource->generation) {
+                entry.resource->pendingUse = false;
+                entry.resource->descriptorStages = 0;
+                entry.resource->invalidateIndices();
+            }
+            resources_.clear();
+            for (auto &entry : constantPools_) entry.second.pending = 0;
+            for (auto &segment : pendingQueries_) segment->failure = status;
+            pendingQueries_.clear();
+            for (auto &query : activeQueries_) {
+                query->segmentStatus = status;
+                query->active = false;
+            }
+            activeQueries_.clear();
+            if (predicate_) recordPredicate();
+            return status;
+        }
     }
     for (auto &query : activeQueries_) {
         auto status = endQuerySegment(*query);
@@ -137,11 +158,22 @@ try {
     uploadPages_.erase(std::remove_if(uploadPages_.begin(), uploadPages_.end(), [completion](const UploadPage &page) {
         return completion - page.resource->lastUse >= 50;
     }), uploadPages_.end());
+    HRESULT first = S_OK;
     for (auto &query : activeQueries_) {
-        status = beginQuerySegment(*query, true);
-        if (FAILED(status)) return status;
+        query->segmentStatus = beginQuerySegment(*query, true);
+        if (FAILED(query->segmentStatus)) {
+            query->active = false;
+            if (SUCCEEDED(first)) first = query->segmentStatus;
+        }
     }
-    return predicate_ ? recordPredicate() : S_OK;
+    if (FAILED(first)) {
+        // A failed reopen must not poison every later flush or strand
+        // successfully reopened queries in the new command stream.
+        activeQueries_.erase(std::remove_if(activeQueries_.begin(), activeQueries_.end(),
+            [](const auto &query) { return !query->active; }), activeQueries_.end());
+    }
+    status = predicate_ ? recordPredicate() : S_OK;
+    return FAILED(first) ? first : status;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
 HRESULT Device::wait(bool noWait, const ResourceStorage *resource)
@@ -488,7 +520,16 @@ void *ResourceStorage::bufferData() const
     return uploadPage ? static_cast<BYTE *>(uploadPage->mapped.allocation.cpu) + uploadOffset : mapped.allocation.cpu;
 }
 
-HRESULT Device::uploadBuffer(const Resource &destination, UINT offset, const void *data, UINT bytes)
+void Device::appendInitialCopy(CommandStream &copy)
+{
+    // Restore the same predicate after the unconditional creation upload.
+    auto &restore = copy.reserveCommand<PredicationCommand>(CommandOpcode::SetPredication);
+    restore.resource = predicate_->identity;
+    restore.operation = predicateValue_ ? D3D12_PREDICATION_OP_NOT_EQUAL_ZERO : D3D12_PREDICATION_OP_EQUAL_ZERO;
+    commands.append(copy);
+}
+
+HRESULT Device::uploadBuffer(const Resource &destination, UINT offset, const void *data, UINT bytes, bool initial)
 try {
     Resource source;
     UINT start = 0;
@@ -498,7 +539,7 @@ try {
     std::memcpy(upload, data, bytes);
     const D3D10_DDI_BOX region{LONG(start), 0, 0, LONG(start + bytes), 1, 1};
     return recordCopy(*this, destination, 0, offset, 0, 0, source, 0,
-        bytes == source->description.width ? nullptr : &region, true);
+        bytes == source->description.width ? nullptr : &region, true, initial);
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
 bool ResourceStorage::restartFree(UINT64 begin, UINT64 bytes, bool direct) const
@@ -553,7 +594,7 @@ try {
     if (buffer()) {
         const auto data = args.pInitialDataUP[0].pSysMem;
         if (!data || description.width > UINT_MAX) return E_INVALIDARG;
-        if (!bufferData()) return device.uploadBuffer(upload, 0, data, UINT(description.width));
+        if (!bufferData()) return device.uploadBuffer(upload, 0, data, UINT(description.width), true);
         std::memcpy(bufferData(), data, static_cast<SIZE_T>(description.width));
         return S_OK;
     }
@@ -610,7 +651,7 @@ try {
     }
     if (upload.get() != this)
         for (UINT sub = 0; sub != subresources; ++sub) {
-            const auto status = recordCopy(device, shared_from_this(), sub, 0, 0, 0, upload, sub, nullptr);
+            const auto status = recordCopy(device, shared_from_this(), sub, 0, 0, 0, upload, sub, nullptr, false, true);
             if (FAILED(status)) return status;
         }
     return S_OK;
@@ -762,7 +803,7 @@ Resource resource(Device &device, D3D10DDI_HRESOURCE handle)
 }
 
 HRESULT recordCopy(Device &device, const Resource &destination, UINT dstSubresource, UINT x, UINT y, UINT z,
-    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *box, bool upload)
+    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *box, bool upload, bool initial)
 try {
     if (!destination || !source || destination->buffer() != source->buffer() ||
         destination->mapActive(dstSubresource) || source->mapActive(srcSubresource)) return E_INVALIDARG;
@@ -772,6 +813,10 @@ try {
     auto status = device.keep(destination);
     if (SUCCEEDED(status)) status = device.keep(source->identity ? source : source->uploadPage);
     if (FAILED(status)) return status;
+    CommandStream creation;
+    const bool suspend = initial && device.predicated();
+    auto &stream = suspend ? creation : device.commands;
+    if (suspend) stream.reserveCommand<PredicationCommand>(CommandOpcode::SetPredication);
     const auto copyOverlapping = [&](UINT64 width, UINT height, UINT depth) -> HRESULT {
         auto temporary = std::make_shared<ResourceStorage>(device);
         auto &d = temporary->description;
@@ -796,9 +841,10 @@ try {
         if (start == end || (source == destination && start == x)) return S_OK;
         if (source == destination && start < x + (end - start) && x < end)
             return copyOverlapping(end - start, 1, 1);
-        device.commands.CopyBufferRegion(destination->identity, destination->uploadOffset + UINT64(x),
+        stream.CopyBufferRegion(destination->identity, destination->uploadOffset + UINT64(x),
             source->identity, source->uploadOffset + start, end - start);
-        if (upload) destination->trackIndexUpload(x, static_cast<const BYTE *>(source->mapped.allocation.cpu) + start, end - start);
+        if (suspend) device.appendInitialCopy(creation);
+        if (upload && (initial || !device.predicated())) destination->trackIndexUpload(x, static_cast<const BYTE *>(source->mapped.allocation.cpu) + start, end - start);
         else destination->invalidateIndices();
         return S_OK;
     }
@@ -848,7 +894,8 @@ try {
     if ((packedBytes || destination->surface.kind == 1) && !rawSource && !rawDestination &&
         src.format == dst.format && src.sampleCount == 1 &&
         srcSubCount == 1 && dstSubCount == 1 && !box && !x && !y && !z && sw == dw && sh == dh && sd == dd) {
-        device.commands.CopyResource(destination->identity, source->identity, dst.format, src.format);
+        stream.CopyResource(destination->identity, source->identity, dst.format, src.format);
+        if (suspend) device.appendInitialCopy(creation);
         return S_OK;
     }
     const auto planes = packedBytes && !rawSource && !rawDestination ? 2u : videoPlanes;
@@ -875,7 +922,7 @@ try {
         TextureCopyLocation sourceLocation{}, destinationLocation{};
         if (!project(source, srcSubresource + plane * srcSubCount, sourceLocation) ||
             !project(destination, dstSubresource + plane * dstSubCount, destinationLocation)) return E_INVALIDARG;
-        auto &packet = device.commands.reserveCommand<CopyTextureCommand>(CommandOpcode::CopyTextureRegion);
+        auto &packet = stream.reserveCommand<CopyTextureCommand>(CommandOpcode::CopyTextureRegion);
         packet.source = sourceLocation;
         packet.destination = destinationLocation;
         const auto shift = planarVideoSubsample(src.format, plane);
@@ -885,14 +932,22 @@ try {
         if (box) packet.box = {region.left >> sx, region.top >> sy, region.front,
             region.right >> sx, region.bottom >> sy, region.back};
     }
+    if (suspend) device.appendInitialCopy(creation);
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
-template<class F> HRESULT Device::submitMappings(ResourceStorage &dst, const std::shared_ptr<TilePool> &pool, F submit)
+template<class F> HRESULT Device::submitMappings(ResourceStorage &dst, const std::shared_ptr<TilePool> &pool, bool updatePool, F submit)
 {
-    auto status = flush();
+    auto status = predicate_ ? wait(false) : flush();
     if (FAILED(status)) return status;
-    if (dst.tilePool && dst.tilePool != pool) {
+    // Queue mappings are outside the command stream. Check the completed
+    // predicate before mutating either the backing pool or the mappings.
+    if (predicate_) {
+        UINT64 condition = 0;
+        std::memcpy(&condition, predicate_->mapped.allocation.cpu, sizeof(condition));
+        if (bool(condition) == bool(predicateValue_)) return S_OK;
+    }
+    if (updatePool && dst.tilePool && dst.tilePool != pool) {
         const auto region = [&](UINT) { return TileUpdateRegion{{}, {dst.totalTiles, 0, 0, 0, 0}}; };
         const auto unmap = [&](UINT, UINT64, TileMappingRange &range) {
             range = {D3DWDDM_1_3DDI_TILE_RANGE_NULL, 0, dst.totalTiles, 0};
@@ -902,8 +957,8 @@ template<class F> HRESULT Device::submitMappings(ResourceStorage &dst, const std
         if (FAILED(status)) return status;
         dst.tilePool->trim();
     }
-    dst.tilePool = pool;
     status = submit(queue_, &submitted_);
+    if (SUCCEEDED(status) && (updatePool || pool)) dst.tilePool = pool;
     if (dst.tilePool) dst.tilePool->trim();
     return status;
 }
@@ -1179,11 +1234,27 @@ try {
     }
     if (remaining || ranges.size() > UINT_MAX) return device.error(E_INVALIDARG);
     if (heaps.empty()) heaps.push_back(0);
-    const auto status = device.submitMappings(*dst, pool ? pool : dst->tilePool, [&](ObjectId queue, UINT64 *completion) {
-        for (const auto id : heaps) {
+    const auto status = device.submitMappings(*dst, pool ? pool : dst->tilePool, true, [&](ObjectId queue, UINT64 *completion) {
+        // A single region cannot overlap itself. For multiple regions keep
+        // heap runs in API order unless we can prove the destinations disjoint.
+        bool ordered = regionCount > 1 && heaps.size() > 1;
+        if (ordered && !sizes) {
+            std::set<std::array<UINT,4>> seen;
+            ordered = false;
+            for (UINT i = 0; i < regionCount; ++i) {
+                const auto p = regionAt(i).start;
+                if (!seen.insert({p.subresource,p.x,p.y,p.z}).second) { ordered = true; break; }
+            }
+        }
+        for (size_t first = 0, next = 0; first < (ordered ? ranges.size() : heaps.size()); first = next) {
+            const auto id = ordered ? ranges[first].heap : heaps[first];
+            next = first + 1;
+            if (ordered) while (next < ranges.size() && ranges[next].heap == id) ++next;
             const auto rangeAt = [&](UINT i, UINT64, TileMappingRange &range) {
                 const auto &item = ranges[i];
-                range = item.heap == id || (!item.heap && id == heaps.front()) ? item.mapping :
+                const bool include = ordered ? i >= first && i < next :
+                    item.heap == id || (!item.heap && id == heaps.front());
+                range = include ? item.mapping :
                     TileMappingRange{D3DWDDM_1_3DDI_TILE_RANGE_SKIP, 0, item.mapping.count, 0};
                 return true;
             };
@@ -1207,7 +1278,7 @@ void APIENTRY copyTileMappings(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE desti
         (flags & ~D3DWDDM1_3DDI_TILE_MAPPING_NO_OVERWRITE)) return device.error(E_INVALIDARG);
     if (!size->NumTiles) return;
     const TileMappingCopy copy{tileCoordinate(*dstCoord), tileCoordinate(*srcCoord), tileRegion(*size), flags};
-    const auto status = device.submitMappings(*dst, src->tilePool, [&](ObjectId queue, UINT64 *completion) {
+    const auto status = device.submitMappings(*dst, src->tilePool, false, [&](ObjectId queue, UINT64 *completion) {
         return device.transport.copySparseMappings(queue, dst->identity, src->identity, copy, completion);
     });
     if (FAILED(status)) return device.error(status);
@@ -1499,7 +1570,7 @@ try {
     const bool scaled = args->SrcRight - args->SrcLeft != args->DstRight - args->DstLeft ||
         args->SrcBottom - args->SrcTop != args->DstBottom - args->DstTop;
     if (scaled || (args->Flags.Convert && src->description.format != dst->description.format)) {
-        if (!device.transport.colorBlitSupported() || src->mapActive() || dst->mapActive()) return DXGI_ERROR_UNSUPPORTED;
+        if (dst == src || !device.transport.colorBlitSupported() || src->mapActive() || dst->mapActive()) return DXGI_ERROR_UNSUPPORTED;
         const D3D12_BOX sourceBox{args->SrcLeft,args->SrcTop,0,args->SrcRight,args->SrcBottom,1};
         const D3D12_BOX destinationBox{args->DstLeft,args->DstTop,0,args->DstRight,args->DstBottom,1};
         if (!validColorBlitRegion(src->description,args->SrcSubresource,sourceBox) ||

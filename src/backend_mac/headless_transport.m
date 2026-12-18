@@ -124,7 +124,10 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return 0;
         }
         if (FD_ISSET(fd, &reads)) {
-            ssize_t n = recv(fd, received + count, sizeof(received) - count, 0);
+            /* Leave any following packet (including a partial pad reply)
+               on the socket for the session reader. */
+            size_t needed = greeted ? sizeof(InputPacket) : sizeof(uint32_t);
+            ssize_t n = recv(fd, received + count, needed - count, 0);
             if (n == 0) return 0;
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;

@@ -91,6 +91,7 @@ enum class CommandOpcode : std::uint8_t {
     GenerateMips = 214,
     DrawAuto = 215,
     ColorBlit = 216,
+    ReducePredicate = 217,
 };
 
 struct DecodeAvcCommand {
@@ -110,7 +111,7 @@ struct DecodeVp9Command {
     ObjectId decoder, bitstream, output;
     std::uint64_t offset, bytes;
     std::uint32_t outputSlice;
-    std::uint8_t flags, reserved[3];
+    std::uint8_t flags, selected[3]; // one-based reference indices, all zero for legacy packets
     DxvaVp9Reference references[8];
 };
 static_assert(sizeof(DecodeVp9Command) == 184);
@@ -282,6 +283,13 @@ struct GenerateMipsCommand {
     ViewDescription view;
 };
 static_assert(sizeof(GenerateMipsCommand)==96);
+struct ReducePredicateCommand {
+    std::uint64_t header;
+    ObjectId source, destination;
+    std::uint32_t streams, reset;
+};
+static_assert(sizeof(ReducePredicateCommand) == 32);
+
 struct PredicationCommand {
     std::uint64_t header;
     ObjectId resource;
@@ -466,6 +474,13 @@ public:
     const std::vector<Chunk> &chunks() const noexcept { return chunks_; }
     void reset() noexcept;
     void append(const CommandStream &);
+    // Reserve a contiguous command group before emitting its first packet.
+    void ensureSpace(std::size_t bytes)
+    {
+        if (!bytes || (!chunks_.empty() && chunks_.back().capacity - chunks_.back().used >= bytes)) return;
+        reserveBytes(bytes);
+        chunks_.back().used -= bytes;
+    }
 
     template<class Packet>
     Packet &reserveCommand(CommandOpcode opcode, std::uint64_t extent = sizeof(Packet))

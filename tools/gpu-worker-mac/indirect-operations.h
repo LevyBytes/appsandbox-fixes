@@ -82,6 +82,8 @@ public:
         id<MTLBuffer> predicate,id<MTLFence>,bool wait,NativeTransientStorage &,PreparedPrimitiveAssembly &,IndirectCaptureLayout capture);
     id<MTLBuffer> prepareStreamDraw(id<MTLCommandBuffer>,const BufferResource &,std::uint64_t,
         std::uint32_t,std::uint32_t,id<MTLFence>,bool);
+    bool reducePredicate(id<MTLCommandBuffer>, const BufferResource &, const BufferResource &,
+                         std::uint32_t streams, bool reset, id<MTLFence>, bool wait);
     id<MTLBuffer> capturePredicate(id<MTLCommandBuffer>, const BufferResource &, std::uint64_t offset,
         std::uint32_t operation, id<MTLFence>, bool wait);
     bool copyCoherentBuffer(const MetalDevice &,id<MTL4ComputeCommandEncoder>,id<MTL4ArgumentTable>,
@@ -110,7 +112,7 @@ private:
     id<MTLComputePipelineState> modernIndirectCountPipeline_=nil,modernPipeline_=nil;
     id<MTLComputePipelineState> coherentCopyPipelines_[2]{};
     id<MTLComputePipelineState> meshPipeline_=nil;
-    id<MTLComputePipelineState> pipeline_ = nil, predicatePipeline_ = nil, icbPipeline_ = nil;
+    id<MTLComputePipelineState> pipeline_ = nil, predicatePipeline_ = nil, reductionPipeline_ = nil, icbPipeline_ = nil;
     id<MTLComputePipelineState> copyPipelines_[2]{};
     id<MTLComputePipelineState> listCuts_=nil,stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil,segmentedSummary_=nil;
 };

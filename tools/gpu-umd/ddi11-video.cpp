@@ -348,11 +348,11 @@ private:
             status = device.keep(references[i].resource);
             if (FAILED(status)) return status;
         }
-        pending.push_back(std::move(receipt));
         device.commands.append(recording);
         status = device.flush();
-        if (FAILED(status)) { pending.pop_back(); return status; }
-        pending.back().completion = device.lastSubmitted();
+        if (FAILED(status)) return status;
+        receipt.completion = device.lastSubmitted();
+        pending.push_back(std::move(receipt));
         for (unsigned i = 0; i != retained.size(); ++i)
             if (!retained[i]) references[i] = {};
         references[currentPicture] = std::move(referenceOutput);

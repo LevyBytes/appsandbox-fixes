@@ -284,7 +284,7 @@ HRESULT registerNativeAllocation(HeapState &state,D3D12DDI_HRTRESOURCE runtime,c
     const auto status=device.callbacks.pfnAllocateCb(device.runtime,&args);
     if(FAILED(status)){
         const auto cancelled=device.transport.cancelSurface(ticket);
-        if((status==E_INVALIDARG||status==E_NOTIMPL||status==DXGI_ERROR_UNSUPPORTED)&&
+        if((ticket.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE||status==E_INVALIDARG||status==E_NOTIMPL||status==DXGI_ERROR_UNSUPPORTED)&&
             !allocation.hAllocation&&!std::memcmp(&surface,&ticket,sizeof(surface))&&SUCCEEDED(cancelled)){
             surface={};
             return S_OK;
@@ -1663,7 +1663,7 @@ void APIENTRY blt(D3D12DDI_HCOMMANDLIST lh, const D3D12DDIARG_BLT *args)
     const D3D12_BOX box{args->SrcLeft,args->SrcTop,0,args->SrcRight,args->SrcBottom,1};
     if (scaled || (args->Flags.Convert && src->description.format != dst->description.format)) {
         const D3D12_BOX destinationBox{args->DstLeft,args->DstTop,0,args->DstRight,args->DstBottom,1};
-        if (!list->device->transport.colorBlitSupported() || args->Flags.Resolve) { list->error(E_NOTIMPL); return; }
+        if (dst == src || !list->device->transport.colorBlitSupported() || args->Flags.Resolve) { list->error(E_NOTIMPL); return; }
         if (!validColorBlitRegion(src->description,args->SrcSubresource,box) ||
             !validColorBlitRegion(dst->description,args->DstSubresource,destinationBox)) {
             list->error(E_INVALIDARG); return;

@@ -164,7 +164,8 @@ uint32_t asb_mac_ssh_read(uint64_t vm,uint64_t id,unsigned timeout,AsbMacSshOutp
     int drained=s->exited;
     if (!error) error=read_pipe(s->output,&out->stdout_bytes,&out->stdout_size,&drained);
     if (!error) error=read_pipe(s->error,&out->stderr_bytes,&out->stderr_size,&drained);
-    int finished=!error && drained && finish_session(vm,id,s->exit_code,s->input_error);
+    int finished=!error && drained && !out->stdout_size && !out->stderr_size &&
+        finish_session(vm,id,s->exit_code,s->input_error);
     out->running=!s->exited;out->exit_code=s->exited?s->exit_code:259;out->stdin_error=s->input_error;
     pthread_mutex_unlock(&s->lock);
     if (finished) { pthread_join(s->writer,NULL);release(s); }

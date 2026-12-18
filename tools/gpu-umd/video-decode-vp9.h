@@ -8,6 +8,7 @@ namespace asb {
 struct Vp9DecodeFrame {
     UINT currentPicture = 0, feedbackNumber = 0;
     std::array<std::uint8_t, 8> referenceIndices{};
+    std::array<std::uint8_t, 3> selected{};
     std::array<DxvaVp9Reference, 8> references{};
 
     HRESULT prepare(const VideoCodecDescription &, const void *pictureData, UINT pictureBytes,

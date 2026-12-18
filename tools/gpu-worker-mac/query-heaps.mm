@@ -192,7 +192,7 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
             device const uint* source=(device const uint*)from;
             device uint* dest=(device uint*)(a.destination.buffers[s]+to);
             for(uint k=0;k<a.payloadBytes[s]/4;++k){
-                if((a.directCapture||a.domainStride)&&(a.skippedWords[s][k/32]&(1u<<(k%32))))continue;
+                if((a.packed||a.directCapture||a.domainStride)&&(a.skippedWords[s][k/32]&(1u<<(k%32))))continue;
                 dest[k]=source[k];
             }
         }

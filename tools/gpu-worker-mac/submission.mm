@@ -1061,7 +1061,7 @@ SubmissionResult SubmissionQueue::submitSurfaceBlit(id<MTLTexture> source, id<MT
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if(aborted_)return {SubmissionStatus::MetalFailure,0};
-    if (!source || !destination || (source.pixelFormat != destination.pixelFormat&&
+    if (!source || !destination || ((opaque || source.pixelFormat != destination.pixelFormat)&&
         !ResolvePipelines::supportsColorBlit(source,destination)))
         return {SubmissionStatus::UnsupportedCommand, 0};
     if (!validWaits(waits)) return {SubmissionStatus::InvalidResource, 0};
@@ -1087,7 +1087,7 @@ SubmissionResult SubmissionQueue::submitSurfaceBlitNow(const std::shared_ptr<Ret
     }
     for (const auto &wait : waits) encodeWait(submission, wait.event, wait.value);
     if (!regions.empty()) {
-        if(source.pixelFormat!=destination.pixelFormat){
+        if(surfaces->opaque||source.pixelFormat!=destination.pixelFormat){
             if(!surfaceBlitPipelines_)surfaceBlitPipelines_=std::make_unique<ResolvePipelines>(queue_.device);
             surfaces->orderingFence=[queue_.device newFence];
             if(!surfaces->orderingFence)return {SubmissionStatus::MetalFailure,0};
@@ -1103,7 +1103,7 @@ SubmissionResult SubmissionQueue::submitSurfaceBlitNow(const std::shared_ptr<Ret
                 D3D12_BOX src{},dst{};
                 if(!box(r.source,r.size,src)||!box(r.destination,r.size,dst)||
                     !surfaceBlitPipelines_->blitColor(submission,source,0,0,destination,0,0,src,dst,
-                        surfaces->opaque,surfaces->orderingFence,wait,nil,surfaces->storage))
+                        surfaces->opaque,surfaces->orderingFence,wait,nil,surfaces->storage,false))
                     return {SubmissionStatus::UnsupportedCommand,0};
                 wait=true;
             }
@@ -4379,8 +4379,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(extent!=sizeof(DecodeVp9Command))return {SubmissionStatus::InvalidRecording,0};
                 DecodeVp9Command command{};std::memcpy(&command,cursor,sizeof(command));
                 if(!command.bytes||command.bytes>64u*1024*1024||
-                    (command.flags&~(DxvaVp9Inter|DxvaVp9ShowFrame|DxvaVp9IntraOnly))||
-                    command.reserved[0]||command.reserved[1]||command.reserved[2])
+                    (command.flags&~(DxvaVp9Inter|DxvaVp9ShowFrame|DxvaVp9IntraOnly)))
                     return {SubmissionStatus::InvalidRecording,0};
                 const auto codec=work.inputs->videoCodecs.find(command.decoder);
                 const auto source=buffers.find(command.bitstream);
@@ -4389,6 +4388,16 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     codec->second->mode()!=VideoPacketMode::DxvaVp9)return {SubmissionStatus::InvalidResource,0};
                 auto request=std::make_shared<NativeVideoFrame>(NativeVp9Frame{});
                 auto &frame=std::get<NativeVp9Frame>(*request);
+                if(command.selected[0]||command.selected[1]||command.selected[2]){
+                    if(!(command.flags&DxvaVp9Inter)||(command.flags&DxvaVp9IntraOnly))
+                        return {SubmissionStatus::InvalidRecording,0};
+                    for(unsigned i=0;i<3;++i){
+                        const auto index=command.selected[i];
+                        if(!index||index>8||!command.references[index-1].texture)
+                            return {SubmissionStatus::InvalidRecording,0};
+                        frame.selected[i]=index;
+                    }
+                }
                 frame.current={command.output,command.outputSlice,0};
                 frame.flags=command.flags;
                 for(std::size_t i=0;i<frame.references.size();++i){
@@ -4845,6 +4854,21 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 priorGPU = true; waitNext = !query.timestamps.empty();
                 break;
             }
+            case CommandOpcode::ReducePredicate: {
+                if (extent != sizeof(ReducePredicateCommand)) return {SubmissionStatus::InvalidRecording, 0};
+                ReducePredicateCommand c{};
+                std::memcpy(&c, cursor, sizeof(c));
+                const auto src = buffers.find(c.source), dst = buffers.find(c.destination);
+                if (c.reset > 1 || (c.streams != 0 && c.streams != 1 && c.streams != 4) ||
+                    src == buffers.end() || dst == buffers.end() || c.source == c.destination ||
+                    src->second.length < (c.streams ? 16u*c.streams : 8u) || dst->second.length < 8 ||
+                    (src->second.baseOffset | dst->second.baseOffset) % 8)
+                    return {SubmissionStatus::InvalidResource, 0};
+                if (!indirect_->reducePredicate(submission, src->second, dst->second,
+                    c.streams, c.reset, lifetime->orderingFence, priorGPU)) return {SubmissionStatus::MetalFailure, 0};
+                priorGPU = true; waitNext = true;
+                break;
+            }
             case CommandOpcode::SetPredication: {
                 if (extent != sizeof(PredicationCommand)) return {SubmissionStatus::InvalidRecording, 0};
                 PredicationCommand c{};
@@ -5127,7 +5151,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     command.sourceSubresource/source.mipmapLevelCount,destination,
                     command.destinationSubresource%destination.mipmapLevelCount,
                     command.destinationSubresource/destination.mipmapLevelCount,command.sourceBox,command.destinationBox,
-                    opaque,lifetime->orderingFence,priorGPU,capturedPredicate.buffer,lifetime->transientStorage))
+                    opaque,lifetime->orderingFence,priorGPU,capturedPredicate.buffer,lifetime->transientStorage,true))
                     return {SubmissionStatus::UnsupportedCommand,0};
                 priorGPU=true;waitNext=false;
                 break;
@@ -6602,6 +6626,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         return {SubmissionStatus::InvalidRecording,0};
                     auto &plan=compactionPlan;
                     plan.packed=1;
+                    std::memcpy(plan.skippedWords,layout.skippedWords,sizeof(plan.skippedWords));
                     plan.primitiveVertices=patchWidth;
                     plan.sourceStride[0]=layout.stride-4;
                     std::uint64_t patches=useIndirect?UINT32_MAX:std::uint64_t(count/patchWidth)*instances;
@@ -7353,8 +7378,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         [encoder drawMeshThreadgroups:MTLSizeMake(1,stripParams.draw.instanceCount,1)
                             threadsPerObjectThreadgroup:stripObjectThreads threadsPerMeshThreadgroup:stripMeshThreads];
                     }else if (useIndirect) {
-                        const auto first=streamOutput?streamDraw:0u;
-                        const auto end=streamOutput?streamDraw+1:execute.maxCount;
+                        const auto first=(streamOutput||indirectStatistics)?streamDraw:0u;
+                        const auto end=(streamOutput||indirectStatistics)?streamDraw+1:execute.maxCount;
                         for (std::uint32_t i=first;i<end;++i) {
                             const auto offset=prepared.stride*i;
                             const auto meshOffset=std::uint64_t(i)*PreparedIndirect::meshRecordBytes;

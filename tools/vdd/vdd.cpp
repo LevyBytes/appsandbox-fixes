@@ -27,6 +27,7 @@ Environment:
 --*/
 
 #include "vdd.h"
+#include "../transport/asb_capture_service.h"
 #include "../agent/display_settings.h"
 
 #include <stdlib.h>  /* malloc, free */
@@ -833,7 +834,7 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             }
         } else if (memory && packet.type == DISPLAY_GPU_PRESENTED && proc->bGpuCapsSent &&
                    proc->gpuSession && packet.session == proc->gpuSession &&
-                   proc->bGpuSourceCompatible && (proc->gpuTextureSupported || proc->format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
+                   !proc->bGpuPoolFailed && proc->bGpuSourceCompatible && (proc->gpuTextureSupported || proc->format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
             proc->bGpuPresented = TRUE;
         } else if (memory && packet.type == DISPLAY_GPU_RESIZE && proc->bGpuCapsSent) {
             if (!VddHandleResize(proc, proc->hClientConn, packet)) {
@@ -920,6 +921,8 @@ static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
                 if (FAILED(hr)) {
                     VddLog("GPU: shared texture creation failed 0x%08X", hr);
                     proc->gpuTextureSupported = FALSE;
+                    proc->bGpuPresented = FALSE;
+                    proc->bGpuPoolFailed = TRUE;
                     return FALSE;
                 }
             }
@@ -1122,7 +1125,8 @@ static void VddSendCursorUpdate(VDD_SWAP_PROC* proc)
 static BOOL VddSendStagedFrame(VDD_SWAP_PROC* proc, RECT* dirtyRects, UINT32 rectCount)
 {
     AsbConn* s = proc->hClientConn;
-    if (!s || !proc->pStagingTex || proc->format != DXGI_FORMAT_B8G8R8A8_UNORM) return FALSE;
+    const BOOL scrgb = proc->format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!s || !proc->pStagingTex || (!scrgb && proc->format != DXGI_FORMAT_B8G8R8A8_UNORM)) return FALSE;
 
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     ULONGLONG deadline = GetTickCount64() + 100;
@@ -1134,6 +1138,20 @@ static BOOL VddSendStagedFrame(VDD_SWAP_PROC* proc, RECT* dirtyRects, UINT32 rec
     } while (GetTickCount64() < deadline && WaitForSingleObject(proc->hTerminateEvent, 1) == WAIT_TIMEOUT);
     if (FAILED(hr)) return FALSE;
 
+    // The staged frame protocol is always BGRA8, even after HDR direct
+    // texture allocation fails. Convert before writing a frame header.
+    unsigned char* converted = nullptr;
+    if (scrgb) {
+        AsbScreenshotReply frame = {};
+        frame.width = proc->width;
+        frame.height = proc->height;
+        if (asb_capture_pack_scrgb(mapped.pData, mapped.RowPitch, &frame, &converted)) {
+            proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
+            return FALSE;
+        }
+        mapped.pData = converted;
+        mapped.RowPitch = frame.stride;
+    }
     RECT full = { 0, 0, (LONG)proc->width, (LONG)proc->height };
     UINT32 dataSize = 0;
     UINT32 count = 0;
@@ -1177,6 +1195,7 @@ static BOOL VddSendStagedFrame(VDD_SWAP_PROC* proc, RECT* dirtyRects, UINT32 rec
             }
         }
     }
+    free(converted);
     proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
     if (!send_ok) {
         VddLog("Frame: send failed, disconnecting (seq=%llu)", proc->frameSeq);
@@ -1448,7 +1467,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         VddReleaseGpuTexture(proc, FALSE);
                         bSentFullFrame = FALSE;
                     }
-                    if (pTexture && (scrgb || (proc->bGpuPresented && proc->hClientConn && proc->bGpuSourceCompatible))) {
+                    if (pTexture && !proc->bGpuPoolFailed && (scrgb || (proc->bGpuPresented && proc->hClientConn && proc->bGpuSourceCompatible))) {
                         proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
                         proc->pDeviceContext->Flush();
                         asb_vdd_screenshot_frame(&proc->screenshot, pTexture,

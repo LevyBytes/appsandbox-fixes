@@ -307,6 +307,7 @@ try {
         if (FAILED(status)) return status;
     }
     query.segments.push_back(segment);
+    if (begin && count > 1) commands.ensureSpace(count * sizeof(QueryCommand));
     for (UINT i = 0; begin && i < count; ++i) {
         auto &packet = commands.reserveCommand<QueryCommand>(CommandOpcode::BeginQuery);
         packet.heap = segment->heap;
@@ -318,12 +319,14 @@ try {
 
 HRESULT Device::endQuerySegment(NativeQuery &query)
 try {
+    if (FAILED(query.segmentStatus)) return query.segmentStatus;
     if (query.segments.empty()) return E_INVALIDARG;
     const auto &segment = query.segments.back();
     auto status = keep(segment->result);
     if (FAILED(status)) return status;
-    pendingQueries_.push_back(segment);
     const auto count = queryCount(query.type);
+    commands.ensureSpace(count * sizeof(QueryCommand) + sizeof(ResolveQueryCommand));
+    pendingQueries_.push_back(segment);
     for (UINT i = 0; i < count; ++i) {
         auto &end = commands.reserveCommand<QueryCommand>(CommandOpcode::EndQuery);
         end.heap = segment->heap;
@@ -351,6 +354,7 @@ try {
     }
     if (!query->fields || query->type == D3D10DDI_QUERY_TIMESTAMP) return E_INVALIDARG;
     query->issued = false;
+    query->segmentStatus = S_OK;
     auto status = beginQuerySegment(*query, true);
     if (FAILED(status)) return status;
     activeQueries_.push_back(query);
@@ -361,17 +365,18 @@ try {
 HRESULT Device::endQuery(const Query &query)
 try {
     if (!query) return E_INVALIDARG;
+    if (FAILED(query->segmentStatus)) return query->segmentStatus;
     if (query->type == D3D10DDI_QUERY_TIMESTAMPDISJOINT) {
         if (!query->active) return E_INVALIDARG;
         UINT64 frequency = 0, ticks = 0;
         const auto status = transport.sampleClock(frequency, ticks);
         if (FAILED(status)) return status;
         query->clockDisjoint = frequency != query->clockFrequency || ticks < query->clockBegin;
-        query->active = false;
     }
     if (query->type == D3D10DDI_QUERY_EVENT || query->type == D3D10DDI_QUERY_TIMESTAMPDISJOINT) {
         const auto status = flush();
         if (FAILED(status)) return status;
+        query->active = false;
         query->eventCompletion = submitted_;
     } else {
         if (query->type == D3D10DDI_QUERY_TIMESTAMP) {
@@ -406,7 +411,10 @@ HRESULT Device::queryData(const Query &query, void *data, UINT bytes, UINT flags
         (bytes && (!data || bytes != query->bytes))) return E_INVALIDARG;
     if (!query->issued || query->active) return DXGI_DDI_ERR_WASSTILLDRAWING;
     bool pending = false;
-    for (const auto &segment : query->segments) pending |= !segment->completion;
+    for (const auto &segment : query->segments) {
+        if (FAILED(segment->failure)) return segment->failure;
+        pending |= !segment->completion;
+    }
     if (pending) {
         if (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) return DXGI_DDI_ERR_WASSTILLDRAWING;
         const auto status = flush();
@@ -473,18 +481,28 @@ HRESULT Device::bindPredicate(const Query &query, BOOL value)
         return changed ? recordPredicate() : S_OK;
     }
     if (!query->predicate || query->active || !query->issued || query->segments.empty()) return E_INVALIDARG;
+    for (const auto &segment : query->segments)
+        if (FAILED(segment->failure)) return segment->failure;
     Resource result;
     if (query->segments.size() == 1 && !streamPredicate(query->type)) {
         result = query->segments.front()->result;
     } else {
-        auto status = wait(false);
+        auto status = makeQueryBuffer(*this, sizeof(UINT64), result);
+        if (SUCCEEDED(status)) status = keep(result);
         if (FAILED(status)) return status;
-        BOOL condition = FALSE;
-        status = queryData(query, &condition, sizeof(condition), D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
-        if (SUCCEEDED(status)) status = makeQueryBuffer(*this, sizeof(UINT64), result);
-        if (FAILED(status)) return status;
-        const UINT64 predicate = condition ? 1 : 0;
-        std::memcpy(result->mapped.allocation.cpu, &predicate, sizeof(predicate));
+        try {
+            bool first = true;
+            for (const auto &segment : query->segments) {
+                status = keep(segment->result);
+                if (FAILED(status)) return status;
+                auto &op = commands.reserveCommand<ReducePredicateCommand>(CommandOpcode::ReducePredicate);
+                op.source = segment->result->identity;
+                op.destination = result->identity;
+                op.streams = streamPredicate(query->type) ? queryCount(query->type) : 0;
+                op.reset = first;
+                first = false;
+            }
+        } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
     }
     predicate_ = std::move(result);
     predicateValue_ = value;

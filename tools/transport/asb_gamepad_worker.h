@@ -15,12 +15,29 @@ typedef struct {
 
 static int gamepad_worker(void *context);
 
+static int gamepad_failed(GamepadWorker *w)
+{
+    if (!w->running) return 0;
+    mtx_lock(&w->lock);
+    int failed = w->failed;
+    mtx_unlock(&w->lock);
+    return failed;
+}
+
+static void fail_gamepads(GamepadWorker *w)
+{
+    mtx_lock(&w->lock);
+    w->failed = 1;
+    cnd_signal(&w->ready);
+    mtx_unlock(&w->lock);
+}
+
 static int input_reply(GamepadWorker *w, const InputPacket *packet)
 {
     if (!w->running) return asb_send(w->client, packet, sizeof(*packet)) == (int)sizeof(*packet);
     mtx_lock(&w->writer);
-    if (!w->failed && asb_send(w->client, packet, sizeof(*packet)) != (int)sizeof(*packet)) w->failed = 1;
-    int ok = !w->failed;
+    int ok = !gamepad_failed(w) && asb_send(w->client, packet, sizeof(*packet)) == (int)sizeof(*packet);
+    if (!ok) fail_gamepads(w);
     mtx_unlock(&w->writer);
     return ok;
 }
@@ -49,6 +66,7 @@ static void stop_gamepads(GamepadWorker *w)
     cnd_signal(&w->ready);
     mtx_unlock(&w->lock);
     thrd_join(w->thread, NULL);
+    w->running = 0;
     cnd_destroy(&w->ready);
     mtx_destroy(&w->writer);
     mtx_destroy(&w->lock);
@@ -65,6 +83,10 @@ static int queue_gamepad(GamepadWorker *w, const InputPacket *packet)
         }
     }
     mtx_lock(&w->lock);
+    if (w->failed || w->stop || w->tail - w->head >= PAD_QUEUE_CAPACITY) {
+        mtx_unlock(&w->lock);
+        return 0;
+    }
     if (w->tail - w->head >= PAD_QUEUE_CAPACITY / 2) {
         uint32_t slot;
         InputPadState state;
@@ -92,7 +114,7 @@ static int queue_gamepad(GamepadWorker *w, const InputPacket *packet)
 static int next_gamepad(GamepadWorker *w, InputPacket *packet, int active)
 {
     mtx_lock(&w->lock);
-    while (!w->stop && w->head == w->tail) {
+    while (!w->stop && !w->failed && w->head == w->tail) {
         if (!active) cnd_wait(&w->ready, &w->lock);
         else {
             struct timespec until;
@@ -105,7 +127,7 @@ static int next_gamepad(GamepadWorker *w, InputPacket *packet, int active)
             if (cnd_timedwait(&w->ready, &w->lock, &until) == thrd_timedout) break;
         }
     }
-    int result = w->stop ? -1 : w->head != w->tail;
+    int result = (w->stop || w->failed) ? -1 : w->head != w->tail;
     if (result > 0) *packet = w->queue[w->head++ % PAD_QUEUE_CAPACITY];
     mtx_unlock(&w->lock);
     return result;

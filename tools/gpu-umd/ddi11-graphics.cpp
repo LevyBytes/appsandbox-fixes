@@ -755,13 +755,15 @@ void APIENTRY createInputLayout(D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEELEM
         FormatInfo format{};
         const auto status = device.transport.queryFormatInfo(UINT(element.Format), format);
         if (FAILED(status)) return device.error(status);
-        const auto offset = element.AlignedByteOffset == UINT_MAX ? slotEnd[slot] : element.AlignedByteOffset;
+        const UINT mask = format.vertexFormatBytes ? std::min<UINT>(4, format.vertexFormatBytes) - 1 : 0;
+        const auto offset = element.AlignedByteOffset == UINT_MAX ?
+            (UINT64(slotEnd[slot]) + mask) & ~UINT64(mask) : element.AlignedByteOffset;
         if (!format.vertexFormatBytes || offset > UINT_MAX - format.vertexFormatBytes) {
             unknown[slot] = true;
             continue;
         }
-        const auto end = offset + format.vertexFormatBytes;
-        slotEnd[slot] = std::max(slotEnd[slot], end);
+        const UINT end = UINT(offset) + format.vertexFormatBytes;
+        slotEnd[slot] = end;
         auto &minimum = value.minimumElementBytes[slot];
         minimum = seen[slot] ? std::min(minimum, end) : end;
         seen[slot] = true;
@@ -1492,13 +1494,23 @@ HRESULT GraphicsState::descriptors(bool compute)
 
 HRESULT GraphicsState::resolvePipelines()
 {
+    HRESULT first = S_OK;
     for (auto [build, command] : pendingPipelines_) {
         const auto status = build->resolve();
-        if (FAILED(status)) return status;
-        command->object = build->identity();
+        if (FAILED(status) || !build->identity()) {
+            if (SUCCEEDED(first)) first = FAILED(status) ? status : E_FAIL;
+        } else command->object = build->identity();
+    }
+    // Several commands may point to the same build. Erase only after draining.
+    if (FAILED(first)) {
+        for (auto it = graphicsPipelines_.begin(); it != graphicsPipelines_.end();) {
+            if (!it->second.identity() && std::any_of(pendingPipelines_.begin(), pendingPipelines_.end(),
+                [&](const auto &p) { return p.first == &it->second; })) it = graphicsPipelines_.erase(it);
+            else ++it;
+        }
     }
     pendingPipelines_.clear();
-    return S_OK;
+    return first;
 }
 
 HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, ObjectId &result,

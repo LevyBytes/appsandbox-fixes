@@ -27,7 +27,8 @@ enum SlotState : unsigned { Free, Writing, Ready, Owned, Failed };
 struct Frame {
     std::atomic<unsigned> state{Writing};
     std::uint64_t sequence;
-    explicit Frame(std::uint64_t seq):sequence(seq){}
+    const void *submission;
+    Frame(std::uint64_t seq,const void *owner):sequence(seq),submission(owner){}
 };
 struct Slot {
     id<MTLTexture> texture=nil;
@@ -291,9 +292,14 @@ bool ViewerBridge::capture(std::uint32_t pid,std::uint64_t processKey,id<MTLComm
             if(slot.texture!=source){
                 [slot.texture release];slot.texture=[source retain];slot.offset=offset;
             }
-            if(!slot.frames.empty())[submission encodeWaitForEvent:slot.released value:slot.frames.back()->sequence];
+            if(!slot.frames.empty()){
+                const auto &last=slot.frames.back();
+                if(last->state.load(std::memory_order_acquire)==Writing &&
+                   last->submission==(__bridge const void *)submission)return false;
+                [submission encodeWaitForEvent:slot.released value:last->sequence];
+            }
         }
-        auto token=std::make_shared<Capture>(std::make_shared<Frame>(++s.sequence));
+        auto token=std::make_shared<Capture>(std::make_shared<Frame>(++s.sequence,(__bridge const void *)submission));
         slot.frames.push_back(token->frame);
         if(!textureCopy){
             auto encoder=[submission blitCommandEncoder];if(!encoder)return false;

@@ -203,7 +203,8 @@ ASB_API DWORD asb_ssh_read(AsbVmId vm,UINT64 id,DWORD timeout,AsbSshOutput *out)
         BOOL drained=!out->running;
         if (!error) error=read_pipe(s->stdout_pipe,&out->stdout_bytes,&out->stdout_size,&drained);
         if (!error) error=read_pipe(s->stderr_pipe,&out->stderr_bytes,&out->stderr_size,&drained);
-        if (!error && drained && finish_session(vm,id,out->exit_code,out->stdin_error)) {
+        if (!error && drained && !out->stdout_size && !out->stderr_size &&
+            finish_session(vm,id,out->exit_code,out->stdin_error)) {
             s->close_stdin=TRUE;SetEvent(s->stop);release(s);
         }
         ReleaseSRWLockExclusive(&s->lock);

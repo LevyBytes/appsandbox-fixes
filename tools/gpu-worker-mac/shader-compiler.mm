@@ -1211,12 +1211,14 @@ id<MTLLibrary> stageInLibrary(id<MTLDevice> device, const IRCompiler *compiler,
             valid = false;
             break;
         }
-        const auto offset = element.offset == UINT32_MAX ? slotEnd[element.slot] : element.offset;
+        const auto mask = std::min<std::uint32_t>(4, format.ordinaryCastClass) - 1;
+        if (element.offset == UINT32_MAX && slotEnd[element.slot] > UINT32_MAX - mask) { valid = false; break; }
+        const auto offset = element.offset == UINT32_MAX ? (slotEnd[element.slot] + mask) & ~mask : element.offset;
         if (offset > UINT32_MAX - format.ordinaryCastClass) {
             valid = false;
             break;
         }
-        slotEnd[element.slot] = std::max(slotEnd[element.slot], offset + format.ordinaryCastClass);
+        slotEnd[element.slot] = offset + format.ordinaryCastClass;
         const VertexSignatureEntry *field=nullptr;
         std::size_t reflectedIndex=0;
         for(const auto &candidate:signature){

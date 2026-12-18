@@ -51,10 +51,9 @@ inline VideoCodecDescription codecDescription(const DecodeProfile &profile, DXGI
 }
 
 inline bool supports(GpuPvTransport &transport, const DecodeProfile &profile, UINT width, UINT height,
-    DXGI_RATIONAL rate, UINT bitRate, std::uint64_t required = 0, DXGI_FORMAT output = DXGI_FORMAT_UNKNOWN,
+    DXGI_RATIONAL rate, UINT bitRate, std::uint64_t required, DXGI_FORMAT format,
     std::uint64_t *available = nullptr)
 {
-    const auto format = output == DXGI_FORMAT_UNKNOWN ? profile.format : output;
     if (!profileFormat(profile, format)) return false;
     bool supported = false;
     const auto features = required | VideoCodecNativeDecodeStatistics |
@@ -64,6 +63,12 @@ inline bool supports(GpuPvTransport &transport, const DecodeProfile &profile, UI
          profile.mode == VideoPacketMode::DxvaAv1 ? VideoCodecNativeAv1 : 0);
     return SUCCEEDED(transport.queryVideoCodec(codecDescription(profile, format, width, height, rate, bitRate), supported, features, available)) &&
         supported;
+}
+
+inline bool supports(GpuPvTransport &transport, const DecodeProfile &profile, UINT width, UINT height,
+                     DXGI_RATIONAL rate, UINT bitRate, std::uint64_t required = 0)
+{
+    return supports(transport, profile, width, height, rate, bitRate, required, profile.format);
 }
 
 }

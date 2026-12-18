@@ -60,7 +60,12 @@ static uint32_t transfer(AsbInputRouter *r,uint32_t owner)
     r->transition=owner+1;
     if (!++r->sequence) ++r->sequence;
     r->transition_id=(r->sequence&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER|INPUT_MOUSE_QUERY_HANDOFF;
-    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,r->mouse_offer,r->transition_id,0)) {
+    /* The guest processes pad removals on a separate FIFO. Fence it even
+       when a prior detach already cleared the host's attachment bits. */
+    r->handoff_pending=r->gamepads.version?3u:1u;
+    if (!release(r) ||
+        (r->gamepads.version && !emit(r,INPUT_PAD_QUERY,INPUT_PAD_VERSION,r->transition_id,0)) ||
+        !emit(r,INPUT_MOUSE_QUERY,r->mouse_offer,r->transition_id,0)) {
         asb_input_router_disconnect(r);
         return 29;
     }
@@ -221,9 +226,13 @@ int asb_input_router_reply(AsbInputRouter *r,const InputPacket *p)
         pads->motors[p->param1][1]=p->param3;
         ++pads->motor_sequence[p->param1];
     } else if ((p->type==INPUT_MOUSE_REPLY || p->type==INPUT_PAD_REPLY) && (p->param2&0x80000000u)) {
-        if (p->type==INPUT_MOUSE_REPLY && r->transition && p->param2==r->transition_id) {
-            r->owner=r->transition-1;
-            r->transition=0;
+        if (r->transition && p->param2==r->transition_id) {
+            if (p->type==INPUT_MOUSE_REPLY) r->handoff_pending&=~1u;
+            else if (p->param1==INPUT_PAD_VERSION && !p->param3) r->handoff_pending&=~2u;
+            if (!r->handoff_pending) {
+                r->owner=r->transition-1;
+                r->transition=0;
+            }
         }
         for (unsigned i=0;i<=INPUT_PAD_SLOTS;++i)
             if (r->barriers[i]==p->param2 && (i==0)==(p->type==INPUT_MOUSE_REPLY)) r->barriers[i]=0;

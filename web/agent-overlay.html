@@ -46,7 +46,7 @@ button { box-sizing:border-box; height:26px; padding:4px 12px; border:1px solid 
 #fullscreen-controls svg { position:absolute; inset:0; margin:auto; width:16px; height:16px; display:block; }
 #fullscreen-controls .hovered { background:#444e; border-color:#ffffff70; }
 #viewer-menu { display:none; position:absolute; left:calc(50% - 40px); top:52px; width:350px;
-  max-width:calc(50% - 30px); padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
+  max-width:calc(50% - 30px); max-height:calc(100vh - 52px); overflow-y:auto; padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
   border-radius:6px; background:#252525f5; box-shadow:0 3px 12px #0006; color:var(--text); }
 #viewer-menu button { display:block; width:100%; min-height:29px; padding:4px 8px 4px 25px;
   position:relative; text-align:left; border:0; background:transparent; }
@@ -142,7 +142,7 @@ function activate(button) {
     if(!fullscreen || !exitVisible) return;
     const opening=viewerMenu.style.display!=='block';
     viewerMenu.style.display=opening?'block':'none';
-    if(opening) window.chrome.webview.postMessage('viewer_options');
+    if(opening) { viewerMenu.scrollTop=0; window.chrome.webview.postMessage('viewer_options'); }
     clearInput(); layout(); return;
   }
   if(viewerItems.includes(button)) {
@@ -172,6 +172,11 @@ function receiveInput(s) {
   const onControls=exitVisible && contains(controls,s.x,s.y);
   const onOptions=viewerMenu.style.display==='block' && contains(viewerMenu,s.x,s.y);
   if(!onControls && !onOptions && (menu.style.display!=='block' || !contains(menu,s.x,s.y))) { clearInput(); return; }
+  if(onOptions && (s.kind==='wheel' || s.kind==='hwheel')) {
+    viewerMenu.scrollTop+=s.kind==='wheel'?-s.delta:s.delta;
+    clearInput();
+    return;
+  }
   const target=onControls?(contains(exit,s.x,s.y)?exit:contains(options,s.x,s.y)?options:null):
     onOptions?viewerItems.find(item=>!item.disabled && contains(item,s.x,s.y)):
     contains(take,s.x,s.y)?take:contains(stop,s.x,s.y)?stop:null;

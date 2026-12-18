@@ -702,7 +702,8 @@ NativeTextureStorage newLinearTexture(id<MTLBuffer> buffer,NSUInteger offset,con
     for(unsigned plane=0;plane<planarVideoPlanes(source.format);++plane){
         TextureDescription physical=source;
         if(planarVideoPlanes(source.format)>1&&!planarTextureDescription(source,plane,physical)){storage.release();return {};}
-        const auto &row=formatRecord(static_cast<DXGI_FORMAT>(physical.format));
+        const auto packed=packedVideoStorageFormat(physical.format);
+        const auto &row=formatRecord(static_cast<DXGI_FORMAT>(packed?packed:physical.format));
         if(row.isBlockCompressed()||!row.primaryPixelFormat||row.primaryPixelFormat==row.depthStencilPixelFormat){
             storage.release();return {};
         }

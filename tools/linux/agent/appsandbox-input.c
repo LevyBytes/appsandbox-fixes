@@ -407,11 +407,12 @@ static void do_physical_key(int ui_fd, uint32_t vk, uint32_t scan,
     }
 }
 
-static int recv_exact(AsbConn *client, void *buf, int len)
+static int recv_exact(AsbConn *client, void *buf, int len, GamepadWorker *worker)
 {
     uint8_t *p = buf;
     while (len > 0 && !g_stop) {
-        int ready = asb_poll(client, 1000);
+        if (gamepad_failed(worker)) return -1;
+        int ready = asb_poll(client, 100);
         if (ready < 0) return -1;
         if (!ready) continue;
         int n = asb_recv(client, p, len);
@@ -655,6 +656,7 @@ static int gamepad_worker(void *context)
         }
     }
 done:
+    fail_gamepads(worker);
     for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) uinput_close(pads[i].fd);
     return 0;
 }
@@ -677,7 +679,7 @@ static void serve(AsbConn *client, int ui_fd)
     uint8_t held[KEY_CNT] = {0};
     while (!g_stop) {
         InputPacket pkt;
-        if (recv_exact(client, &pkt, sizeof(pkt)) < 0) break;
+        if (recv_exact(client, &pkt, sizeof(pkt), &worker) < 0) break;
         if (pkt.magic != INPUT_MAGIC) {
             in_log("bad magic 0x%08x — desync, closing", pkt.magic);
             break;

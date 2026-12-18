@@ -1581,7 +1581,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             if (!owner->_stop) [owner scheduleRender];
         });
     }];
-    if (newGpuFrame) {
+    if (newGpuFrame || (gpuFrame && _confirmGpuPresentation)) {
         uint64_t session = _gpuDisplaySession;
         uint32_t sourcePid = gpuFrame.packet.sourcePid;
         uint32_t frameWidth = (uint32_t)texture.width, frameHeight = (uint32_t)texture.height;
@@ -1599,6 +1599,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                         owner->_gpuPresentationPending = YES;
                     pthread_mutex_unlock(&owner->_inputLock);
                 }
+                if (!newGpuFrame) return;
                 AsbViewerMetrics *state = &owner->_viewerMetrics;
                 if (state->enabled) {
                     direct_timing(state, DirectReceiveToPresentedCallback, direct_milliseconds(receivedTicks, callbackTicks));

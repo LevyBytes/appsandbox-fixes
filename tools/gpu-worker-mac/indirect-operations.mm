@@ -125,6 +125,7 @@ IndirectOperations::~IndirectOperations()
     [stripSummary_ release];[stripPrefix_ release];[stripPropagate_ release];[stripEmit_ release];[segmentedSummary_ release];
     [pipeline_ release];
     [predicatePipeline_ release];
+    [reductionPipeline_ release];
     for(auto pipeline:copyPipelines_)[pipeline release];
     [icbPipeline_ release];
     [library_ release];[atomicCopyLibrary_ release];
@@ -196,6 +197,24 @@ id<MTLBuffer> IndirectOperations::prepareStreamDraw(id<MTLCommandBuffer> submiss
     }
     encoder.dispatch(MTLSizeMake(1,1,1),MTLSizeMake(1,1,1));
     return arguments;
+}
+
+bool IndirectOperations::reducePredicate(id<MTLCommandBuffer> submission, const BufferResource &source,
+    const BufferResource &destination, std::uint32_t streams, bool reset, id<MTLFence> fence, bool wait)
+{
+    if (!ensurePipeline("reduce_predicate", reductionPipeline_)) return false;
+    auto encoder = [submission computeCommandEncoder];
+    if (!encoder) return false;
+    if (wait) [encoder waitForFence:fence];
+    const std::uint32_t args[] = {streams, reset};
+    [encoder setComputePipelineState:reductionPipeline_];
+    [encoder setBuffer:source.native offset:source.baseOffset atIndex:0];
+    [encoder setBuffer:destination.native offset:destination.baseOffset atIndex:1];
+    [encoder setBytes:args length:sizeof(args) atIndex:2];
+    [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [encoder updateFence:fence];
+    [encoder endEncoding];
+    return true;
 }
 
 id<MTLBuffer> IndirectOperations::capturePredicate(id<MTLCommandBuffer> submission,

@@ -29,14 +29,16 @@ public:
     bool hasCommands() const noexcept { return !commands.chunks().empty() && commands.chunks().back().used; }
     HRESULT flush();
     HRESULT wait(bool noWait, const ResourceStorage *resource = nullptr);
-    template<class F> HRESULT submitMappings(ResourceStorage &, const std::shared_ptr<TilePool> &, F submit);
+    template<class F> HRESULT submitMappings(ResourceStorage &, const std::shared_ptr<TilePool> &, bool updatePool, F submit);
     HRESULT completedValue(UINT64 &value);
     UINT64 lastSubmitted() const noexcept { return submitted_; }
     void error(HRESULT status, const char *where = __builtin_FUNCTION(), UINT line = __builtin_LINE()) const;
     HRESULT keep(const std::shared_ptr<ResourceStorage> &);
     HRESULT reserveUpload(UINT64 bytes, UINT alignment, std::shared_ptr<ResourceStorage> &, UINT &start);
     HRESULT reserveConstantBuffer(ResourceStorage &, UINT64 completed);
-    HRESULT uploadBuffer(const std::shared_ptr<ResourceStorage> &, UINT offset, const void *, UINT bytes);
+    HRESULT uploadBuffer(const std::shared_ptr<ResourceStorage> &, UINT offset, const void *, UINT bytes, bool initial = false);
+    bool predicated() const { return bool(predicate_); }
+    void appendInitialCopy(CommandStream &);
     HRESULT beginQuery(const std::shared_ptr<NativeQuery> &);
     HRESULT endQuery(const std::shared_ptr<NativeQuery> &);
     HRESULT queryData(const std::shared_ptr<NativeQuery> &, void *, UINT, UINT);
@@ -160,6 +162,7 @@ struct NativeQuerySegment {
     ObjectId heap = 0;
     Resource result;
     UINT64 completion = 0;
+    HRESULT failure = S_OK;
 };
 
 struct NativeQuery {
@@ -168,6 +171,7 @@ struct NativeQuery {
     D3D10DDI_QUERY type{};
     UINT heapType = 0, queryType = 0, fields = 0, bytes = 0;
     bool active = false, issued = false, predicate = false;
+    HRESULT segmentStatus = S_OK;
     UINT64 eventCompletion = 0;
     UINT64 clockFrequency = 0, clockBegin = 0;
     bool clockDisjoint = false;
@@ -179,6 +183,6 @@ void fillResourceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &);
 void fillQueryFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &);
 void fillPresentationFunctions(DXGI1_6_1_DDI_BASE_FUNCTIONS &);
 HRESULT recordCopy(Device &, const Resource &destination, UINT dstSubresource, UINT x, UINT y, UINT z,
-    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *, bool upload = false);
+    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *, bool upload = false, bool initial = false);
 
 }

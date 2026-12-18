@@ -552,10 +552,14 @@ static void release_mouse_buttons(DisplayMap *map, UINT mask)
 
 /* ---- Receive exactly len bytes (transport may deliver partial reads) ---- */
 
-static int recv_full(AsbConn *c, void *buf, int len)
+static int recv_full(AsbConn *c, void *buf, int len, GamepadWorker *worker)
 {
     int got = 0;
     while (got < len) {
+        if (gamepad_failed(worker)) return -1;
+        int ready = asb_poll(c, 100);
+        if (ready < 0) return -1;
+        if (!ready) continue;
         int n = asb_recv(c, (char *)buf + got, len - got);
         if (n <= 0)
             return n;   /* 0 = peer closed, <0 = error */
@@ -636,6 +640,7 @@ static BOOL update_pad(Pads *pads,GamepadWorker *w,const InputPacket *pkt)
         error=GetLastError();
     if (error) {
         input_log("Gamepad update failed: %lu",error);
+        if (!update.connected) return FALSE; /* reset before acknowledging a handoff */
         InputPacket reply=input_pad_status(pads->active,error,update.slot);
         return input_reply(w,&reply);
     }
@@ -669,6 +674,7 @@ static int gamepad_worker(void *context)
             }
         }
     }
+    fail_gamepads(w);
     if (pads.handle!=INVALID_HANDLE_VALUE) CloseHandle(pads.handle);
     return 0;
 }
@@ -700,7 +706,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
     input_log("Sent ready signal to host. Entering recv loop.");
 
     for (;;) {
-        int n = recv_full(c, &pkt, (int)sizeof(pkt));
+        int n = recv_full(c, &pkt, (int)sizeof(pkt), &worker);
         if (n <= 0) {
             input_log("%s after %u packets.",
                        n == 0 ? "Host disconnected" : "recv error", pkt_count);

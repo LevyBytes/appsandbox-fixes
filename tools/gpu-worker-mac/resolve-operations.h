@@ -27,7 +27,7 @@ public:
     bool blitColor(id<MTLCommandBuffer>,id<MTLTexture> source,NSUInteger sourceLevel,NSUInteger sourceSlice,
         id<MTLTexture> destination,NSUInteger destinationLevel,NSUInteger destinationSlice,
         const D3D12_BOX &sourceBox,const D3D12_BOX &destinationBox,bool opaque,
-        id<MTLFence>,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &);
+        id<MTLFence>,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &,bool preserveEncoded);
     bool encode(id<MTLCommandBuffer>, id<MTLTexture> source, NSUInteger sourceLevel, NSUInteger sourceSlice,
         id<MTLTexture> destination, NSUInteger destinationLevel, NSUInteger destinationSlice,
         MTLPixelFormat typedFormat, std::uint32_t sourcePlane, std::uint32_t destinationPlane, std::uint32_t mode,

@@ -753,7 +753,10 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     result->vertexDescriptor=descriptor;
     result->modernVertex=vs;result->modernFragment=ps;
     }
-    if (!result->compilation && !result->state)
+    // This runs in the deferred PSO build. Do not publish an identity
+    // until Metal's completion handler has supplied a usable state.
+    if (result->compilation) dispatch_group_wait(result->compilation, DISPATCH_TIME_FOREVER);
+    if (!result->state)
         return nullptr;
     if (!device.newDepthStencilStates(depthDescription(d.depth),result->depthStencilStates))
         return nullptr;
@@ -1123,9 +1126,9 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
     }
     if(d.hull&&pipeline->mode==GraphicsMode::Tessellation){
         const auto *owner=&device;
-        logical->patchVariantFactory=[owner,d,stages,root](std::uint64_t id,const std::shared_ptr<const ShaderSource> &hull){
+        logical->patchVariantFactory=[owner,d,stages,root,captureStreamOutput,captureSources](std::uint64_t id,const std::shared_ptr<const ShaderSource> &hull){
             auto projected=d;auto sources=stages;projected.hull=id;sources.hull=hull;std::uint32_t error=0;
-            return createGraphicsPipeline(*owner,projected,sources,root,error);
+            return createGraphicsPipeline(*owner,projected,sources,root,error,captureStreamOutput,captureSources);
         };
     }
     const bool strip=pipeline->mode==GraphicsMode::Vertex&&(d.topology==2||d.topology==3);

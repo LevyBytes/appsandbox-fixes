@@ -8,7 +8,7 @@ namespace asb::ddi {
 template<class Entry> bool projectStreamOutput(StreamOutputWire &so,UINT count,const Entry *entries,
     UINT strideCount,const UINT *strides,UINT rasterizedStream)
 {
-    if(!count||count>StreamOutputWire::maxEntries||!entries||strideCount>4||(strideCount&&!strides)||
+    if(count>StreamOutputWire::maxEntries||(count&&!entries)||strideCount>4||(strideCount&&!strides)||
         (rasterizedStream>3&&rasterizedStream!=UINT32_MAX))return false;
     StreamOutputWire wire{};
     wire.count=count;wire.strideCount=strideCount;wire.rasterizedStream=rasterizedStream;

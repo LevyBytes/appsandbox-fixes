@@ -1993,9 +1993,13 @@ static int display_hdr_state(int requested)
         WaitForSingleObject(g_display_process, 0) == WAIT_TIMEOUT) {
         if (WaitForSingleObject(g_display_events[ASB_DISPLAY_HDR_ON], 0) == WAIT_OBJECT_0) state = 1;
         else if (WaitForSingleObject(g_display_events[ASB_DISPLAY_HDR_OFF], 0) == WAIT_OBJECT_0) state = 0;
-        if (requested >= 0 && state >= 0 && requested != state &&
-            !SetEvent(g_display_events[requested ? ASB_DISPLAY_HDR_ENABLE : ASB_DISPLAY_HDR_DISABLE]))
-            state = -1;
+        if (requested >= 0 && state >= 0) {
+            /* The helper may still be applying the previous request. Cancel
+               its unconsumed signal and queue the latest choice either way. */
+            if (!ResetEvent(g_display_events[requested ? ASB_DISPLAY_HDR_DISABLE : ASB_DISPLAY_HDR_ENABLE]) ||
+                !SetEvent(g_display_events[requested ? ASB_DISPLAY_HDR_ENABLE : ASB_DISPLAY_HDR_DISABLE]))
+                state = -1;
+        }
     }
     ReleaseSRWLockShared(&g_display_lock);
     return state;

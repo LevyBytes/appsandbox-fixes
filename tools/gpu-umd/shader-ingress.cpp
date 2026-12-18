@@ -44,13 +44,13 @@ struct ShaderCompilerPool {
     ShaderCompilerPool()
     {
         pool = CreateThreadpool(nullptr);
-        if (!pool) return;
+        if (!pool) throw std::bad_alloc();
         TP_POOL_STACK_INFORMATION stack{};
         stack.StackReserve = 1024 * 1024;
         stack.StackCommit = 64 * 1024;
         if (!SetThreadpoolStackInformation(pool, &stack)) {
             CloseThreadpool(pool);
-            pool = nullptr;
+            throw std::bad_alloc();
         }
     }
     ~ShaderCompilerPool() { if (pool) CloseThreadpool(pool); }
@@ -91,7 +91,6 @@ bool prepareMipMetadata(std::string_view source, const std::vector<MipDescriptor
         return work.result;
     }
     static ShaderCompilerPool compiler;
-    if (!compiler.pool) throw std::bad_alloc();
     TP_CALLBACK_ENVIRON environment{};
     InitializeThreadpoolEnvironment(&environment);
     SetThreadpoolCallbackPool(&environment, compiler.pool);
@@ -1440,7 +1439,7 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
             append(range.stride);append(std::uint8_t(range.sampler));append(std::uint8_t(range.border));
             append(std::uint8_t(range.uav));append(std::uint8_t(range.multisample));append(std::uint8_t(range.packedBorder));append(std::uint8_t(range.pointReduction));append(range.unclampedViewSpace);
             append(std::uint8_t(range.structuredTriple));append(std::uint8_t(range.sparse));append(std::uint8_t(range.root));append(std::uint8_t(range.local));
-            if(range.border)append(std::uint8_t(range.nativeSampling?26:25));
+            if(range.sampler)append(std::uint8_t(range.nativeSampling));
         }
     }
     append(std::uint8_t(feedback!=nullptr));
@@ -1699,9 +1698,13 @@ bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTrans
             FormatInfo info{};
             if(FAILED(transport.queryFormatInfo(element.format,info))||!info.vertexFormatBytes)return false;
             auto &end=slotEnd[element.slot];
-            if(element.offset==UINT_MAX)element.offset=end;
+            if(element.offset==UINT_MAX){
+                const UINT mask=std::min<UINT>(4,info.vertexFormatBytes)-1;
+                if(end>UINT_MAX-mask)return false;
+                element.offset=(end+mask)&~mask;
+            }
             if(element.offset>UINT_MAX-info.vertexFormatBytes)return false;
-            end=std::max(end,element.offset+info.vertexFormatBytes);
+            end=element.offset+info.vertexFormatBytes;
         }
         if(element.offset%4||element.offset>(UINT_MAX>>10))continue;
         UINT lanes=0;

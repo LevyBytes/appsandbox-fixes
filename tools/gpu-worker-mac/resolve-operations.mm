@@ -382,7 +382,7 @@ bool ResolvePipelines::supportsColorBlit(id<MTLTexture> source,id<MTLTexture> de
 bool ResolvePipelines::blitColor(id<MTLCommandBuffer> submission,id<MTLTexture> source,NSUInteger sourceLevel,
     NSUInteger sourceSlice,id<MTLTexture> destination,NSUInteger destinationLevel,NSUInteger destinationSlice,
     const D3D12_BOX &sourceBox,const D3D12_BOX &destinationBox,bool opaque,
-    id<MTLFence> fence,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &storage)
+    id<MTLFence> fence,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &storage,bool preserveEncoded)
 {
     if(!supportsColorBlit(source,destination)||sourceLevel>=source.mipmapLevelCount||sourceSlice>=source.arrayLength||
         destinationLevel>=destination.mipmapLevelCount||destinationSlice>=destination.arrayLength)return false;
@@ -392,8 +392,17 @@ bool ResolvePipelines::blitColor(id<MTLCommandBuffer> submission,id<MTLTexture> 
             box.right<=extent(texture.width,level)&&box.bottom<=extent(texture.height,level);
     };
     if(!valid(sourceBox,source,sourceLevel)||!valid(destinationBox,destination,destinationLevel))return false;
-    OwnedTexture src{source.textureType==MTLTextureType2D&&source.mipmapLevelCount==1?
-        [source retain]:newNativeTextureView(source,source.pixelFormat,MTLTextureType2D,
+    const bool scaled=sourceBox.right-sourceBox.left!=destinationBox.right-destinationBox.left ||
+        sourceBox.bottom-sourceBox.top!=destinationBox.bottom-destinationBox.top;
+    if(scaled && source.pixelFormat==MTLPixelFormatR32Float && !device_.supports32BitFloatFiltering)return false;
+    auto sampleFormat=source.pixelFormat;
+    if(preserveEncoded && (destination.pixelFormat==MTLPixelFormatRGBA8Unorm ||
+                           destination.pixelFormat==MTLPixelFormatBGRA8Unorm)){
+        if(sampleFormat==MTLPixelFormatRGBA8Unorm_sRGB)sampleFormat=MTLPixelFormatRGBA8Unorm;
+        if(sampleFormat==MTLPixelFormatBGRA8Unorm_sRGB)sampleFormat=MTLPixelFormatBGRA8Unorm;
+    }
+    OwnedTexture src{sampleFormat==source.pixelFormat&&source.textureType==MTLTextureType2D&&source.mipmapLevelCount==1?
+        [source retain]:newNativeTextureView(source,sampleFormat,MTLTextureType2D,
             NSMakeRange(sourceLevel,1),NSMakeRange(sourceSlice,1),MTLTextureSwizzleChannelsDefault)};
     if(!src.value)return false;
     const auto key=std::make_pair(destination.pixelFormat,predicate!=nil);

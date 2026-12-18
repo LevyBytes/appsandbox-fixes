@@ -49,6 +49,7 @@ struct NativeAvcFrame {
 };
 
 struct NativeVp9Frame {
+    std::array<std::uint8_t, 3> selected{};
     DxvaVp9Reference current{};
     std::array<DxvaVp9Reference, 8> references{};
     std::uint8_t flags = 0;
@@ -104,7 +105,7 @@ private:
     OSStatus setNativeConfiguration(std::vector<std::uint8_t> &&, bool randomAccess);
     bool beginAvcFrame(const NativeAvcFrame &, bool idr);
     void endAvcFrame(const NativeAvcFrame &, bool success);
-    bool beginVp9Frame(const NativeVp9Frame &, bool intra);
+    bool beginVp9Frame(const NativeVp9Frame &, bool intra, const std::array<std::uint8_t, 3> &);
     void endVp9Frame(const NativeVp9Frame &, std::uint8_t refresh, bool success);
     bool beginHevcFrame(const NativeHevcFrame &, bool reset);
     void endHevcFrame(const NativeHevcFrame &, bool reset, bool reference, bool success);

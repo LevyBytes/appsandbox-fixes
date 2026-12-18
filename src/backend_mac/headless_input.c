@@ -276,7 +276,9 @@ uint32_t asb_mac_input_send(AsbMacInput *s,int agent,uint32_t lease,const InputP
     /* An agent's input that could not all be written ends the connection:
        the guest's helper then starts afresh, so a press it held back is not
        reported to the next batch's barrier. */
-    if (error==ASB_WRITE && agent && s->fd>=0) shutdown(s->fd,SHUT_RDWR);
+    if (s->fd>=0 && ((error==ASB_WRITE && agent) ||
+        (error && packet->type==INPUT_PAD_REMOVE && !s->router.transition &&
+         s->router.owner==ASB_CONTROL_USER && !agent))) shutdown(s->fd,SHUT_RDWR);
     pthread_mutex_unlock(&s->lock);return error;
 }
 

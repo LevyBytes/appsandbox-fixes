@@ -9245,13 +9245,11 @@ bool limitGeometryEmissionsModule(std::string_view original,std::string &variant
     std::string prefix="asb.gs.limit.";
     while(original.find(prefix)!=std::string_view::npos)prefix+='x';
     const auto counter="%"+prefix+"vertices";
-    const auto finish=prefix+"end";
     std::map<std::string,std::string,std::less<>> outgoing;
     for(const auto &[site,source]:emissions)
         outgoing[source]="%"+prefix+"resume."+std::to_string(site);
     for(std::size_t i=0;i<doc.lines.size();++i){
         if(i==begin)variant+="  "+counter+" = alloca i32, align 4\n  store i32 0, i32* "+counter+", align 4\n";
-        if(i==end)variant+=finish+":\n  ret void\n";
         if(i>=begin&&i<end&&rawCode(doc.lines[i]).find(" = phi ")!=std::string_view::npos){
             const auto line=std::string_view(doc.lines[i]);
             std::size_t consumed=0;
@@ -9268,15 +9266,20 @@ bool limitGeometryEmissionsModule(std::string_view original,std::string &variant
             });
             variant+=line.substr(consumed);
             variant+='\n';
-        }else variant+=doc.lines[i]+"\n";
-        if(emissions.find(i)==emissions.end())continue;
-        const auto id=std::to_string(i);
-        const auto stem="%"+prefix+id;
-        const auto resume=prefix+"resume."+id;
-        variant+="  "+stem+".old = load i32, i32* "+counter+", align 4\n  "+stem+".next = add i32 "+stem+
-            ".old, 1\n  store i32 "+stem+".next, i32* "+counter+", align 4\n  "+stem+".done = icmp eq i32 "+
-            stem+".next, "+std::to_string(capture.maxVertices)+"\n  br i1 "+stem+".done, label %"+finish+
-            ", label %"+resume+"\n"+resume+":\n";
+        }else if(emissions.find(i)==emissions.end()){
+            variant+=doc.lines[i]+"\n";
+        }else{
+            // Guard the emit, not the remainder of the shader. The resume
+            // block is the predecessor of any outgoing phi nodes.
+            const auto id=std::to_string(i);
+            const auto stem="%"+prefix+id;
+            const auto resume=prefix+"resume."+id;
+            const auto emitBlock=prefix+"emit."+id;
+            variant+="  "+stem+".old = load i32, i32* "+counter+", align 4\n  "+stem+".room = icmp ult i32 "+
+                stem+".old, "+std::to_string(capture.maxVertices)+"\n  br i1 "+stem+".room, label %"+emitBlock+
+                ", label %"+resume+"\n"+emitBlock+":\n"+doc.lines[i]+"\n  "+stem+".next = add i32 "+stem+
+                ".old, 1\n  store i32 "+stem+".next, i32* "+counter+", align 4\n  br label %"+resume+"\n"+resume+":\n";
+        }
     }
     return true;
 }

@@ -2453,6 +2453,13 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                             !(original->requiresStreamOutputCapture&&projected->requiresStreamOutputCapture))||
                         original->description.topology!=projected->description.topology)
                         return failure(invalidArgument);
+                    for(std::uint32_t j=0;j<i;++j)
+                        if(base->viewPipelines[j]==original && variant->viewPipelines[j]!=projected)
+                            return failure(invalidArgument);
+                    std::lock_guard<std::mutex> lock(original->companionMutex);
+                    const auto existing=original->topologyVariants.find(VertexAdjacencyVariantKey);
+                    if(existing!=original->topologyVariants.end() && existing->second!=projected)
+                        return failure(invalidArgument);
                 }
                 for(std::uint32_t i=0;i<childCount;++i){
                     const auto &original=views?base->viewPipelines[i]:base;

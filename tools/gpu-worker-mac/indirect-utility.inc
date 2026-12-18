@@ -67,6 +67,14 @@ kernel void prepare_product_bindings(device const uint* input [[buffer(0)]],
 
 // Snapshot exactly once at the recorded SetPredication position. A later
 // write to the original predicate buffer cannot alter this value.
+kernel void reduce_predicate(device const ulong* values [[buffer(0)]],
+                             device ulong* result [[buffer(1)]], constant uint2& args [[buffer(2)]]) {
+    bool hit = !args.x && values[0] != 0;
+    for (uint i = 0; i < args.x; ++i)
+        hit = hit || values[2*i+1] > values[2*i];
+    result[0] = ulong(hit || (!args.y && result[0] != 0));
+}
+
 kernel void capture_predicate(device const uint2* source [[buffer(0)]],
     device ulong* captured [[buffer(1)]], constant uint& op [[buffer(2)]]) {
     const uint2 value = source[0];

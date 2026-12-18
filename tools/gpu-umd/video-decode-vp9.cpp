@@ -33,10 +33,22 @@ HRESULT Vp9DecodeFrame::prepare(const VideoCodecDescription &description, const 
     currentPicture = picture.CurrPic.Index7Bits;
     feedbackNumber = picture.StatusReportFeedbackNumber;
     referenceIndices.fill(0xff);
+    selected.fill(0);
     if (picture.frame_type) {
         for (UINT slot = 0; slot < references.size(); ++slot) {
             const auto entry = picture.ref_frame_map[slot];
             if (entry.bPicEntry != 0xff) referenceIndices[slot] = entry.Index7Bits;
+        }
+        // DXVA frame_refs names surfaces, not bitstream slot numbers.
+        if (!picture.intra_only) for (UINT ref = 0; ref < selected.size(); ++ref) {
+            const auto entry = picture.frame_refs[ref];
+            if (entry.bPicEntry == 0xff) return E_INVALIDARG;
+            for (UINT i = 0; i < referenceIndices.size(); ++i) {
+                if (referenceIndices[i] != entry.Index7Bits) continue;
+                selected[ref] = static_cast<std::uint8_t>(i + 1);
+                break;
+            }
+            if (!selected[ref]) return E_INVALIDARG;
         }
     }
     range = {slice.BSNALunitDataLocation, slice.SliceBytesInBuffer};
@@ -56,6 +68,7 @@ void Vp9DecodeFrame::record(CommandStream &stream, ObjectId decoder, ObjectId bi
     packet.bytes = range.bytes;
     packet.outputSlice = outputSlice;
     packet.flags = flags;
+    std::memcpy(packet.selected, selected.data(), sizeof(packet.selected));
     std::memcpy(packet.references, references.data(), sizeof(packet.references));
 }
 

@@ -493,7 +493,9 @@ ASB_API DWORD asb_input_send(AsbInputSession *s,BOOL agent,UINT32 lease,const In
        the guest's helper then starts afresh, so a press it held back is not
        reported to the next batch's barrier, and it releases what it
        injected. */
-    if (error==ERROR_WRITE_FAULT && agent && s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
+    if (s->connection!=INVALID_SOCKET && ((error==ERROR_WRITE_FAULT && agent) ||
+        (error && p->type==INPUT_PAD_REMOVE && !s->router.transition &&
+         s->router.owner==ASB_CONTROL_USER && !agent))) shutdown(s->connection,SD_BOTH);
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }

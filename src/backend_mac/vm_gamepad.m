@@ -10,6 +10,7 @@ static int send_pad(void *input,const InputPacket *packet)
 
 @interface AsbController:NSObject
 @property(nonatomic,strong) GCController *controller;
+- (BOOL)ownsSlot:(unsigned)attached;
 - (void)detach:(AsbMacInput *)input;
 - (void)sample:(AsbMacInput *)input status:(const AsbGamepadStatus *)status used:(unsigned *)used;
 @end
@@ -71,6 +72,9 @@ static int send_pad(void *input,const InputPacket *packet)
     _strength[i]=strength;
 }
 
+- (BOOL)ownsSlot:(unsigned)attached {
+    return _pad.slot<INPUT_PAD_SLOTS && (attached&(1u<<_pad.slot))!=0;
+}
 - (void)detach:(AsbMacInput *)input {
     asb_gamepad_detach(&_pad,input?send_pad:NULL,input);
     for (NSString *key in _gestures)
@@ -168,7 +172,10 @@ static int send_pad(void *input,const InputPacket *packet)
     asb_mac_input_status(_input,&status);
     BOOL active=status.gamepads.version && (status.flags&ASB_STATUS_USER_HAS_CONTROL);
     if (status.generation!=_generation || !active) {
-        if (_generation) for (AsbController *pad in _controllers) [pad detach:NULL];
+        /* A generation change alone (e.g. finish) can leave user pads live.
+           Disconnect and control transfer clear the router's attachment bits. */
+        if (_generation) for (AsbController *pad in _controllers)
+            if (!active || ![pad ownsSlot:status.gamepads.attached]) [pad detach:NULL];
         _generation=active?status.generation:0;
     }
     if (!active) return;
