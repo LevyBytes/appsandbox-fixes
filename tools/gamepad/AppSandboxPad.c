@@ -19,10 +19,12 @@ typedef struct {
     UCHAR global,report,metadata,offset,waiting,active,hello,dirty,guide,power,ready;
     ULONGLONG next,started;
     AsbPadState state;
+    UCHAR held; /* Successfully delivered ordinary and guide presses. */
 } Port;
 
 typedef struct {
     WDFWAITLOCK mutex;
+    WDFWORKITEM releaseWork;
     WDFSPINLOCK lock;
     WDFFILEOBJECT owner;
     Port ports[ASB_PAD_COUNT];
@@ -30,7 +32,7 @@ typedef struct {
 } Bus;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Bus,bus_context)
-typedef struct { Port *port; } Endpoint;
+typedef struct { Port *port; volatile LONG orphan; } Endpoint;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Endpoint,endpoint_context)
 
 DRIVER_INITIALIZE DriverEntry;
@@ -40,6 +42,8 @@ EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL transfer;
 EVT_UDECX_USB_ENDPOINT_RESET reset_endpoint;
 EVT_UDECX_WDF_DEVICE_QUERY_USB_CAPABILITY query_capability;
 EVT_WDF_FILE_CLEANUP cleanup;
+EVT_WDF_IO_QUEUE_STATE input_ready;
+EVT_WDF_WORKITEM release_reports;
 
 #pragma pack(push,1)
 typedef struct {
@@ -204,19 +208,35 @@ static ULONG packet(Port *p,UCHAR *out,ULONGLONG now)
     return 36;
 }
 
+enum { ORDINARY_HELD=1, GUIDE_HELD=2 };
+
+/* Called under the bus wait lock. A detached owner has no more polling
+   worker. Prioritize releases over metadata and periodic status packets. */
 static void pump(Bus *bus,Port *p)
 {
+    BOOLEAN orphan=endpoint_context(p->in)->orphan!=0;
     for (int i=0;i<8;++i) {
+        if (orphan && !p->held) return;
         UCHAR bytes[64];
         WDFREQUEST req;
         WdfSpinLockAcquire(bus->lock);
         ULONGLONG now=milliseconds();
-        if ((now<p->next && !(p->metadata && !p->waiting) && !(p->ready && p->dirty)) ||
+        if ((!orphan && now<p->next && !(p->metadata && !p->waiting) && !(p->ready && p->dirty)) ||
             !NT_SUCCESS(WdfIoQueueRetrieveNextRequest(p->in,&req))) {
             WdfSpinLockRelease(bus->lock);
-            break;
+            return;
         }
-        ULONG size=packet(p,bytes,now);
+        ULONG size;
+        if (orphan) {
+            RtlZeroMemory(bytes,sizeof(bytes));
+            if (p->held&GUIDE_HELD) {
+                bytes[0]=7;bytes[1]=0x20;bytes[2]=sequence(&p->global);bytes[3]=2;bytes[5]=0x5b;
+                size=6;
+            } else {
+                bytes[0]=32;bytes[2]=sequence(&p->report);bytes[3]=32;
+                size=36;
+            }
+        } else size=packet(p,bytes,now);
         WdfSpinLockRelease(bus->lock);
         if (!size) {
             if (!NT_SUCCESS(WdfRequestRequeue(req))) UdecxUrbCompleteWithNtStatus(req,STATUS_CANCELLED);
@@ -228,9 +248,42 @@ static void pump(Bus *bus,Port *p)
         if (NT_SUCCESS(status) && length>=size) {
             RtlCopyMemory(buffer,bytes,size);
             UdecxUrbSetBytesCompleted(req,size);
+            if (bytes[0]==7) {
+                if (bytes[4]) p->held|=GUIDE_HELD;
+                else p->held&=~GUIDE_HELD;
+            } else if (bytes[0]==32) {
+                static const UCHAR neutral[32]={0};
+                if (RtlEqualMemory(bytes+4,neutral,sizeof(neutral))) p->held&=~ORDINARY_HELD;
+                else p->held|=ORDINARY_HELD;
+            }
         } else if (NT_SUCCESS(status)) status=STATUS_BUFFER_TOO_SMALL;
         UdecxUrbCompleteWithNtStatus(req,status);
     }
+    /* A batch of short buffers may exhaust the budget without emptying
+       the queue, so a new empty-to-ready notification is not guaranteed. */
+    if (orphan && p->held) WdfWorkItemEnqueue(bus->releaseWork);
+}
+
+/* Never wait on the unplug path from inside a USB queue callback.
+   The work item rechecks the current ports after acquiring the lock. */
+void input_ready(WDFQUEUE queue,WDFCONTEXT context)
+{
+    Bus *bus=(Bus *)context;
+    if (InterlockedCompareExchange(&endpoint_context(queue)->orphan,0,0))
+        WdfWorkItemEnqueue(bus->releaseWork);
+}
+
+void release_reports(WDFWORKITEM work)
+{
+    Bus *bus=bus_context((WDFDEVICE)WdfWorkItemGetParentObject(work));
+    WdfWaitLockAcquire(bus->mutex,NULL);
+    if (!bus->owner) {
+        for (ULONG i=0;i<ASB_PAD_COUNT;++i) {
+            Port *p=&bus->ports[i];
+            if (p->usb && p->held) pump(bus,p);
+        }
+    }
+    WdfWaitLockRelease(bus->mutex);
 }
 
 void transfer(WDFQUEUE q,WDFREQUEST req,size_t out,size_t in,ULONG code)
@@ -277,6 +330,10 @@ static NTSTATUS endpoint(WDFDEVICE device,Port *p,WDFQUEUE *queue,UCHAR address)
     NTSTATUS status=WdfIoQueueCreate(device,&config,&attrs,queue);
     if (!NT_SUCCESS(status)) return status;
     endpoint_context(*queue)->port=p;
+    if (address==0x81) {
+        status=WdfIoQueueReadyNotify(*queue,input_ready,bus_context(device));
+        if (!NT_SUCCESS(status)) return status;
+    }
     PUDECXUSBENDPOINT_INIT init=UdecxUsbSimpleEndpointInitAllocate(p->usb);
     if (!init) return STATUS_INSUFFICIENT_RESOURCES;
     UDECX_USB_ENDPOINT_CALLBACKS callbacks;
@@ -363,8 +420,10 @@ static NTSTATUS clear_ports(Bus *bus)
             RtlZeroMemory(&p->state,sizeof(p->state));
             p->dirty=1;
             WdfSpinLockRelease(bus->lock);
+            InterlockedExchange(&endpoint_context(p->in)->orphan,1);
             pump(bus,p);
-            result=status;
+            if (p->held) result=STATUS_RETRY;
+            else if (NT_SUCCESS(result)) result=STATUS_DEVICE_BUSY;
         }
     }
     WdfSpinLockAcquire(bus->lock);
@@ -401,8 +460,9 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
     ULONG_PTR count=0;
     WdfWaitLockAcquire(bus->mutex,NULL);
     if (!bus->owner) result=clear_ports(bus);
-    if (!NT_SUCCESS(result) || (bus->owner && bus->owner!=file)) result=STATUS_DEVICE_BUSY;
-    else if (code==ASB_PAD_UPDATE) {
+    if (bus->owner && bus->owner!=file) result=STATUS_DEVICE_BUSY;
+    if (!NT_SUCCESS(result)) goto complete;
+    if (code==ASB_PAD_UPDATE) {
         AsbPadUpdate *update;
         result=WdfRequestRetrieveInputBuffer(req,sizeof(*update),(PVOID *)&update,NULL);
         if (NT_SUCCESS(result)) {
@@ -444,6 +504,7 @@ void control(WDFQUEUE queue,WDFREQUEST req,size_t out,size_t in,ULONG code)
             count=sizeof(*feedback);
         }
     }
+complete:
     WdfWaitLockRelease(bus->mutex);
     WdfRequestCompleteWithInformation(req,result,count);
 }
@@ -496,6 +557,11 @@ NTSTATUS add_device(WDFDRIVER driver,PWDFDEVICE_INIT init)
     status=WdfWaitLockCreate(&attributes,&bus->mutex);
     if (!NT_SUCCESS(status)) return status;
     status=WdfSpinLockCreate(&attributes,&bus->lock);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_WORKITEM_CONFIG work;
+    WDF_WORKITEM_CONFIG_INIT(&work,release_reports);
+    work.AutomaticSerialization=FALSE;
+    status=WdfWorkItemCreate(&work,&attributes,&bus->releaseWork);
     if (!NT_SUCCESS(status)) return status;
     UDECX_WDF_DEVICE_CONFIG config;
     UDECX_WDF_DEVICE_CONFIG_INIT(&config,query_capability);

@@ -459,11 +459,20 @@ int wmain(int argc, wchar_t **argv)
             report(L"Invalid package version: %ls", drivers[i].inf);
             goto done;
         }
-        if (!inspect_driver(&drivers[i], windows)) {
+        const wchar_t *name = wcsrchr(drivers[i].inf, L'\\') + 1;
+        BOOL identified = inspect_driver(&drivers[i], windows);
+        if (i == PAD_DRIVER && (!identified || (drivers[i].present && !drivers[i].started))) {
+            // An unsuccessful first install may leave a root node without
+            // usable binding metadata. Do not install a duplicate over it.
+            version_row(name, L"Unavailable", package);
+            report(L"Skipping unusable optional gamepad device. Repair or remove it to enable gamepads.");
+            skip_pad = TRUE;
+            continue;
+        }
+        if (!identified) {
             report(L"Could not identify the current driver: %ls", drivers[i].hardware_id);
             goto done;
         }
-        const wchar_t *name = wcsrchr(drivers[i].inf, L'\\') + 1;
         if (!drivers[i].present) {
             version_row(name, i == SHM_DRIVER ? L"Not applicable" : L"Not installed", package);
             // A missing optional pad must not trigger repeated upgrades and reboots.
@@ -533,11 +542,18 @@ int wmain(int argc, wchar_t **argv)
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) goto done;
     }
     for (size_t i = 0; i < COUNT(drivers); ++i) {
+        if (skip_pad && i == PAD_DRIVER) continue;
         Driver current = {0};
         current.hardware_id = drivers[i].hardware_id;
         if (!inspect_driver(&current, windows) || current.present != drivers[i].present ||
+            (i == PAD_DRIVER && current.present && !current.started) ||
             (current.present && (current.version != drivers[i].version ||
                 _wcsicmp(current.instance, drivers[i].instance) || _wcsicmp(current.previous, drivers[i].previous)))) {
+            if (i == PAD_DRIVER) {
+                report(L"Optional gamepad configuration changed. Skipping it.");
+                skip_pad = TRUE;
+                continue;
+            }
             report(L"Guest driver configuration changed. Run the upgrade again.");
             goto done;
         }
@@ -554,7 +570,7 @@ int wmain(int argc, wchar_t **argv)
             swprintf_s(args, COUNT(args), L"/add-driver \"%ls\"", path) < 0 ||
             run_tool(pnputil, args) != 0) {
             report(L"Could not validate and stage %ls", path);
-            if (i == PAD_DRIVER && !drivers[i].present) {
+            if (i == PAD_DRIVER) {
                 report(L"Skipping optional gamepad installation.");
                 skip_pad = TRUE;
                 continue;
@@ -595,9 +611,12 @@ int wmain(int argc, wchar_t **argv)
         }
         if (!bound) {
             report(L"Driver installation or binding failed for %ls.", drivers[i].hardware_id);
-            if (i != PAD_DRIVER || drivers[i].present) goto rollback;
-            report(L"Continuing without optional gamepad support.");
-            if (remove_new_driver(devcon, &drivers[i], &reboot)) drivers[i].attempted = FALSE;
+            if (i != PAD_DRIVER) goto rollback;
+            report(L"Continuing without the optional gamepad update.");
+            if (drivers[i].present) {
+                if (update_driver(devcon, drivers[i].previous, &drivers[i], &reboot)) drivers[i].attempted = FALSE;
+                else report(L"Could not restore the previous gamepad binding.");
+            } else if (remove_new_driver(devcon, &drivers[i], &reboot)) drivers[i].attempted = FALSE;
             else report(L"Could not confirm removal of the new gamepad device.");
         }
     }

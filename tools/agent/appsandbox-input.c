@@ -584,7 +584,7 @@ static BOOL poll_pads(Pads *pads,GamepadWorker *w)
         input_log("Gamepad driver unavailable: %lu",error);
         CloseHandle(pads->handle);
         *pads=(Pads){INVALID_HANDLE_VALUE};
-        if (!w) return FALSE;
+        if (!w) { SetLastError(error);return FALSE; }
         for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
             if (!(affected&(1u<<i))) continue;
             InputPacket reply=input_pad_status(0,error,i);
@@ -915,6 +915,16 @@ int main(void)
     for (;;) {
         AsbConn *c = asb_accept(l, -1);
         if (!c) {
+            Sleep(100);
+            continue;
+        }
+        /* A failed USB unplug may still owe Windows button releases. Only
+           that explicit retry blocks desktop input on a pad-less guest. */
+        Pads probe={INVALID_HANDLE_VALUE};
+        SetLastError(ERROR_SUCCESS);
+        if (open_pads(&probe)) CloseHandle(probe.handle);
+        else if (GetLastError()==ERROR_RETRY) {
+            asb_close(c);
             Sleep(100);
             continue;
         }
