@@ -520,6 +520,7 @@ bool hardwareDecoder(CMVideoCodecType codec)
 }
 
 struct Vp9Header {
+    std::array<std::uint8_t, 3> slots{};
     std::uint8_t flags = 0, refresh = 0;
     bool key = false, showExisting = false;
 };
@@ -558,6 +559,10 @@ bool parseVp9Header(const VideoCodecDescription &desc, const std::uint8_t *data,
         }
     }
     header.refresh = inter ? static_cast<std::uint8_t>(read(8)) : 0xff;
+    if (inter && !intra) for (auto &slot : header.slots) {
+        slot = static_cast<std::uint8_t>(read(3));
+        read(1); // sign bias
+    }
     header.key = !inter;
     return valid && bit / 8 < bytes;
 }
@@ -585,13 +590,14 @@ bool vp9SampleMatches(const VideoCodecDescription &desc, const std::uint8_t *dat
 }
 
 bool nativeVp9Sample(const VideoCodecDescription &desc, std::uint8_t flags, std::vector<std::uint8_t> &sample,
-    std::uint8_t &refresh, bool &key)
+    std::uint8_t &refresh, bool &key, std::array<std::uint8_t, 3> &slots)
 {
     Vp9Header header{};
     if (!parseVp9Header(desc, sample.data(), sample.size(), header) || header.showExisting || flags != header.flags)
         return false;
     refresh = header.refresh;
     key = header.key;
+    slots = header.slots;
     if (!(flags & DxvaVp9ShowFrame)) {
         if (!refresh || sample.size() > 64u * 1024 * 1024 - 11) return false;
         unsigned slot = 0;
@@ -1995,11 +2001,18 @@ void VideoCodec::encode(VideoCodecPacket packet, std::shared_ptr<Operands> opera
     }
 }
 
-bool VideoCodec::beginVp9Frame(const NativeVp9Frame &frame, bool key)
+bool VideoCodec::beginVp9Frame(const NativeVp9Frame &frame, bool key, const std::array<std::uint8_t, 3> &slots)
 {
     std::lock_guard<std::mutex> guard(vp9Mutex_);
     if (vp9InFlight_) return false;
-    if (!key) {
+    if (!key && frame.selected[0]) {
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (!frame.selected[i] || frame.selected[i] > frame.references.size() || slots[i] >= vp9References_.size())
+                return false;
+            const auto &actual = frame.references[frame.selected[i] - 1], &expected = vp9References_[slots[i]];
+            if (!actual.texture || actual.texture != expected.texture || actual.slice != expected.slice) return false;
+        }
+    } else if (!key) {
         for (std::size_t i = 0; i < frame.references.size(); ++i) {
             const auto &actual = frame.references[i], &expected = vp9References_[i];
             if (actual.texture && (actual.texture != expected.texture || actual.slice != expected.slice)) return false;
@@ -2186,6 +2199,7 @@ void VideoCodec::decode(VideoCodecPacket packet, std::shared_ptr<Operands> opera
     }
     std::uint8_t vp9Refresh = 0;
     bool vp9Key = false;
+    std::array<std::uint8_t, 3> vp9Slots{};
     if (avc) {
         const std::vector<std::uint8_t> snapshot(source, source + bytes);
         const auto &frame = *avc;
@@ -2209,7 +2223,7 @@ void VideoCodec::decode(VideoCodecPacket packet, std::shared_ptr<Operands> opera
         bytes = dxvaHevc.sample.size();
     } else if (vp9) {
         converted.assign(source, source + bytes);
-        if (!nativeVp9Sample(description_, vp9->flags, converted, vp9Refresh, vp9Key)) return finish(result, invalid);
+        if (!nativeVp9Sample(description_, vp9->flags, converted, vp9Refresh, vp9Key, vp9Slots)) return finish(result, invalid);
         packet.flags = vp9Key ? VideoKeyFrame : 0u;
         source = converted.data();
         bytes = converted.size();
@@ -2272,7 +2286,7 @@ void VideoCodec::decode(VideoCodecPacket packet, std::shared_ptr<Operands> opera
         status = CMSampleBufferCreateReady(kCFAllocatorDefault, block.value, compressed_, 1, 1, &timing, 1, &bytes, &sample.value);
     if (status != noErr) return finish(result, invalid, status);
     const bool hevcReset = dxvaHevc.resetReferences, hevcReference = dxvaHevc.reference;
-    if ((avc && !beginAvcFrame(*avc, dxva.idr)) || (vp9 && !beginVp9Frame(*vp9, vp9Key)) ||
+    if ((avc && !beginAvcFrame(*avc, dxva.idr)) || (vp9 && !beginVp9Frame(*vp9, vp9Key, vp9Slots)) ||
         (hevc && !beginHevcFrame(*hevc, hevcReset)))
         return finish(result, invalid, kVTParameterErr);
     auto owner = shared_from_this();

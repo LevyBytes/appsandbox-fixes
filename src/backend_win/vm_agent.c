@@ -2,6 +2,7 @@
 #include "vm_agent.h"
 #include "headless_vm.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "asb_events.h"
 #include "file_transfer.h"
 #include "vm_ssh_proxy.h"
@@ -486,6 +487,7 @@ static void receive_disk_result(VmInstance *vm, DWORD result)
                 keep trying to reconnect). */
 static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, const char *buf)
 {
+    int hdr;
     if (strcmp(buf, "heartbeat") == 0) {
         vm->last_heartbeat = GetTickCount64();
     } else if (strcmp(buf, "os_shutdown") == 0) {
@@ -544,8 +546,12 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         }
     } else if (strcmp(buf, ASB_FILES_CAPABILITY) == 0) {
         if (asb_file_set_supported(vm->unique_id, &vm->runtime_id, TRUE)) asb_events_changed();
-    } else if (strncmp(buf, "display_monitor:", 16) == 0) {
-        LONG state = !strcmp(buf + 16, "enabled") ? 1 : !strcmp(buf + 16, "disabled") ? 2 : 0;
+    } else if (display_hdr_parse(buf, &hdr)) {
+        InterlockedExchange(&vm->display_hdr_state, hdr + 1);
+        asb_events_changed();
+    } else if (!strncmp(buf, "display_monitor:", 16)) {
+        const char *value = buf + 16;
+        LONG state = !strcmp(value, "enabled") ? 1 : !strcmp(value, "disabled") ? 2 : 0;
         InterlockedExchange(&vm->display_monitor_state, state);
         asb_events_changed();
     } else if (strncmp(buf, "idd_status:", 11) == 0) {
@@ -682,6 +688,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         vm->shutdown_requested = resume_shutdown;
         vm->agent_online = TRUE;
         ReleaseSRWLockExclusive(&g_command_lock);
+        InterlockedExchange(&vm->display_hdr_state, 0);
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;   /* re-evaluated by the agent's idd_status, sent right after hello */
@@ -806,6 +813,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         vm->agent_online = FALSE;
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_monitor_state, 0);
+        InterlockedExchange(&vm->display_hdr_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;
         /* Atomically claim the socket so we never double-close a handle that

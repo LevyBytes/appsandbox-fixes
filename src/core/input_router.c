@@ -12,7 +12,7 @@ static int emit(AsbInputRouter *r,uint32_t type,uint32_t a,uint32_t b,uint32_t c
     return r->emit && r->emit(r->context,&packet);
 }
 
-static int release(AsbInputRouter *r)
+static int release_desktop(AsbInputRouter *r)
 {
     /* A record is cleared only once its release was sent, so a later
        release tries an unsent one again. */
@@ -40,13 +40,32 @@ static int release(AsbInputRouter *r)
     return ok;
 }
 
+/* A control transfer releases every device. A withheld desktop action
+   must leave independent gamepad batches and their status intact. */
+static int release(AsbInputRouter *r)
+{
+    int ok=release_desktop(r);
+    for (uint32_t i=0;i<INPUT_PAD_SLOTS;++i)
+        if (r->gamepads.attached&(1u<<i)) {
+            if (emit(r,INPUT_PAD_REMOVE,i,0,0)) r->gamepads.attached&=~(1u<<i);
+            else ok=0;
+        }
+    memset(r->gamepads.error,0,sizeof(r->gamepads.error));
+    return ok;
+}
+
 static uint32_t transfer(AsbInputRouter *r,uint32_t owner)
 {
     generation(r);
     r->transition=owner+1;
     if (!++r->sequence) ++r->sequence;
     r->transition_id=(r->sequence&INPUT_MOUSE_QUERY_SEQUENCE)|INPUT_MOUSE_QUERY_ROUTER|INPUT_MOUSE_QUERY_HANDOFF;
-    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,r->mouse_offer,r->transition_id,0)) {
+    /* The guest processes pad removals on a separate FIFO. Fence it even
+       when a prior detach already cleared the host's attachment bits. */
+    r->handoff_pending=r->gamepads.version?3u:1u;
+    if (!release(r) ||
+        (r->gamepads.version && !emit(r,INPUT_PAD_QUERY,INPUT_PAD_VERSION,r->transition_id,0)) ||
+        !emit(r,INPUT_MOUSE_QUERY,r->mouse_offer,r->transition_id,0)) {
         asb_input_router_disconnect(r);
         return 29;
     }
@@ -103,13 +122,14 @@ uint32_t asb_input_router_control(AsbInputRouter *r,uint32_t command,uint32_t wo
 uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const InputPacket *p)
 {
     if (!p || p->magic!=INPUT_MAGIC) return 87;
+    if (((p->type&255)==INPUT_PAD_STATE || p->type==INPUT_PAD_REMOVE) && !r->gamepads.version) return 120;
     if (p->type==INPUT_MOUSE_POSITION_QUERY) return emit(r,p->type,p->param1,p->param2,p->param3)?0:29;
     if (agent && r->cancelled) return 1223;
     if (r->transition || (agent?(r->owner!=ASB_CONTROL_AGENT || lease!=r->generation || !r->working):r->owner==ASB_CONTROL_AGENT)) return 5;
     /* Keys and buttons a failed release left down go up before new input. */
     if (r->unreleased) {
         r->write_blocked=0;
-        if (!release(r)) return r->write_blocked>0?ASB_BUSY:ASB_WRITE;
+        if (!release_desktop(r)) return r->write_blocked>0?ASB_BUSY:ASB_WRITE;
         r->unreleased=0;
     }
     if (!emit(r,p->type,p->param1,p->param2,p->param3)) return 29;
@@ -119,7 +139,14 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
 
 void asb_input_router_observe(AsbInputRouter *r,int agent,const InputPacket *p)
 {
-    if (p->type==INPUT_MOUSE_BUTTON && p->param1<3) {
+    if ((p->type&255)==INPUT_PAD_STATE || p->type==INPUT_PAD_REMOVE) {
+        uint32_t slot;
+        InputPadState state;
+        if (!input_pad_decode(p,&slot,&state)) return;
+        if (!agent) r->gamepads.error[slot]=0;
+        if (p->type==INPUT_PAD_REMOVE) r->gamepads.attached&=~(1u<<slot);
+        else r->gamepads.attached|=1u<<slot;
+    } else if (p->type==INPUT_MOUSE_BUTTON && p->param1<3) {
         if (p->param2) r->buttons|=1u<<p->param1;
         else r->buttons&=~(1u<<p->param1);
     } else if (p->type==INPUT_KEY_PHYSICAL) {
@@ -137,12 +164,83 @@ void asb_input_router_observe(AsbInputRouter *r,int agent,const InputPacket *p)
     }
 }
 
-void asb_input_router_reply(AsbInputRouter *r,const InputPacket *p)
+static uint32_t check_batch(const AsbInputRouter *r,uint32_t lease,uint32_t devices)
 {
-    if (p->type==INPUT_MOUSE_REPLY && r->transition && p->param2==r->transition_id) {
-        r->owner=r->transition-1;
-        r->transition=0;
-    }
+    if (!devices || devices>=ASB_BATCH_GAMEPAD(INPUT_PAD_SLOTS)) return ASB_INVALID;
+    if (r->cancelled) return ASB_CANCELLED;
+    if (r->generation!=lease || r->owner!=ASB_CONTROL_AGENT || r->transition || !r->working) return ASB_DENIED;
+    if (devices!=ASB_BATCH_DESKTOP && !r->gamepads.version) return 120;
+    return 0;
+}
+
+uint32_t asb_input_router_begin_batch(AsbInputRouter *r,uint32_t lease,uint32_t devices)
+{
+    uint32_t error=check_batch(r,lease,devices);
+    if (error) return error;
+    if (r->batches&devices) return ASB_BUSY;
+    r->batches|=devices;
+    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i)
+        if (devices&ASB_BATCH_GAMEPAD(i)) r->gamepads.error[i]=0;
+    return 0;
+}
+
+uint32_t asb_input_router_barrier(AsbInputRouter *r,uint32_t lease,uint32_t devices,uint32_t **pending)
+{
+    uint32_t error=check_batch(r,lease,devices);
+    if (error) return error;
+    unsigned index=0;
+    while (!(devices&(1u<<index))) ++index;
+    uint32_t id=(++r->sequence)|0x80000000u;
+    if (!emit(r,index?INPUT_PAD_QUERY:INPUT_MOUSE_QUERY,index?INPUT_PAD_VERSION:INPUT_MOUSE_NORMALIZED_VERSION,id,0))
+        return ASB_WRITE;
+    *pending=&r->barriers[index];
+    **pending=id;
+    return 0;
+}
+
+uint32_t asb_input_router_result(AsbInputRouter *r,uint32_t lease,uint32_t devices,uint32_t *pending)
+{
+    uint32_t error=check_batch(r,lease,devices);
+    if (!error && *pending) error=ASB_TIMEOUT;
+    *pending=0;
+    for (unsigned i=0;!error && i<INPUT_PAD_SLOTS;++i)
+        if ((devices&ASB_BATCH_GAMEPAD(i)) && r->gamepads.error[i]) error=ASB_NOT_READY;
+    return error;
+}
+
+int asb_input_router_reply(AsbInputRouter *r,const InputPacket *p)
+{
+    AsbGamepadStatus *pads=&r->gamepads;
+    if (p->type==INPUT_PAD_REPLY && !pads->version && p->param1==INPUT_PAD_VERSION && !p->param3) {
+        pads->version=p->param1;
+    } else if (p->type==INPUT_PAD_STATUS && pads->version) {
+        pads->active=p->param1&((1u<<INPUT_PAD_SLOTS)-1);
+        if (p->param2 && p->param3<INPUT_PAD_SLOTS) {
+            unsigned slot=p->param3;
+            pads->error[slot]=p->param2;
+            memset(pads->motors[slot],0,sizeof(pads->motors[slot]));
+            ++pads->motor_sequence[slot];
+        }
+    } else if (p->type==INPUT_PAD_MOTORS && p->param1<INPUT_PAD_SLOTS && pads->version) {
+        pads->motors[p->param1][0]=p->param2;
+        pads->motors[p->param1][1]=p->param3;
+        ++pads->motor_sequence[p->param1];
+    } else if ((p->type==INPUT_MOUSE_REPLY || p->type==INPUT_PAD_REPLY) && (p->param2&0x80000000u)) {
+        if (r->transition && p->param2==r->transition_id) {
+            if (p->type==INPUT_MOUSE_REPLY) r->handoff_pending&=~1u;
+            else if ((r->handoff_pending&2u) && !p->param3) {
+                if (!p->param1) return -1;
+                if (p->param1==INPUT_PAD_VERSION) r->handoff_pending&=~2u;
+            }
+            if (!r->handoff_pending) {
+                r->owner=r->transition-1;
+                r->transition=0;
+            }
+        }
+        for (unsigned i=0;i<=INPUT_PAD_SLOTS;++i)
+            if (r->barriers[i]==p->param2 && (i==0)==(p->type==INPUT_MOUSE_REPLY)) r->barriers[i]=0;
+    } else return 0;
+    return 1;
 }
 
 void asb_input_router_disconnect(AsbInputRouter *r)
@@ -151,14 +249,15 @@ void asb_input_router_disconnect(AsbInputRouter *r)
     memset(r->scan,0,sizeof(r->scan));
     memset(r->vk,0,sizeof(r->vk));
     memset(r->legacy,0,sizeof(r->legacy));
-    r->buttons=r->transition=r->unreleased=0;
+    memset(&r->gamepads,0,sizeof(r->gamepads));
+    r->buttons=r->transition=r->handoff_pending=r->unreleased=0;
     r->owner=ASB_CONTROL_USER;
     if (r->working) r->paused=1;
 }
 
 int asb_input_router_release(AsbInputRouter *r)
 {
-    r->unreleased=!release(r);
+    r->unreleased=!release_desktop(r);
     return !r->unreleased;
 }
 

@@ -4,6 +4,8 @@ A fork of [App Sandbox](https://github.com/jamesstringer90/appsandbox) by James 
 
 ## Differences from upstream
 
+This fork integrates upstream 0.1.18. See [VM upgrades and rollback](VM-UPGRADE.md) before updating existing guests.
+
 ### Reduce a Windows disk
 
 Use a matching Windows host and updated Windows guest agent. Back up the VM first. Use a standalone dynamic VHDX with no snapshots or branches. The existing API disk-size edit still only increases capacity.
@@ -30,7 +32,8 @@ Shrinking changes the maximum capacity. Compaction reclaims host storage separat
 ### Multiple displays
 
 - A Windows VM supports up to 16 displays. In the VM list, click **+** under **Displays** and enter the width and height before the monitor connects. Click the display count to edit a resolution, even while the VM runs. The row menu also has **Add Display** and **Edit Displays**.
-- Display 1 defaults to 1920x1080. For a portrait second screen, enter 1080x1920. Each virtual monitor advertises one resolution at 60 Hz. Applying a change reconnects that monitor and may briefly blank its window. Resizing a host window leaves the guest resolution alone.
+- Display 1 defaults to 1920x1080. For a portrait second screen, enter 1080x1920. Each Windows virtual monitor advertises one resolution and defaults to 60 Hz. Applying a change reconnects that monitor and may briefly blank its window. Resizing a host window leaves the guest resolution alone.
+- On supported Windows GPU connections, **Match monitor refresh rate** follows the host display up to 240 Hz while preserving the configured resolution. Other guests retain **Match window size** where supported.
 - The guest display helper uses separate desktop sources by default. Keep automatic display management enabled for this behavior. The minus button removes the highest numbered display.
 - The clicked viewer keeps mouse capture even if a game moves the guest cursor onto another display. To switch, press Alt+Tab and click inside the other viewer. Opening or reconnecting an extra display leaves the active window alone.
 - When a click starts capture, the guest input helper releases a cursor restriction confined entirely outside the selected display. A game can impose another restriction later. If the helper cannot return the cursor, it withholds presses on the wrong display.

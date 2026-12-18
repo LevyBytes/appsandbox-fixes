@@ -13,9 +13,13 @@
 #include "../transport/asb_transport.h"
 #include "../../src/core/protocol.h"
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <winioctl.h>
+#include "../gamepad/AppSandboxPad.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include "../transport/asb_gamepad_worker.h"
 
 #pragma comment(lib, "user32.lib")
 
@@ -548,10 +552,14 @@ static void release_mouse_buttons(DisplayMap *map, UINT mask)
 
 /* ---- Receive exactly len bytes (transport may deliver partial reads) ---- */
 
-static int recv_full(AsbConn *c, void *buf, int len)
+static int recv_full(AsbConn *c, void *buf, int len, GamepadWorker *worker)
 {
     int got = 0;
     while (got < len) {
+        if (gamepad_failed(worker)) return -1;
+        int ready = asb_poll(c, 100);
+        if (ready < 0) return -1;
+        if (!ready) continue;
         int n = asb_recv(c, (char *)buf + got, len - got);
         if (n <= 0)
             return n;   /* 0 = peer closed, <0 = error */
@@ -560,16 +568,115 @@ static int recv_full(AsbConn *c, void *buf, int len)
     return got;
 }
 
-static int send_full(AsbConn *c, const void *buf, int len)
+typedef struct {
+    HANDLE handle;
+    DWORD attached,active,sequence[INPUT_PAD_SLOTS],probeError;
+} Pads;
+
+static BOOL poll_pads(Pads *pads,GamepadWorker *w)
 {
-    int sent = 0;
-    while (sent < len) {
-        int n = asb_send(c, (const char *)buf + sent, len - sent);
-        if (n <= 0)
-            return n;
-        sent += n;
+    AsbPadFeedback state;
+    DWORD bytes;
+    BOOL ok=DeviceIoControl(pads->handle,ASB_PAD_POLL,NULL,0,&state,sizeof(state),&bytes,NULL);
+    if (!ok || bytes!=sizeof(state) || state.version!=ASB_PAD_VERSION) {
+        DWORD error=ok?ERROR_INVALID_DATA:GetLastError();
+        DWORD affected=pads->attached|pads->active;
+        input_log("Gamepad driver unavailable: %lu",error);
+        CloseHandle(pads->handle);
+        *pads=(Pads){INVALID_HANDLE_VALUE};
+        if (!w) { pads->probeError=error;return FALSE; }
+        for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
+            if (!(affected&(1u<<i))) continue;
+            InputPacket reply=input_pad_status(0,error,i);
+            if (!input_reply(w,&reply)) return FALSE;
+        }
+        return TRUE;
     }
-    return sent;
+    if (!w) return TRUE;
+    if (state.active!=pads->active) {
+        InputPacket reply=input_pad_status(state.active,0,0);
+        if (!input_reply(w,&reply)) return FALSE;
+        pads->active=state.active;
+    }
+    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
+        if (pads->sequence[i]==state.motors[i].sequence) continue;
+        pads->sequence[i]=state.motors[i].sequence;
+        InputPacket reply={INPUT_MAGIC,INPUT_PAD_MOTORS,i,0,0};
+        memcpy(&reply.param2,&state.motors[i].mask,8);
+        if (!input_reply(w,&reply)) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL open_pads(Pads *pads)
+{
+    WCHAR path[512];
+    if (CM_Get_Device_Interface_ListW((LPGUID)&ASB_PAD_INTERFACE,NULL,path,ARRAYSIZE(path),
+                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT)!=CR_SUCCESS || !*path) return FALSE;
+    pads->handle=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,
+                            OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if (pads->handle==INVALID_HANDLE_VALUE) return FALSE;
+    return poll_pads(pads,NULL);
+}
+
+static BOOL update_pad(Pads *pads,GamepadWorker *w,const InputPacket *pkt)
+{
+    AsbPadUpdate update={0};
+    update.version=ASB_PAD_VERSION;
+    uint32_t slot;
+    InputPadState state={0};
+    if (!input_pad_decode(pkt,&slot,&state)) return TRUE;
+    C_ASSERT(ASB_PAD_COUNT==INPUT_PAD_SLOTS);
+    C_ASSERT(sizeof(state)==sizeof(update.state));
+    memcpy(&update.state,&state,sizeof(state));
+    update.slot=slot;
+    update.connected=pkt->type!=INPUT_PAD_REMOVE;
+    DWORD bytes,error=0;
+    if (pads->handle==INVALID_HANDLE_VALUE) {
+        if (!update.connected) return TRUE;
+        if (!open_pads(pads)) error=ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!error && !DeviceIoControl(pads->handle,ASB_PAD_UPDATE,&update,sizeof(update),NULL,0,&bytes,NULL))
+        error=GetLastError();
+    if (error) {
+        input_log("Gamepad update failed: %lu",error);
+        if (!update.connected) return FALSE; /* reset before acknowledging a handoff */
+        InputPacket reply=input_pad_status(pads->active,error,update.slot);
+        return input_reply(w,&reply);
+    }
+    if (update.connected) pads->attached|=1u<<update.slot;
+    else pads->attached&=~(1u<<update.slot);
+    return update.connected || poll_pads(pads,w);
+}
+
+static int gamepad_worker(void *context)
+{
+    GamepadWorker *w=context;
+    Pads pads={INVALID_HANDLE_VALUE};
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    LONGLONG next_poll=0;
+    InputPacket pkt;
+    for (;;) {
+        int received=next_gamepad(w,&pkt,pads.attached!=0);
+        if (received<0) break;
+        if (received && pkt.type==INPUT_PAD_QUERY) {
+            InputPacket reply=input_pad_reply(&pkt);
+            if (reply.param1 && pads.handle==INVALID_HANDLE_VALUE && !open_pads(&pads)) reply.param1=0;
+            if (!input_reply(w,&reply)) break;
+        } else if (received && !update_pad(&pads,w,&pkt)) break;
+        if (pads.attached) {
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart>=next_poll) {
+                if (!poll_pads(&pads,w)) break;
+                next_poll=now.QuadPart+frequency.QuadPart/250;
+            }
+        }
+    }
+    fail_gamepads(w);
+    if (pads.handle!=INVALID_HANDLE_VALUE) CloseHandle(pads.handle);
+    return 0;
 }
 
 /* ---- Handle one host connection ---- */
@@ -578,6 +685,8 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
 {
     InputPacket pkt;
     PhysicalKeyState keys = {0};
+    GamepadWorker worker={.client=c};
+    asb_set_timeout(c,0,2000);
     UINT keyboard_version = 1;
     UINT mouse_version = 0;
     UINT pkt_count = 0;
@@ -597,7 +706,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
     input_log("Sent ready signal to host. Entering recv loop.");
 
     for (;;) {
-        int n = recv_full(c, &pkt, (int)sizeof(pkt));
+        int n = recv_full(c, &pkt, (int)sizeof(pkt), &worker);
         if (n <= 0) {
             input_log("%s after %u packets.",
                        n == 0 ? "Host disconnected" : "recv error", pkt_count);
@@ -654,7 +763,9 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
             supports_unreleased = (pkt.param1 & INPUT_MOUSE_REPLY_UNRELEASED) != 0;
             continue;
         }
-        if (pkt.type == INPUT_MOUSE_QUERY) {
+        if (pkt.type==INPUT_PAD_QUERY || pkt.type==INPUT_PAD_REMOVE || (pkt.type&255)==INPUT_PAD_STATE) {
+            if (!queue_gamepad(&worker,&pkt)) break;
+        } else if (pkt.type == INPUT_MOUSE_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_MOUSE_REPLY, 0, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
             /* A release the guest refused, or one inherited from the last
@@ -692,7 +803,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 reply.param1 = INPUT_MOUSE_NORMALIZED_VERSION;
             else if (pkt.param1 >= INPUT_MOUSE_VERSION)
                 reply.param1 = INPUT_MOUSE_VERSION;
-            if (send_full(c, &reply, (int)sizeof(reply)) != (int)sizeof(reply))
+            if (!input_reply(&worker, &reply))
                 break;
             mouse_version = reply.param1;
         } else if (pkt.type == INPUT_MOUSE_FOCUS) {
@@ -744,7 +855,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 reply.param1 = (UINT32)(point.x - rect.left);
                 reply.param2 = (UINT32)(point.y - rect.top);
             }
-            if (send_full(c, &reply, (int)sizeof(reply)) != (int)sizeof(reply))
+            if (!input_reply(&worker, &reply))
                 break;
         } else if (pkt.type == INPUT_KEYBOARD_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_KEYBOARD_REPLY, 1, pkt.param2, 0};
@@ -753,7 +864,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
                 reply.param1 = INPUT_KEYBOARD_VERSION;
             if (reply.param1 != keyboard_version)
                 release_physical_keys(&keys);
-            if (send_full(c, &reply, (int)sizeof(reply)) != (int)sizeof(reply)) {
+            if (!input_reply(&worker, &reply)) {
                 input_log("Failed to send keyboard reply.");
                 break;
             }
@@ -771,6 +882,7 @@ static void handle_conn(AsbConn *c, UINT *pending_buttons)
     release_physical_keys(&keys);
     release_mouse_buttons(&displays, displays.buttons);
     *pending_buttons = displays.buttons;
+    stop_gamepads(&worker);
 }
 
 /* ---- Main: listen on the input channel, accept connections ---- */
@@ -779,6 +891,7 @@ int main(void)
 {
     AsbListener *l;
     UINT pending_buttons = 0;
+    BOOL waiting_for_release = FALSE;
 
     if (!initialize_dpi_awareness()) return 1;
 
@@ -803,6 +916,24 @@ int main(void)
     for (;;) {
         AsbConn *c = asb_accept(l, -1);
         if (!c) {
+            Sleep(100);
+            continue;
+        }
+        /* An absent optional driver is normal except during recovery. Its
+           temporary disappearance during restart cannot prove a release. */
+        Pads probe={INVALID_HANDLE_VALUE};
+        if (open_pads(&probe)) {
+            CloseHandle(probe.handle);
+            waiting_for_release=FALSE;
+        } else if (probe.probeError==ERROR_BUSY) {
+            /* Neutral reports completed, but the old port is still attached. */
+            waiting_for_release=FALSE;
+        } else if (probe.probeError==ERROR_RETRY) {
+            if (!waiting_for_release) input_log("Waiting for virtual gamepad release or device restart.");
+            waiting_for_release=TRUE;
+        }
+        if (waiting_for_release) {
+            asb_close(c);
             Sleep(100);
             continue;
         }
