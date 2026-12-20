@@ -17,6 +17,7 @@
 #include "headless_vm.h"
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "vm_mappings.h"
 #include "gpu_enum.h"
 #include "cuda_update.h"
 #include "gpu_delivery.h"
@@ -1412,6 +1413,7 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
             vm_ssh_proxy_stop(instance);
             vm_agent_stop(instance);
             idd_probe_stop(instance);
+            asb_mappings_vm_stopped(instance->unique_id);
             asb_log(L"VM \"%s\" exited (event=0x%08X).", instance->name, event);
 
             asb_vm_cleanup_network(instance);
@@ -2935,6 +2937,7 @@ ASB_API HRESULT asb_init(void)
 
     g_config_load_failed = FALSE;
     load_vm_list();
+    asb_mappings_load();
     scan_templates();
 
     if (g_vm_count > 0) asb_log(L"Loaded %d VM(s) from config.", g_vm_count);
@@ -3929,6 +3932,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.hardware_version, ARRAYSIZE(args->config.hardware_version), inst->hardware_version);
         wcscpy_s(args->config.hardware_sku, ARRAYSIZE(args->config.hardware_sku), inst->hardware_sku);
         args->config.guest_isolation_off = inst->guest_isolation_off;
+        args->config.vsmb_device = asb_mappings_count(inst->unique_id) > 0;
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
         args->config.ssh_enabled = inst->ssh_enabled;
@@ -4126,7 +4130,11 @@ static HRESULT delete_instance(AsbVm vm,BOOL template_resource)
 
 ASB_API HRESULT asb_vm_delete(AsbVm vm)
 {
-    return delete_instance(vm,FALSE);
+    int idx = vm_index_of(vm);
+    UINT64 id = idx >= 0 ? VM_AT(idx).unique_id : 0;
+    HRESULT hr = delete_instance(vm,FALSE);
+    if (SUCCEEDED(hr) && id) asb_mappings_forget(id);
+    return hr;
 }
 
 /* ---- VM Queries ---- */
@@ -4378,6 +4386,95 @@ ASB_API DWORD asb_vm_ssh_port(AsbVm vm)
 static BOOL vm_config_editable(const VmInstance *vm)
 {
     return vm->install_complete && !vm->running && !vm->starting && !vm->building_vhdx;
+}
+
+/* Resolve a folder to its final path (following junctions) for overlap checks. */
+static void final_folder(const wchar_t *in, wchar_t *out, size_t chars)
+{
+    wchar_t buf[MAX_PATH + 8];
+    HANDLE h;
+    out[0] = 0;
+    h = CreateFileW(in, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) { wcsncpy_s(out, chars, in, _TRUNCATE); return; }
+    if (GetFinalPathNameByHandleW(h, buf, ARRAYSIZE(buf), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) &&
+        !wcsncmp(buf, L"\\\\?\\", 4))
+        wcsncpy_s(out, chars, buf + 4, _TRUNCATE);
+    else
+        wcsncpy_s(out, chars, in, _TRUNCATE);
+    CloseHandle(h);
+}
+
+/* Mapped folders can only change while the VM is stopped. The new list replaces the
+   old one; host folders may not overlap App Sandbox's data, the app or any VM's disk. */
+ASB_API HRESULT asb_vm_set_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
+                                          wchar_t *error, size_t error_chars)
+{
+    static wchar_t roots[ASB_MAX_VMS + 2][MAX_PATH];
+    const wchar_t *root_ptrs[ASB_MAX_VMS + 2];
+    AsbMapping items[ASB_MAX_MAPPINGS];
+    wchar_t base[MAX_PATH], path[MAX_PATH];
+    int idx = vm_index_of(vm), nroots = 0;
+    HRESULT hr;
+    if (error && error_chars) error[0] = 0;
+    if (idx < 0 || count < 0 || count > ASB_MAX_MAPPINGS || (count && !list)) return E_INVALIDARG;
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
+    if (_wcsicmp(VM_AT(idx).os_type, L"Windows")) return E_NOTIMPL;
+    for (int i = 0; i < count; i++) {
+        ZeroMemory(&items[i], sizeof(items[i]));
+        if (!list[i].host_path || !list[i].guest_path) return E_INVALIDARG;
+        wcsncpy_s(items[i].host_path, MAX_PATH, list[i].host_path, _TRUNCATE);
+        wcsncpy_s(items[i].guest_path, ASB_MAPPING_GUEST_MAX, list[i].guest_path, _TRUNCATE);
+        items[i].read_only = list[i].read_only;
+    }
+    config_lock();
+    if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH)) wcscpy_s(base, MAX_PATH, L"C:\\ProgramData");
+    swprintf_s(path, MAX_PATH, L"%s\\AppSandbox", base);
+    final_folder(path, roots[nroots++], MAX_PATH);
+    if (GetModuleFileNameW(g_dll_module, path, MAX_PATH)) {
+        wchar_t *slash = wcsrchr(path, L'\\');
+        if (slash) *slash = 0;
+        final_folder(path, roots[nroots++], MAX_PATH);
+    }
+    for (int i = 0; i < g_vm_count && nroots < ARRAYSIZE(roots); i++) {
+        wchar_t *slash;
+        wcsncpy_s(path, MAX_PATH, VM_AT(i).vhdx_path, _TRUNCATE);
+        slash = wcsrchr(path, L'\\');
+        if (!slash) continue;
+        *slash = 0;
+        final_folder(path, roots[nroots++], MAX_PATH);
+    }
+    for (int i = 0; i < nroots; i++) root_ptrs[i] = roots[i];
+    hr = asb_mappings_set(VM_AT(idx).unique_id, items, count, root_ptrs, nroots, error, error_chars);
+    config_unlock();
+    if (SUCCEEDED(hr)) notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return hr;
+}
+
+ASB_API int asb_vm_mapped_folder_count(AsbVm vm)
+{
+    int idx = vm_index_of(vm);
+    return idx < 0 ? 0 : asb_mappings_count(VM_AT(idx).unique_id);
+}
+
+/* Copies one mapping; host_path and guest_path need MAX_PATH characters. state is
+   0 stopped, 1 applying, 2 active, 3 failed; reason (160 characters) explains a failure. */
+ASB_API BOOL asb_vm_mapped_folder(AsbVm vm, int index, wchar_t *host_path, wchar_t *guest_path,
+                                  BOOL *read_only, int *state, wchar_t *reason, size_t reason_chars)
+{
+    AsbMapping items[ASB_MAX_MAPPINGS];
+    int idx = vm_index_of(vm), n;
+    if (idx < 0) return FALSE;
+    n = asb_mappings_get(VM_AT(idx).unique_id, items, ASB_MAX_MAPPINGS);
+    if (index < 0 || index >= n) return FALSE;
+    if (host_path) wcscpy_s(host_path, MAX_PATH, items[index].host_path);
+    if (guest_path) wcscpy_s(guest_path, MAX_PATH, items[index].guest_path);
+    if (read_only) *read_only = items[index].read_only;
+    {
+        AsbMappingState s = asb_mappings_state(VM_AT(idx).unique_id, index, reason, reason_chars);
+        if (state) *state = (int)s;
+    }
+    return TRUE;
 }
 
 ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name)

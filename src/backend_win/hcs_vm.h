@@ -58,6 +58,7 @@ typedef struct {
     wchar_t hardware_version[65];      /* SMBIOS system version */
     wchar_t hardware_sku[65];          /* SMBIOS system SKU number */
     BOOL    guest_isolation_off;       /* TRUE = no guest state isolation and no TPM, so the names above reach the guest */
+    BOOL    vsmb_device;               /* TRUE = add an empty VirtualSmb device for mapped folders (Windows only) */
 } VmConfig;
 
 /* Runtime state of a VM */
@@ -162,6 +163,12 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance);
 
 /* Start a previously created VM. */
 HRESULT hcs_start_vm(VmInstance *instance);
+
+/* Apply one HcsModifyComputeSystem request to a running VM. */
+HRESULT hcs_modify_vm(VmInstance *instance, const wchar_t *request);
+
+/* Grant the VM's worker process access to a host path (HcsGrantVmAccess). */
+HRESULT hcs_grant_vm_access(const wchar_t *vm_name, const wchar_t *path);
 
 /* Graceful shutdown. */
 HRESULT hcs_stop_vm(VmInstance *instance);

@@ -239,6 +239,20 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
 ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter);
 
+/* Mapped folders (Windows guests): host folders shown in the guest as local folders.
+   Set only while the VM is stopped; the list replaces the previous one. */
+typedef struct {
+    const wchar_t *host_path;
+    const wchar_t *guest_path;
+    BOOL           read_only;
+} AsbMappedFolder;
+#define ASB_MAX_MAPPED_FOLDERS 16
+ASB_API HRESULT asb_vm_set_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
+                                          wchar_t *error, size_t error_chars);
+ASB_API int     asb_vm_mapped_folder_count(AsbVm vm);
+ASB_API BOOL    asb_vm_mapped_folder(AsbVm vm, int index, wchar_t *host_path, wchar_t *guest_path,
+                                     BOOL *read_only, int *state, wchar_t *reason, size_t reason_chars);
+
 /* Hardware identity. field is one of the ASB_HARDWARE_ values.
    asb_hardware_field_json_name gives a field's API name ("hardwareUuid", ...).
    asb_validate_hardware_value returns NULL for a usable value, or the reason

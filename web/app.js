@@ -135,6 +135,7 @@ window.onHostMessage = function(msg) {
         case 'hostInfo':      updateHostInfo(msg); break;
         case 'browseResult':  onBrowseResult(msg.path); break;
         case 'diskDirectoryBrowseResult': onDiskDirectoryBrowseResult(msg.path); break;
+        case 'mappedFolderBrowseResult': onMappedFolderBrowseResult(msg.row, msg.path); break;
         case 'diskSpace':     onDiskSpace(msg); break;
         case 'vmEditResult':
             if (pendingVmEdit && pendingVmEdit.requestId === msg.requestId) {
@@ -1102,6 +1103,15 @@ function updateStatusCell(td, vm) {
         label = 'Stopped';
     }
 
+    var mapped = vm.running && !vm.isTemplate ? (vm.mappedFolders || []) : [];
+    td.title = mapped.length ? 'Mapped folders:\n' + mapped.map(function(f) {
+        var state = { applying: 'connecting', active: 'connected', failed: 'failed' }[f.status] || 'waiting';
+        return f.guestPath + ' \u2190 ' + f.hostPath + (f.readOnly ? ' (read-only): ' : ' (read-write): ') + state +
+            (f.status === 'failed' && f.reason ? ' \u2014 ' + f.reason : '');
+    }).join('\n') : '';
+    if (!needsSpinner && mapped.some(function(f) { return f.status === 'failed'; }))
+        label += ' \u00B7 folder mapping failed';
+
     td.className = className;
 
     var existingSpinner = td.querySelector('.spinner');
@@ -1256,7 +1266,7 @@ function renderVmTable() {
             vm.running, vm.starting, vm.buildingVhdx, vm.shuttingDown, vm.agentOnline,
             vm.agentVersion, vm.protected,
             vm.installComplete, vm.isTemplate,
-            vm.sshEnabled, vm.sshState, vm.sshPort,
+            vm.sshEnabled, vm.sshState, vm.sshPort, JSON.stringify(vm.mappedFolders || []),
             vm.osType, vm.osName, vm.ramMb, vm.hddGb, vm.cpuCores,
             vm.shrinkTarget, vm.diskNotice, vm.shrinkReady,
             vm.gpuMode, vm.gpuId, vm.gpuName, vm.networkMode,
@@ -1539,6 +1549,10 @@ function openEditVmModal(idx) {
         input.value = vm[field[0]] || '';
     });
     document.getElementById('edit-hw-isolation').checked = vm.guestStateIsolation !== false;
+    var mappedSection = document.getElementById('edit-mf-section');
+    mappedSection.style.display = vm.osType === 'windows11' ? '' : 'none';
+    mappedSection.open = mappedFoldersOf(vm).length > 0;
+    renderMappedFolderRows(mappedFoldersOf(vm));
     var hardwareNote = document.getElementById('edit-hw-note');
     if (!hardwareNote.dataset.text) hardwareNote.dataset.text = hardwareNote.textContent;
     hardwareNote.textContent = vm.protected
@@ -1579,6 +1593,7 @@ function editVmValues() {
             values[field[0]] = document.getElementById('edit-' + field[1]).value.trim();
         });
         values.guestStateIsolation = document.getElementById('edit-hw-isolation').checked;
+        if (editVmState.initial.osType === 'windows11') values.mappedFolders = readMappedFolderRows();
     } else if (editVmState.initial.osType === 'windows11') {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
         if (values.gpuId === metalGpuId) values.gpuMemoryMb = metalMemoryValue('edit-');
@@ -1602,7 +1617,170 @@ function editVmValidationError(values) {
             if (hardwareError) return hardwareError;
         }
     }
+    if (values.mappedFolders) {
+        var mappedError = mappedFoldersError(values.mappedFolders);
+        if (!mappedError && values.mappedFolders.length && !(editVmState.initial.sshEnabled && editVmState.initial.sshDeployKey) &&
+            mappedFoldersKey(values.mappedFolders) !== mappedFoldersKey(editVmState.initial.mappedFolders))
+            mappedError = 'Mapped folders need SSH with the App Sandbox key, and this VM was created without it.';
+        if (mappedError) return mappedError;
+    }
     if (values.gpuMemoryMb !== undefined) return metalMemoryError('edit-') || '';
+    return '';
+}
+
+/* ---- Mapped folders (Windows guests) ---- */
+
+var MAX_MAPPED_FOLDERS = 16;
+
+function mappedFoldersOf(vm) {
+    return (vm.mappedFolders || []).map(function(f) {
+        return { hostPath: f.hostPath, guestPath: f.guestPath, readOnly: f.readOnly !== false };
+    });
+}
+
+function mappedFoldersKey(list) {
+    return JSON.stringify((list || []).map(function(f) { return [f.hostPath, f.guestPath, f.readOnly !== false]; }));
+}
+
+function renderMappedFolderRows(list) {
+    var container = document.getElementById('edit-mf-list');
+    container.textContent = '';
+    list.forEach(function(folder, row) {
+        var line = document.createElement('div');
+        line.className = 'mapped-folder-row';
+        var host = document.createElement('input');
+        host.type = 'text';
+        host.className = 'mf-host';
+        host.maxLength = 259;
+        host.placeholder = 'Host folder';
+        host.setAttribute('aria-label', 'Host folder ' + (row + 1));
+        host.spellcheck = false;
+        host.autocomplete = 'off';
+        host.value = folder.hostPath;
+        var browse = document.createElement('button');
+        browse.type = 'button';
+        browse.className = 'mf-browse';
+        browse.textContent = 'Browse…';
+        browse.setAttribute('aria-label', 'Browse for host folder ' + (row + 1));
+        browse.onclick = function() {
+            sendCmd('browseMappedFolder', { row: row, path: host.value.trim() });
+        };
+        var guest = document.createElement('input');
+        guest.type = 'text';
+        guest.className = 'mf-guest';
+        guest.maxLength = 199;
+        guest.placeholder = 'Guest folder, e.g. C:\\Shared';
+        guest.setAttribute('aria-label', 'Guest folder ' + (row + 1));
+        guest.spellcheck = false;
+        guest.autocomplete = 'off';
+        guest.value = folder.guestPath;
+        var roLabel = document.createElement('label');
+        var ro = document.createElement('input');
+        ro.type = 'checkbox';
+        ro.className = 'mf-ro';
+        ro.checked = folder.readOnly !== false;
+        roLabel.appendChild(ro);
+        roLabel.appendChild(document.createTextNode(' Read-only'));
+        var remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'mf-remove';
+        remove.textContent = 'Remove';
+        remove.setAttribute('aria-label', 'Remove mapped folder ' + (row + 1));
+        remove.onclick = function() { removeMappedFolderRow(row); };
+        /* An empty guest folder takes the host folder's name: G:\scdata -> C:\scdata. */
+        host.addEventListener('change', function() { suggestGuestFolder(host, guest); updateEditVmModal(); });
+        var hostLabel = document.createElement('span');
+        hostLabel.className = 'mf-label';
+        hostLabel.textContent = 'On this PC';
+        var guestLabel = document.createElement('span');
+        guestLabel.className = 'mf-label';
+        guestLabel.textContent = 'In the VM';
+        var top = document.createElement('div');
+        top.className = 'mf-line';
+        [hostLabel, host, browse].forEach(function(el) { top.appendChild(el); });
+        var bottom = document.createElement('div');
+        bottom.className = 'mf-line';
+        [guestLabel, guest, roLabel, remove].forEach(function(el) { bottom.appendChild(el); });
+        line.appendChild(top);
+        line.appendChild(bottom);
+        container.appendChild(line);
+    });
+    document.getElementById('edit-mf-add').disabled = list.length >= MAX_MAPPED_FOLDERS;
+}
+
+function readMappedFolderRows() {
+    return Array.prototype.map.call(document.querySelectorAll('#edit-mf-list .mapped-folder-row'), function(line) {
+        return {
+            hostPath: line.querySelector('.mf-host').value.trim(),
+            guestPath: line.querySelector('.mf-guest').value.trim(),
+            readOnly: line.querySelector('.mf-ro').checked
+        };
+    });
+}
+
+function addMappedFolderRow() {
+    if (!editVmState) return;
+    var list = readMappedFolderRows();
+    if (list.length >= MAX_MAPPED_FOLDERS) return;
+    list.push({ hostPath: '', guestPath: '', readOnly: true });
+    renderMappedFolderRows(list);
+    var hosts = document.querySelectorAll('#edit-mf-list .mf-host');
+    hosts[hosts.length - 1].focus();
+    updateEditVmModal();
+}
+
+function removeMappedFolderRow(row) {
+    if (!editVmState) return;
+    var list = readMappedFolderRows();
+    list.splice(row, 1);
+    renderMappedFolderRows(list);
+    var focus = document.querySelectorAll('#edit-mf-list .mf-host')[Math.min(row, list.length - 1)];
+    (focus || document.getElementById('edit-mf-add')).focus();
+    updateEditVmModal();
+}
+
+function onMappedFolderBrowseResult(row, path) {
+    if (!editVmState || !path) return;
+    var host = document.querySelectorAll('#edit-mf-list .mf-host')[row];
+    if (!host) return;
+    host.value = path;
+    suggestGuestFolder(host, document.querySelectorAll('#edit-mf-list .mf-guest')[row]);
+    updateEditVmModal();
+}
+
+function suggestGuestFolder(host, guest) {
+    if (!guest || guest.value.trim()) return;
+    var name = host.value.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+    if (name && name.indexOf(':') < 0) guest.value = 'C:\\' + name;
+}
+
+/* Outline the fields that keep the list from being saved. */
+function markMappedFolderFields() {
+    document.querySelectorAll('#edit-mf-list .mapped-folder-row').forEach(function(line) {
+        var host = line.querySelector('.mf-host'), guest = line.querySelector('.mf-guest');
+        var hostBad = !/^[A-Za-z]:\\./.test(host.value.trim());
+        var guestBad = !/^[A-Za-z]:\\./.test(guest.value.trim());
+        host.classList.toggle('mf-invalid', hostBad);
+        guest.classList.toggle('mf-invalid', guestBad);
+        host.setAttribute('aria-invalid', hostBad ? 'true' : 'false');
+        guest.setAttribute('aria-invalid', guestBad ? 'true' : 'false');
+    });
+}
+
+/* Quick checks only; App Sandbox checks each folder fully when it saves them. */
+function mappedFoldersError(list) {
+    var seen = {};
+    for (var i = 0; i < list.length; i++) {
+        var f = list[i];
+        var n = 'Mapped folder ' + (i + 1) + ': ';
+        if (!f.hostPath) return n + 'choose the folder on this PC.';
+        if (!f.guestPath) return n + 'enter the folder in the VM, for example C:\\Shared.';
+        if (!/^[A-Za-z]:\\./.test(f.hostPath)) return n + 'the host folder must be a full path such as D:\\Shared.';
+        if (!/^[A-Za-z]:\\./.test(f.guestPath)) return n + 'the guest folder must be a full path such as C:\\Shared.';
+        var key = f.guestPath.replace(/\\+$/, '').toLowerCase();
+        if (seen[key]) return n + 'another mapped folder already uses this guest folder.';
+        seen[key] = true;
+    }
     return '';
 }
 
@@ -1647,10 +1825,22 @@ function updateEditVmModal() {
             editVmState.initial.gpuId = vm.gpuId;
         }
     }
+    if (values.mappedFolders && mappedFoldersKey(vm.mappedFolders) !== mappedFoldersKey(editVmState.initial.mappedFolders)) {
+        var draftKey = mappedFoldersKey(values.mappedFolders);
+        if (draftKey !== mappedFoldersKey(editVmState.initial.mappedFolders) &&
+            draftKey !== mappedFoldersKey(vm.mappedFolders)) conflict = true;
+        else {
+            renderMappedFolderRows(mappedFoldersOf(vm));
+            editVmState.initial.mappedFolders = vm.mappedFolders;
+        }
+    }
     var disabled = !canEditVm(vm);
-    document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select').forEach(function(el) {
+    document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select, #edit-mf-section button').forEach(function(el) {
         el.disabled = !!disabled;
     });
+    markMappedFolderFields();
+    if (!disabled) document.getElementById('edit-mf-add').disabled =
+        document.querySelectorAll('#edit-mf-list .mapped-folder-row').length >= MAX_MAPPED_FOLDERS;
     if (vm.protected) {
         /* A protected VM keeps its hardware identity and its guest state isolation. */
         HARDWARE_EDIT_FIELDS.forEach(function(field) { document.getElementById('edit-' + field[1]).disabled = true; });
@@ -1753,6 +1943,11 @@ async function saveEditVm() {
             values.guestStateIsolation !== (vm.guestStateIsolation !== false))
             edits.push({ field: 'guestStateIsolation', value: String(values.guestStateIsolation) });
     }
+    var mappedChanged = !!values.mappedFolders &&
+        mappedFoldersKey(values.mappedFolders) !== mappedFoldersKey(draft.initial.mappedFolders) &&
+        mappedFoldersKey(values.mappedFolders) !== mappedFoldersKey(vm.mappedFolders);
+    /* First, so that a refused folder list leaves every other setting unchanged. */
+    if (mappedChanged) edits.unshift({ field: 'mappedFolders', mappedFolders: values.mappedFolders });
 
     if (values.hddGb < vm.hddGb) {
         if (edits.length) {
@@ -1784,7 +1979,8 @@ async function saveEditVm() {
             return;
         }
     }
-    if (memoryChanged) {
+    if (memoryChanged || mappedChanged) {
+        /* Wait for each result so a refused folder keeps the editor open. */
         for (const edit of edits) {
             var saved = await submitVmEdit(draft.id, edit, true);
             if (typeof saved === 'string') {

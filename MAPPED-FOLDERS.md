@@ -1,23 +1,42 @@
-# Persistent host folders for Windows guests
+# Mapped folders for Windows guests
 
-This proposal targets Windows guests on Windows hosts. A guest process should be able to build or render directly into an approved host folder without another virtual disk, guest disk expansion or a synchronized copy.
+A Windows VM can use folders on the host directly, so builds and renders write to host storage instead of the guest disk. Each mapping joins a host folder to a folder path in the guest, read-only or read-write.
 
-## Mapping contract
+## Setting up a mapping
 
-The VM editor and API should store the host directory, guest directory or drive letter and access mode against the persistent VM ID. Default to read-only. Show the actual connection state and any error for each mapping. An unavailable directory must never redirect writes to another location. Restore mappings after guest and host restarts in the identity and session that runs the workload.
+Mappings are edited in the VM's Edit window under **Mapped folders**, or through the API with `mappedFolders` in a VM edit request. They change only while the VM is stopped and take effect at its next start. A VM holds up to 16 mappings. New mappings are read-only until Read-only is cleared.
 
-The host controls the allowed roots and enforces write permissions. Reject escaping paths, links to outside objects, conflicting destinations and access across VMs. Test revocation with open handles. Report a pending removal until access ends. Never silently broaden permissions or firewall rules.
+App Sandbox checks each mapping when it is saved:
 
-## Transport decision
+- The host folder must exist on a local fixed drive. It cannot be a drive root, a link or a folder reached through a link, and it cannot contain or sit inside App Sandbox's data folder, its program folder or any VM's folder.
+- The guest folder must be a full path such as `C:\Shared`. It cannot be in `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData`, `Recovery`, `System Volume Information`, `Boot`, `EFI` or a top-level folder whose name starts with `$`, and it cannot be the `Users` folder itself. An existing guest folder must be empty.
+- No two mappings of a VM can overlap on the host or in the guest.
 
-First test Windows Sandbox style mapping using the [HCS VirtualSmb device](https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference#virtualsmb) and guest path projection. The existing GPU provisioning client copies files over Plan 9. Preserve those shares and the GPU startup sequence.
+The mappings are stored per VM in `%ProgramData%\AppSandbox\vms.cfg.mappings`.
 
-Require a write from the actual installed Windows guest that the host can read, followed by a host edit visible in the guest. A successful HCS start alone does not prove filesystem support. Compare other transports only if they meet the same isolation requirements. Prefer a faster alternative only with measured benefits and reliable recovery. Document each guest change as a separate command for owner approval before applying it.
+The folders are connected over the VM's SSH channel, so the VM needs SSH with the App Sandbox key. Each folder appears at its guest path once the VM has started and the key is deployed. While the VM runs, each mapping shows its state in the VM list: connecting, connected or failed with the reason.
 
-## Acceptance tests
+## How a folder is connected
 
-- Create, read, rename and delete files from the guest and verify the host results. Deny writes on read-only mappings. Deny access outside the selected roots, including through junctions and other VMs.
-- Exercise add, edit, removal, absent host storage, conflicting letters, guest reboot and host reboot. Check access from the actual development agent.
-- Check notifications in both directions, long paths and conflicting locks. Measure large sequential reads and writes, a many-file workload, and clean and incremental C++ builds against local guest and host baselines. Report file counts, sizes, elapsed times and throughput.
-- Verify that guest disk usage does not grow by the output size. Check GPU acceleration and rendering before and after mapping, including after reboot.
-- Record the chosen transport, limitations, measured results, guest commands and rollback steps before requesting merge.
+When a VM with mappings starts, App Sandbox adds the HCS `VirtualSmb` device. This is the virtual SMB device Windows Sandbox uses. Once the guest's SSH key is deployed, App Sandbox:
+
+1. grants the VM access to each host folder;
+2. adds an empty read-only share `k` (`ReadOnly`, `ShareRead`, `NoOplocks`) from the VM's `vsmb-empty` folder;
+3. adds one share per mapping: read-only shares use `ReadOnly`, `ShareRead`, `CacheIo` and `PseudoOplocks`, and read-write shares use the default options.
+
+In the guest, a PowerShell script runs once as SYSTEM through a one-time scheduled task. It removes the task and its own file after starting. It:
+
+1. starts the SMB redirector's vSMB instance;
+2. binds the instance to the VM's VMBus transport;
+3. holds a handle on the empty share `k` to keep the connection open;
+4. joins each share to its guest folder with the Windows Bind Filter, read-only where the mapping is read-only.
+
+Nothing is installed in the guest. The guest steps follow Microsoft's [hcsshim gcs-sidecar](https://github.com/microsoft/hcsshim/blob/main/internal/gcs-sidecar/vsmb.go), which keeps its handle on the empty `defaultEmptyShare` that [hcsshim](https://github.com/microsoft/hcsshim/blob/main/internal/uvm/create_wcow.go) adds with the same options. The folder binding follows [go-winio's bind filter](https://github.com/microsoft/go-winio/blob/main/pkg/bindfilter/bind_filter.go).
+
+## Behavior in the guest
+
+- A mapping applies to the whole VM: every guest account, including accounts without administrator rights, can read it, and can write to it when it is read-write.
+- The host enforces read-only mappings. The guest cannot create, change, rename or delete files in them.
+- Links on the host inside a mapped folder are not followed from the guest. The guest cannot create links in a mapped folder.
+- When Windows in the VM restarts, App Sandbox stops the VM. The next start connects the mappings again.
+- GPU-PV and its driver shares work alongside mapped folders.
