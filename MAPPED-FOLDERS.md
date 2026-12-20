@@ -12,6 +12,8 @@ App Sandbox checks each mapping when it is saved:
 - The guest folder must be a full path such as `C:\Shared`. It cannot be in `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData`, `Recovery`, `System Volume Information`, `Boot`, `EFI` or a top-level folder whose name starts with `$`, and it cannot be the `Users` folder itself.
 - No two mappings of a VM can overlap on the host or in the guest.
 
+A new VM's disk location cannot be inside the host folder of any mapping.
+
 Two conditions are checked in the guest each time the VM starts, so a saved mapping can still fail then: the guest folder's parent folder must exist, and the guest folder, if it exists, must be empty.
 
 The mappings are stored per VM in `%ProgramData%\AppSandbox\vms.cfg.mappings`.
@@ -33,7 +35,7 @@ In the guest, a PowerShell script runs once as SYSTEM through a one-time schedul
 3. holds a handle on the empty share `k` to keep the connection open;
 4. joins each share to its guest folder with the Windows Bind Filter, read-only where the mapping is read-only.
 
-When a mapping fails after its share was added, the share stays attached to the VM until it stops. hcsshim also leaves direct-mapped shares in place, because removing one can break handles still open on it.
+Each share is checked again once added: if the VM has stopped, or the host path no longer names the folder that was checked, the share is removed before the guest can use it. When a mapping fails in the guest, its share stays attached to the VM until it stops. hcsshim also leaves direct-mapped shares in place, because removing one can break handles still open on it.
 
 Nothing is installed in the guest. The guest steps follow Microsoft's [hcsshim gcs-sidecar](https://github.com/microsoft/hcsshim/blob/main/internal/gcs-sidecar/vsmb.go), which keeps its handle on the empty `defaultEmptyShare` that [hcsshim](https://github.com/microsoft/hcsshim/blob/main/internal/uvm/create_wcow.go) adds with the same options. The folder binding follows [go-winio's bind filter](https://github.com/microsoft/go-winio/blob/main/pkg/bindfilter/bind_filter.go).
 

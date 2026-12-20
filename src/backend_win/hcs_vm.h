@@ -194,6 +194,7 @@ ASB_API void hcs_close_vm(VmInstance *instance);
 
 /* Close an HCS handle synchronously (safe to call during atexit). */
 void hcs_close_handle_sync(HCS_SYSTEM handle);
+HRESULT hcs_terminate_by_name(const wchar_t *name);
 
 /* Try to open an existing HCS compute system by name.
    If found and running, populates instance->handle and returns TRUE. */

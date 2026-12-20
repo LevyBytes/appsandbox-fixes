@@ -1792,6 +1792,8 @@ function updateEditVmModal() {
     if (!vm) { closeEditVmModal(); return; }
     document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
     setMetalMemoryVisibility('edit-', hostBridge.isMac && (editVmState.initial.osType === 'windows11' || editVmState.initial.osType === 'ubuntu2604lts') && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
+    /* Once a list cut short is seen, mapping edits stay off until the window is opened again. */
+    if (vm.mappedFoldersComplete === false) editVmState.initial.mappedFoldersComplete = false;
     var values = editVmValues();
     var conflict = false;
     var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores', hddGb: 'edit-hdd-size' };
@@ -1844,7 +1846,7 @@ function updateEditVmModal() {
     var mappedNote = document.getElementById('edit-mf-note');
     if (!mappedNote.dataset.text) mappedNote.dataset.text = mappedNote.textContent;
     mappedNote.textContent = mappedNote.dataset.text;
-    if (vm.mappedFoldersComplete === false) {
+    if (editVmState.initial.mappedFoldersComplete === false) {
         document.querySelectorAll('#edit-mf-section input, #edit-mf-section button').forEach(function(el) { el.disabled = true; });
         mappedNote.textContent = 'Not every mapped folder of this VM could be listed here, so they cannot be changed in this window.';
     } else if (!disabled) document.getElementById('edit-mf-add').disabled =

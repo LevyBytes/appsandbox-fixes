@@ -3087,6 +3087,9 @@ static const wchar_t *resolve_disk_directory(const wchar_t *name,
     } else if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
         return L"Disk storage location must be a folder.";
     }
+    /* A mapped host folder is shared with its VM; a VM folder inside it would be too. */
+    if (asb_mappings_cover_path(parent))
+        return L"Disk storage location is inside a mapped folder of a VM. Choose another location.";
     swprintf_s(vm_dir, MAX_PATH, L"%s%s%s", parent,
         parent[wcslen(parent) - 1] == L'\\' ? L"" : L"\\", name);
     attrs = GetFileAttributesW(vm_dir);
@@ -4015,12 +4018,23 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
 {
     VmInstance *inst;
     HRESULT hr;
+    BOOL no_handle;
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
     if (VM_AT(idx).starting || VM_AT(idx).building_vhdx) return E_ACCESSDENIED;
     inst = &VM_AT(idx);
 
     if (!inst->running) { asb_log(L"VM \"%s\" is not running.", inst->name); return S_FALSE; }
+    /* After a reconnect that found the VM only by enumeration there is no handle: open it by
+       name to terminate it, and report a failure rather than a stop that did not happen. */
+    no_handle = !inst->handle;
+    if (no_handle) {
+        hr = hcs_terminate_by_name(inst->name);
+        if (FAILED(hr)) {
+            asb_log(L"Error: VM \"%s\" could not be opened to stop it (0x%08X).", inst->name, hr);
+            return hr;
+        }
+    }
 
     inst->running = FALSE;
     inst->shutdown_requested = FALSE;
@@ -4037,9 +4051,11 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
 
     asb_log(L"Force stopping VM \"%s\"...", inst->name);
     InterlockedExchange(&inst->shrink_clean, FALSE);
-    hr = hcs_terminate_vm(inst);
-    if (FAILED(hr))
-        asb_log(L"Error: Terminate failed (0x%08X)", hr);
+    if (!no_handle) {
+        hr = hcs_terminate_vm(inst);
+        if (FAILED(hr))
+            asb_log(L"Error: Terminate failed (0x%08X)", hr);
+    }
 
     hcs_close_vm(inst);
 

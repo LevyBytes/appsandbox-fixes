@@ -149,7 +149,7 @@ static const char ASB_VSMB_DEPLOY_PS1[] =
     "$task = \"AppSandbox-vsmb-$id\"\n"
     "schtasks /Create /TN $task /RU SYSTEM /SC ONCE /ST 23:59 /RL HIGHEST /F /TR \"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $p\" | Out-Null\n"
     "schtasks /Run /TN $task | Out-Null\n"
-    "for ($i = 0; $i -lt 60; $i++) { Start-Sleep 1; if ((Test-Path $st) -and (Select-String -LiteralPath $st -Pattern 'READY|ERROR' -Quiet)) { break } }\n"
+    "for ($i = 0; $i -lt 60; $i++) { Start-Sleep 1; if ((Test-Path $st) -and (Select-String -LiteralPath $st -Pattern '^\\S+ (READY$|ERROR )' -Quiet)) { break } }\n"
     "schtasks /Delete /TN $task /F | Out-Null\n"
     "Remove-Item $p -Force -ErrorAction SilentlyContinue\n"
     "if (Test-Path $st) { Get-Content $st } else { 'ERROR keeper did not start' }\n"

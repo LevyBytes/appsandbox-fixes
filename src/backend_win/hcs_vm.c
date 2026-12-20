@@ -841,6 +841,25 @@ void hcs_destroy_stale(const wchar_t *name)
     pump_sleep(2000);
 }
 
+/* Terminate a compute system App Sandbox holds no handle to, opened by name for the call. */
+HRESULT hcs_terminate_by_name(const wchar_t *name)
+{
+    HCS_SYSTEM sys = NULL;
+    HCS_OPERATION op;
+    HRESULT hr;
+    if (!g_hcs_dll || !pfnOpen || !pfnTerminate || !pfnClose) return E_NOT_VALID_STATE;
+    hr = pfnOpen(name, GENERIC_ALL, &sys);
+    if (FAILED(hr) || !sys) return FAILED(hr) ? hr : E_HANDLE;
+    op = pfnCreateOp(NULL, NULL);
+    if (op) {
+        hr = pfnTerminate(sys, op, NULL);
+        hr = hcs_exec_and_wait(hr, op);
+    } else {
+        hr = E_OUTOFMEMORY;
+    }
+    pfnClose(sys);
+    return hr;
+}
 /* Try to open an existing HCS compute system by name.
    If found and running, populates instance->handle and returns TRUE.
    If not found or not running, returns FALSE. */

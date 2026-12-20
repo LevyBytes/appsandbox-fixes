@@ -187,6 +187,26 @@ static BOOL paths_overlap(const wchar_t *a, const wchar_t *b)
     return path_within(a, b) || path_within(b, a);
 }
 
+BOOL asb_mappings_cover_path(const wchar_t *folder)
+{
+    wchar_t real[MAX_PATH + 8];
+    const wchar_t *check = folder;
+    BOOL covered = FALSE;
+    HANDLE h = CreateFileW(folder, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD n = GetFinalPathNameByHandleW(h, real, ARRAYSIZE(real), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(h);
+        if (n && n < ARRAYSIZE(real) && !wcsncmp(real, L"\\\\?\\", 4)) check = real + 4;
+    }
+    AcquireSRWLockShared(&g_lock);
+    for (int v = 0; v < ASB_MAX_VMS && !covered; v++)
+        for (int i = 0; i < g_maps[v].count && !covered; i++)
+            covered = path_within(check, g_maps[v].items[i].host_path);
+    ReleaseSRWLockShared(&g_lock);
+    return covered;
+}
+
 static void set_error(wchar_t *error, size_t chars, const wchar_t *fmt, ...)
 {
     va_list ap;
@@ -450,6 +470,32 @@ static BOOL host_still_valid(const wchar_t *saved, wchar_t *error, size_t error_
     return ok;
 }
 
+/* The folder's file ID, to tell whether a path still names the same folder. */
+static BOOL folder_id(const wchar_t *path, FILE_ID_INFO *id)
+{
+    BOOL ok;
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    ok = GetFileInformationByHandleEx(h, FileIdInfo, id, sizeof(*id));
+    CloseHandle(h);
+    return ok;
+}
+
+/* Remove a share this worker added before the guest bound it. hcsshim's removeVSMB
+   (internal/uvm/vsmb.go) keeps direct-mapped shares only because removal breaks handles
+   the guest has open on them; no guest handle exists yet here. */
+static void remove_share(VmInstance *vm, const wchar_t *name)
+{
+    wchar_t request[256];
+    HRESULT hr;
+    swprintf_s(request, ARRAYSIZE(request),
+        L"{\"ResourcePath\":\"VirtualMachine/Devices/VirtualSmb/Shares\",\"RequestType\":\"Remove\","
+        L"\"Settings\":{\"Name\":\"%s\"}}", name);
+    hr = hcs_modify_vm(vm, request);
+    if (FAILED(hr)) ui_log(L"Mapped folders: share %s could not be removed (0x%08X).", name, hr);
+}
+
 /* Run one command in the guest over the VM's SSH channel (stdin closed at once) and
    collect its output; stderr is appended after a "STDERR:" line. */
 static DWORD run_guest_command(VmInstance *vm, const wchar_t *command, DWORD timeout_ms, char **output)
@@ -604,12 +650,17 @@ static DWORD WINAPI activate_thread(void *param)
     }
 
     for (int i = 0; i < count; i++) {
-        wchar_t path_esc[MAX_PATH * 2], request[MAX_PATH * 2 + 512];
+        wchar_t path_esc[MAX_PATH * 2], request[MAX_PATH * 2 + 512], share[32];
         char guest[ASB_MAPPING_GUEST_MAX * 3], line[ASB_MAPPING_GUEST_MAX * 3 + 16];
         HRESULT hr;
-        wchar_t why[REASON_CHARS];
+        wchar_t why[REASON_CHARS] = L"";
+        FILE_ID_INFO checked, attached;
+        /* The share name carries this start's generation, so a share a stale worker adds to a
+           later start never takes the place of that start's own share. */
+        swprintf_s(share, ARRAYSIZE(share), L"m%dg%ld", i, a->generation);
         if (!(vm = live_vm(a))) goto out;
-        if (!host_still_valid(items[i].host_path, why, ARRAYSIZE(why))) {
+        if (!host_still_valid(items[i].host_path, why, ARRAYSIZE(why)) || !folder_id(items[i].host_path, &checked)) {
+            if (!why[0]) wcscpy_s(why, ARRAYSIZE(why), L"The host folder could not be opened.");
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, why);
             continue;
         }
@@ -618,8 +669,8 @@ static DWORD WINAPI activate_thread(void *param)
         json_escape_path(items[i].host_path, path_esc, ARRAYSIZE(path_esc));
         swprintf_s(request, ARRAYSIZE(request),
             L"{\"ResourcePath\":\"VirtualMachine/Devices/VirtualSmb/Shares\",\"RequestType\":\"Add\","
-            L"\"Settings\":{\"Name\":\"m%d\",\"Path\":\"%s\",\"Options\":%s}}",
-            i, path_esc, items[i].read_only
+            L"\"Settings\":{\"Name\":\"%s\",\"Path\":\"%s\",\"Options\":%s}}",
+            share, path_esc, items[i].read_only
                 ? L"{\"ReadOnly\":true,\"ShareRead\":true,\"CacheIo\":true,\"PseudoOplocks\":true}" : L"{}");
         hr = hcs_modify_vm(vm, request);
         if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && hr != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)) {
@@ -627,8 +678,20 @@ static DWORD WINAPI activate_thread(void *param)
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
             continue;
         }
+        /* Checked again once added: the VM is still this start, and the path still names the
+           folder that was checked. Otherwise the share goes before the guest can bind it. */
+        if (!live_vm(a)) { remove_share(vm, share); goto out; }
+        why[0] = 0;
+        if (!host_still_valid(items[i].host_path, why, ARRAYSIZE(why)) || !folder_id(items[i].host_path, &attached) ||
+            checked.VolumeSerialNumber != attached.VolumeSerialNumber ||
+            memcmp(&checked.FileId, &attached.FileId, sizeof(checked.FileId))) {
+            remove_share(vm, share);
+            set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED,
+                      why[0] ? why : L"The host folder changed while it was being connected.");
+            continue;
+        }
         WideCharToMultiByte(CP_UTF8, 0, items[i].guest_path, -1, guest, sizeof(guest), NULL, NULL);
-        sprintf_s(line, sizeof(line), "m%d|%s|%d\n", i, guest, items[i].read_only ? 1 : 0);
+        sprintf_s(line, sizeof(line), "%S|%s|%d\n", share, guest, items[i].read_only ? 1 : 0);
         strcat_s(lines, sizeof(lines), line);
         sent[i] = TRUE;
     }

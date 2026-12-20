@@ -57,3 +57,7 @@ void asb_mappings_activate(VmInstance *vm);
 
 /* Clear runtime state when a VM stops. */
 void asb_mappings_vm_stopped(UINT64 vm_id);
+
+/* TRUE when folder (an existing folder is resolved to its real path) is inside, or is,
+   the host folder of any saved mapping of any VM. */
+BOOL asb_mappings_cover_path(const wchar_t *folder);
