@@ -477,8 +477,8 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_array_begin(jb, L"mappedFolders");
     {
         static const wchar_t *states[] = { L"stopped", L"applying", L"active", L"failed" };
-        int n = asb_vm_mapped_folder_count(asb_vm_get(i));
-        for (int m = 0; m < n; m++) {
+        int n = asb_vm_mapped_folder_count(asb_vm_get(i)), m;
+        for (m = 0; m < n; m++) {
             wchar_t host[MAX_PATH], guest[MAX_PATH], reason[160];
             BOOL read_only = FALSE;
             int state = 0;
@@ -495,8 +495,10 @@ static void build_vm_json(JsonBuilder *jb, int i)
             jb_string(jb, L"reason", reason);
             jb_object_end(jb);
         }
+        jb_array_end(jb);
+        /* A list cut short for space says so; the editor then refuses to save it back. */
+        jb_bool(jb, L"mappedFoldersComplete", m == n);
     }
-    jb_array_end(jb);
 
     /* Snapshot tree */
     {

@@ -5,6 +5,7 @@
 #include "headless_ssh.h"
 #include "asb_core.h"
 #include "ui.h"
+#include "asb_events.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,11 +18,15 @@ typedef struct {
     AsbMapping      items[ASB_MAX_MAPPINGS];
     AsbMappingState state[ASB_MAX_MAPPINGS];
     wchar_t         reason[ASB_MAX_MAPPINGS][REASON_CHARS];
-    LONG            generation;   /* bumped when the VM stops; stale activations are dropped */
+    LONG            generation;   /* new value when the list changes or the VM stops */
 } VmMappings;
 
 static VmMappings g_maps[ASB_MAX_VMS];
 static SRWLOCK    g_lock = SRWLOCK_INIT;
+/* Source of every generation value. One counter for all VMs, so a value is never reused:
+   an activation holds the value it started with, and any stop, change or deletion of the
+   VM's list makes that value stale. */
+static volatile LONG g_epoch;
 
 /* ---- storage ---- */
 
@@ -159,7 +164,7 @@ void asb_mappings_vm_stopped(UINT64 vm_id)
     {
         VmMappings *m = find_slot(vm_id, FALSE);
         if (m) {
-            m->generation++;
+            m->generation = InterlockedIncrement(&g_epoch);
             for (int i = 0; i < ASB_MAX_MAPPINGS; i++) { m->state[i] = ASB_MAPPING_STOPPED; m->reason[i][0] = 0; }
         }
     }
@@ -281,7 +286,7 @@ static BOOL normalize_guest(const wchar_t *in, wchar_t *out, wchar_t *error, siz
 
 HRESULT asb_mappings_set(UINT64 vm_id, const AsbMapping *list, int count,
                          const wchar_t *const *protected_roots, int protected_count,
-                         wchar_t *error, size_t error_chars)
+                         BOOL check_only, wchar_t *error, size_t error_chars)
 {
     AsbMapping clean[ASB_MAX_MAPPINGS];
     VmMappings *m, saved;
@@ -308,6 +313,7 @@ HRESULT asb_mappings_set(UINT64 vm_id, const AsbMapping *list, int count,
             }
         }
     }
+    if (check_only) return S_OK;
     AcquireSRWLockExclusive(&g_lock);
     m = find_slot(vm_id, count > 0);
     if (!m) {
@@ -322,7 +328,7 @@ HRESULT asb_mappings_set(UINT64 vm_id, const AsbMapping *list, int count,
         m->vm_id = vm_id;
         m->count = count;
         memcpy(m->items, clean, sizeof(AsbMapping) * (size_t)count);
-        m->generation = saved.generation + 1;
+        m->generation = InterlockedIncrement(&g_epoch);
     }
     if (!save_locked()) {
         *m = saved;
@@ -379,23 +385,69 @@ static void json_escape_path(const wchar_t *in, wchar_t *out, size_t chars)
 }
 
 typedef struct {
-    VmInstance *vm;
     UINT64      vm_id;
     LONG        generation;
 } ActivateArgs;
 
-/* Record a state for mapping index unless the VM stopped or the list changed meanwhile. */
+/* Record a state for mapping index unless the VM stopped or the list changed meanwhile,
+   then tell the UI and API to read the VM again. */
 static void set_state(UINT64 vm_id, LONG generation, int index, AsbMappingState s, const wchar_t *reason)
 {
+    BOOL changed = FALSE;
     AcquireSRWLockExclusive(&g_lock);
     {
         VmMappings *m = find_slot(vm_id, FALSE);
         if (m && m->generation == generation && index >= 0 && index < m->count) {
             m->state[index] = s;
             wcsncpy_s(m->reason[index], REASON_CHARS, reason ? reason : L"", _TRUNCATE);
+            changed = TRUE;
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
+    if (changed) asb_events_changed();
+}
+
+/* The VM that started this activation, or NULL once it stopped, was deleted or its list
+   changed. Checked before every host grant, share and guest command, so a slow worker
+   never acts on a later boot or on another VM that reused the record. */
+static VmInstance *live_vm(const ActivateArgs *a)
+{
+    BOOL current;
+    VmInstance *vm;
+    AcquireSRWLockShared(&g_lock);
+    {
+        VmMappings *m = find_slot(a->vm_id, FALSE);
+        current = m && m->generation == a->generation;
+    }
+    ReleaseSRWLockShared(&g_lock);
+    if (!current) return NULL;
+    vm = asb_find_vm_by_id(a->vm_id);
+    return vm && vm->running ? vm : NULL;
+}
+
+/* At activation, the saved host folder must still be the same real folder outside App
+   Sandbox's own folders: nothing may have replaced it with a link, or created an App
+   Sandbox or VM folder inside it, since it was saved. */
+static BOOL host_still_valid(const wchar_t *saved, wchar_t *error, size_t error_chars)
+{
+    static wchar_t roots[ASB_MAX_VMS + 2][MAX_PATH];
+    static SRWLOCK roots_lock = SRWLOCK_INIT;
+    wchar_t now[MAX_PATH];
+    BOOL ok;
+    if (!normalize_host(saved, now, error, error_chars)) return FALSE;
+    if (_wcsicmp(now, saved)) { set_error(error, error_chars, L"Host folder %s now resolves to %s.", saved, now); return FALSE; }
+    AcquireSRWLockExclusive(&roots_lock);
+    {
+        int n = asb_core_protected_roots(roots, ARRAYSIZE(roots));
+        ok = TRUE;
+        for (int r = 0; r < n && ok; r++)
+            if (roots[r][0] && paths_overlap(now, roots[r])) {
+                set_error(error, error_chars, L"Host folder %s now overlaps App Sandbox's own files at %s.", now, roots[r]);
+                ok = FALSE;
+            }
+    }
+    ReleaseSRWLockExclusive(&roots_lock);
+    return ok;
 }
 
 /* Run one command in the guest over the VM's SSH channel (stdin closed at once) and
@@ -410,10 +462,11 @@ static DWORD run_guest_command(VmInstance *vm, const wchar_t *command, DWORD tim
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
     char *err_text = NULL;
     size_t err_used = 0;
+    UINT64 id = vm->unique_id;
 
     *output = NULL;
     ZeroMemory(&target, sizeof(target));
-    target.id = vm->unique_id;
+    target.id = id;
     target.runtime = vm->runtime_id;
     wcscpy_s(target.name, ARRAYSIZE(target.name), vm->name);
     wcscpy_s(target.os_type, ARRAYSIZE(target.os_type), vm->os_type);
@@ -421,11 +474,11 @@ static DWORD run_guest_command(VmInstance *vm, const wchar_t *command, DWORD tim
     target.ssh_port = vm->ssh_port;
     error = asb_ssh_open_ex(&target, command, FALSE, &session);
     if (error) return error;
-    (void)asb_ssh_write(vm->unique_id, session, NULL, 0, TRUE);   /* may already have finished */
+    (void)asb_ssh_write(id, session, NULL, 0, TRUE);   /* may already have finished */
     while (!error) {
         AsbSshOutput out;
         BOOL done;
-        error = asb_ssh_read(vm->unique_id, session, 5000, &out);
+        error = asb_ssh_read(id, session, 5000, &out);
         if (error) break;
         for (int k = 0; k < 2; k++) {
             const BYTE *bytes = k ? out.stderr_bytes : out.stdout_bytes;
@@ -446,7 +499,7 @@ static DWORD run_guest_command(VmInstance *vm, const wchar_t *command, DWORD tim
         if (error || done) break;
         if (GetTickCount64() > deadline) { error = WAIT_TIMEOUT; break; }
     }
-    asb_ssh_close(vm->unique_id, session);
+    asb_ssh_close(id, session);
     if (error == ERROR_NOT_FOUND) error = 0;   /* session already finished */
     if (!error && err_text) {
         size_t size = used + err_used + 16;
@@ -467,8 +520,9 @@ static DWORD run_guest_command(VmInstance *vm, const wchar_t *command, DWORD tim
 /* Deliver DEPLOY (as Base64) to a temporary guest file in chunks well below cmd.exe's
    8191-character line limit, then run and delete it. Only Base64 characters and fixed
    text reach the command line. */
-static DWORD run_guest(VmInstance *vm, const char *payload, char **output)
+static DWORD run_guest(const ActivateArgs *a, const char *payload, char **output)
 {
+    VmInstance *vm;
     enum { CHUNK = 6000 };
     wchar_t file[96], command[CHUNK + 512];
     size_t total = strlen(payload);
@@ -481,6 +535,7 @@ static DWORD run_guest(VmInstance *vm, const char *payload, char **output)
                g.Data1, g.Data2, g.Data3);
     for (size_t off = 0; off < total && !error; off += CHUNK) {
         size_t n = total - off < CHUNK ? total - off : CHUNK;
+        if (!(vm = live_vm(a))) return ERROR_CANCELLED;
         swprintf_s(command, ARRAYSIZE(command),
                    L"powershell.exe -NoProfile -NonInteractive -Command \"[IO.File]::%s('%s','%.*S')\"",
                    off ? L"AppendAllText" : L"WriteAllText", file, (int)n, payload + off);
@@ -495,6 +550,7 @@ static DWORD run_guest(VmInstance *vm, const char *payload, char **output)
                    L"iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($d)))", file);
         encoded = base64((const BYTE *)script, wcslen(script) * sizeof(wchar_t));
         if (!encoded) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!(vm = live_vm(a))) { free(encoded); return ERROR_CANCELLED; }
         swprintf_s(command, ARRAYSIZE(command),
                    L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %S", encoded);
         free(encoded);
@@ -506,7 +562,8 @@ static DWORD run_guest(VmInstance *vm, const char *payload, char **output)
 static DWORD WINAPI activate_thread(void *param)
 {
     ActivateArgs *a = param;
-    VmInstance *vm = a->vm;
+    VmInstance *vm;
+    wchar_t vm_name[ARRAYSIZE(((VmInstance *)0)->name)];
     AsbMapping items[ASB_MAX_MAPPINGS];
     BOOL sent[ASB_MAX_MAPPINGS] = {0};
     int count = asb_mappings_get(a->vm_id, items, ASB_MAX_MAPPINGS), active = 0;
@@ -514,6 +571,9 @@ static DWORD WINAPI activate_thread(void *param)
     char *keeper = NULL, *keeper_b64 = NULL, *deploy = NULL, *payload = NULL, *output = NULL, *raw = NULL;
     wchar_t reason[REASON_CHARS];
     DWORD error;
+
+    if (!(vm = live_vm(a))) goto out;
+    wcscpy_s(vm_name, ARRAYSIZE(vm_name), vm->name);
 
     /* The guest holds its keepalive handle on an empty read-only share, never on a user
        folder: hcsshim internal/uvm/create_wcow.go adds "defaultEmptyShare" the same way
@@ -547,7 +607,12 @@ static DWORD WINAPI activate_thread(void *param)
         wchar_t path_esc[MAX_PATH * 2], request[MAX_PATH * 2 + 512];
         char guest[ASB_MAPPING_GUEST_MAX * 3], line[ASB_MAPPING_GUEST_MAX * 3 + 16];
         HRESULT hr;
-        if (!vm->running) goto out;
+        wchar_t why[REASON_CHARS];
+        if (!(vm = live_vm(a))) goto out;
+        if (!host_still_valid(items[i].host_path, why, ARRAYSIZE(why))) {
+            set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, why);
+            continue;
+        }
         hr = hcs_grant_vm_access(vm->name, items[i].host_path);
         if (FAILED(hr)) ui_log(L"Mapped folder %s: VM access grant failed (0x%08X).", items[i].host_path, hr);
         json_escape_path(items[i].host_path, path_esc, ARRAYSIZE(path_esc));
@@ -577,7 +642,8 @@ static DWORD WINAPI activate_thread(void *param)
         for (int i = 0; i < count; i++) if (sent[i]) set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, L"Out of memory.");
         goto out;
     }
-    error = run_guest(vm, payload, &output);
+    error = run_guest(a, payload, &output);
+    if (error == ERROR_CANCELLED) goto out;   /* the VM stopped or its list changed */
     if (error) {
         swprintf_s(reason, ARRAYSIZE(reason), L"The guest could not be reached over SSH (error %lu). Mapped folders need SSH enabled in the VM.", error);
         for (int i = 0; i < count; i++) if (sent[i]) set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
@@ -623,8 +689,13 @@ static DWORD WINAPI activate_thread(void *param)
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
         }
     }
-    ui_log(L"Mapped folders for \"%s\": %d of %d active.", vm->name, active, count);
+    ui_log(L"Mapped folders for \"%s\": %d of %d active.", vm_name, active, count);
     if (active < count && raw) ui_log(L"Mapped folders guest output: %.600S", raw);
+    /* hcsshim does not remove a direct-mapped vSMB share either (internal/uvm/vsmb.go,
+       removeVSMB), so a share whose guest folder failed stays until the VM stops. */
+    for (int i = 0; i < count; i++)
+        if (sent[i] && asb_mappings_state(a->vm_id, i, NULL, 0) == ASB_MAPPING_FAILED)
+            ui_log(L"Mapped folder %s: the host share stays attached to \"%s\" until it stops.", items[i].host_path, vm_name);
 
 out:
     free(raw); free(output); free(payload); free(deploy); free(keeper_b64); free(keeper);
@@ -651,8 +722,12 @@ void asb_mappings_activate(VmInstance *vm)
     ReleaseSRWLockExclusive(&g_lock);
     if (!count) return;
     a = calloc(1, sizeof(*a));
-    if (!a) return;
-    a->vm = vm; a->vm_id = vm->unique_id; a->generation = generation;
-    thread = CreateThread(NULL, 0, activate_thread, a, 0, NULL);
-    if (thread) CloseHandle(thread); else free(a);
+    if (a) {
+        a->vm_id = vm->unique_id; a->generation = generation;
+        thread = CreateThread(NULL, 0, activate_thread, a, 0, NULL);
+        if (thread) { CloseHandle(thread); return; }
+        free(a);
+    }
+    for (int i = 0; i < count; i++)
+        set_state(vm->unique_id, generation, i, ASB_MAPPING_FAILED, L"App Sandbox could not start applying mapped folders.");
 }

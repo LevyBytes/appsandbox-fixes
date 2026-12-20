@@ -144,7 +144,7 @@ static const char ASB_VSMB_DEPLOY_PS1[] =
     "Get-ChildItem (Join-Path $env:windir 'Temp') -Filter 'asb-vsmb-keeper-*.ps1' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue\n"
     "$id = [guid]::NewGuid().ToString('N')\n"
     "$p = Join-Path $env:windir \"Temp\\asb-vsmb-keeper-$id.ps1\"\n"
-    "[IO.File]::WriteAllBytes($p, [Convert]::FromBase64String('__KEEPER_B64__'))\n"
+    "[IO.File]::WriteAllBytes($p, [byte[]](0xEF, 0xBB, 0xBF) + [Convert]::FromBase64String('__KEEPER_B64__'))\n"
     "Remove-Item $st -ErrorAction SilentlyContinue\n"
     "$task = \"AppSandbox-vsmb-$id\"\n"
     "schtasks /Create /TN $task /RU SYSTEM /SC ONCE /ST 23:59 /RL HIGHEST /F /TR \"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $p\" | Out-Null\n"

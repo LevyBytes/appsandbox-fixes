@@ -1,7 +1,8 @@
 #pragma once
 /* Mapped folders: host folders shown inside a Windows guest as local folders.
    The host adds one HCS VirtualSmb share per mapping after the VM starts; the guest
-   side is a PowerShell keeper started over the VM's SSH channel (vm_mappings_scripts.h).
+   side is a PowerShell keeper that SSH starts once per boot (vm_mappings_scripts.h); the
+   folders themselves travel over vSMB on VMBus.
    Mappings are kept per persistent VM ID in vms.cfg.mappings next to vms.cfg, so a
    host that does not know them cannot drop them when it rewrites vms.cfg. */
 #include <windows.h>
@@ -34,10 +35,16 @@ int asb_mappings_get(UINT64 vm_id, AsbMapping *out, int max);
 
 /* Validate and save a VM's full mapping list (count 0 clears it). protected_roots are
    host folders no mapping may equal, contain or sit inside (App Sandbox data, the app,
-   VM disk folders). On failure nothing changes and error holds the reason. */
+   VM disk folders). On failure nothing changes and error holds the reason. With
+   check_only the list is validated and nothing is saved. */
 HRESULT asb_mappings_set(UINT64 vm_id, const AsbMapping *list, int count,
                          const wchar_t *const *protected_roots, int protected_count,
-                         wchar_t *error, size_t error_chars);
+                         BOOL check_only, wchar_t *error, size_t error_chars);
+
+/* Folders no mapping may equal, contain or sit inside: App Sandbox's data folder, the
+   app's folder and every VM's folder, as final paths. Defined in asb_core.c; fills up
+   to max entries and returns the count. */
+int asb_core_protected_roots(wchar_t (*roots)[MAX_PATH], int max);
 
 /* Remove a deleted VM's mappings. */
 void asb_mappings_forget(UINT64 vm_id);

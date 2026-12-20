@@ -325,8 +325,8 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         v->guest_isolation_off ? "false" : "true");
     {
         static const char *states[] = { "stopped", "applying", "active", "failed" };
-        int n = asb_vm_mapped_folder_count((AsbVm)v);
-        for (int i = 0; i < n; i++) {
+        int n = asb_vm_mapped_folder_count((AsbVm)v), i;
+        for (i = 0; i < n; i++) {
             wchar_t host[MAX_PATH], guest[MAX_PATH], reason[160];
             BOOL read_only = FALSE;
             int state = 0;
@@ -342,8 +342,9 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
             pos = append_wstr(out, cap, pos, reason);
             pos += sprintf_s(out + pos, cap - pos, "}");
         }
+        /* A list cut short for space says so: a client must not save it back as the whole list. */
+        pos += sprintf_s(out + pos, cap - pos, "],\"mappedFoldersComplete\":%s}", i == n ? "true" : "false");
     }
-    pos += sprintf_s(out + pos, cap - pos, "]}");
     return pos;
 }
 
@@ -2037,17 +2038,18 @@ static int handle_request(PHTTP_REQUEST req)
                              "another VM already uses this hardware UUID");
                     return 0;
                 }
+                /* Mapped folders are checked here and saved after every other setting of the
+                   request succeeded, so a refused request leaves the saved list unchanged. */
+                static wchar_t map_storage[ASB_MAX_MAPPED_FOLDERS][2][MAX_PATH];
+                AsbMappedFolder map_list[ASB_MAX_MAPPED_FOLDERS];
+                int map_count = -1;   /* -1: the request leaves the list alone */
                 if (api_json_has_key(body, L"mappedFolders")) {
-                    /* Saved after every check above and before any other setting,
-                       so a rejected request changes nothing. */
-                    static wchar_t storage[ASB_MAX_MAPPED_FOLDERS][2][MAX_PATH];
-                    AsbMappedFolder folders[ASB_MAX_MAPPED_FOLDERS];
                     wchar_t reason[512] = {0};
                     char message[1024] = {0};
                     int folder_count = 0;
-                    const char *map_error = asb_api_read_mapped_folders(body, folders, &folder_count, storage);
+                    const char *map_error = asb_api_read_mapped_folders(body, map_list, &folder_count, map_storage);
                     if (map_error) { send_err(req->RequestId, 400, "Bad Request", "invalid_arg", map_error); return 0; }
-                    hr = asb_vm_set_mapped_folders(vm, folders, folder_count, reason, ARRAYSIZE(reason));
+                    hr = asb_vm_check_mapped_folders(vm, map_list, folder_count, reason, ARRAYSIZE(reason));
                     if (hr == E_NOTIMPL) {
                         send_err(req->RequestId, 409, "Conflict", "not_supported", "Mapped folders are available for Windows guests only.");
                         return 0;
@@ -2059,6 +2061,7 @@ static int handle_request(PHTTP_REQUEST req)
                                  "mapped_folders", message);
                         return 0;
                     }
+                    map_count = folder_count;
                 }
                 if (hdd_gb) {
                     hr = asb_vm_set_disk_size(vm, (DWORD)hdd_gb);
@@ -2106,6 +2109,18 @@ static int handle_request(PHTTP_REQUEST req)
                     if (hr == ASB_E_VM_PROTECTED) {
                         send_err(req->RequestId, 403, "Forbidden", "vm_protected",
                                  "this VM is protected; its guest state isolation cannot be changed");
+                        return 0;
+                    }
+                }
+                if (SUCCEEDED(hr) && map_count >= 0) {
+                    wchar_t reason[512] = {0};
+                    char reason8[1024] = {0}, message[1280] = {0};
+                    if (FAILED(asb_vm_set_mapped_folders(vm, map_list, map_count, reason, ARRAYSIZE(reason)))) {
+                        WideCharToMultiByte(CP_UTF8, 0, reason[0] ? reason : L"they could not be saved.", -1,
+                                            reason8, sizeof(reason8), NULL, NULL);
+                        _snprintf_s(message, sizeof(message), _TRUNCATE,
+                                    "The other settings in this request were saved; the mapped folders were not: %s", reason8);
+                        send_err(req->RequestId, 409, "Conflict", "mapped_folders", message);
                         return 0;
                     }
                 }

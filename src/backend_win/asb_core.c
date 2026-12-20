@@ -4032,6 +4032,8 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     vm_ssh_proxy_stop(inst);
     vm_agent_stop(inst);
     idd_probe_stop(inst);
+    /* running is already FALSE, so the exit callback returns early: reset mappings here. */
+    asb_mappings_vm_stopped(inst->unique_id);
 
     asb_log(L"Force stopping VM \"%s\"...", inst->name);
     InterlockedExchange(&inst->shrink_clean, FALSE);
@@ -4405,16 +4407,42 @@ static void final_folder(const wchar_t *in, wchar_t *out, size_t chars)
     CloseHandle(h);
 }
 
+int asb_core_protected_roots(wchar_t (*roots)[MAX_PATH], int max)
+{
+    wchar_t base[MAX_PATH], path[MAX_PATH];
+    int n = 0;
+    if (max < 2) return 0;
+    config_lock();
+    if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH)) wcscpy_s(base, MAX_PATH, L"C:\\ProgramData");
+    swprintf_s(path, MAX_PATH, L"%s\\AppSandbox", base);
+    final_folder(path, roots[n++], MAX_PATH);
+    if (GetModuleFileNameW(g_dll_module, path, MAX_PATH)) {
+        wchar_t *slash = wcsrchr(path, L'\\');
+        if (slash) *slash = 0;
+        final_folder(path, roots[n++], MAX_PATH);
+    }
+    for (int i = 0; i < g_vm_count && n < max; i++) {
+        wchar_t *slash;
+        wcsncpy_s(path, MAX_PATH, VM_AT(i).vhdx_path, _TRUNCATE);
+        slash = wcsrchr(path, L'\\');
+        if (!slash) continue;
+        *slash = 0;
+        final_folder(path, roots[n++], MAX_PATH);
+    }
+    config_unlock();
+    return n;
+}
+
 /* Mapped folders can only change while the VM is stopped. The new list replaces the
-   old one; host folders may not overlap App Sandbox's data, the app or any VM's disk. */
-ASB_API HRESULT asb_vm_set_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
-                                          wchar_t *error, size_t error_chars)
+   old one; host folders may not overlap App Sandbox's data, the app or any VM's disk.
+   With check_only the list is validated and nothing is saved. */
+static HRESULT set_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count, BOOL check_only,
+                                  wchar_t *error, size_t error_chars)
 {
     static wchar_t roots[ASB_MAX_VMS + 2][MAX_PATH];
     const wchar_t *root_ptrs[ASB_MAX_VMS + 2];
     AsbMapping items[ASB_MAX_MAPPINGS];
-    wchar_t base[MAX_PATH], path[MAX_PATH];
-    int idx = vm_index_of(vm), nroots = 0;
+    int idx = vm_index_of(vm), nroots;
     HRESULT hr;
     if (error && error_chars) error[0] = 0;
     if (idx < 0 || count < 0 || count > ASB_MAX_MAPPINGS || (count && !list)) return E_INVALIDARG;
@@ -4423,34 +4451,38 @@ ASB_API HRESULT asb_vm_set_mapped_folders(AsbVm vm, const AsbMappedFolder *list,
     for (int i = 0; i < count; i++) {
         ZeroMemory(&items[i], sizeof(items[i]));
         if (!list[i].host_path || !list[i].guest_path) return E_INVALIDARG;
-        wcsncpy_s(items[i].host_path, MAX_PATH, list[i].host_path, _TRUNCATE);
-        wcsncpy_s(items[i].guest_path, ASB_MAPPING_GUEST_MAX, list[i].guest_path, _TRUNCATE);
+        /* Refuse an overlong path whole: a shortened copy would validate another path. */
+        if (wcsnlen(list[i].host_path, MAX_PATH) >= MAX_PATH ||
+            wcsnlen(list[i].guest_path, ASB_MAPPING_GUEST_MAX) >= ASB_MAPPING_GUEST_MAX) {
+            if (error && error_chars)
+                swprintf_s(error, error_chars, L"Mapped folder %d: the host folder must be under %d characters and the guest folder under %d.",
+                           i + 1, MAX_PATH, ASB_MAPPING_GUEST_MAX);
+            return E_INVALIDARG;
+        }
+        wcscpy_s(items[i].host_path, MAX_PATH, list[i].host_path);
+        wcscpy_s(items[i].guest_path, ASB_MAPPING_GUEST_MAX, list[i].guest_path);
         items[i].read_only = list[i].read_only;
     }
     config_lock();
-    if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH)) wcscpy_s(base, MAX_PATH, L"C:\\ProgramData");
-    swprintf_s(path, MAX_PATH, L"%s\\AppSandbox", base);
-    final_folder(path, roots[nroots++], MAX_PATH);
-    if (GetModuleFileNameW(g_dll_module, path, MAX_PATH)) {
-        wchar_t *slash = wcsrchr(path, L'\\');
-        if (slash) *slash = 0;
-        final_folder(path, roots[nroots++], MAX_PATH);
-    }
-    for (int i = 0; i < g_vm_count && nroots < ARRAYSIZE(roots); i++) {
-        wchar_t *slash;
-        wcsncpy_s(path, MAX_PATH, VM_AT(i).vhdx_path, _TRUNCATE);
-        slash = wcsrchr(path, L'\\');
-        if (!slash) continue;
-        *slash = 0;
-        final_folder(path, roots[nroots++], MAX_PATH);
-    }
+    nroots = asb_core_protected_roots(roots, ARRAYSIZE(roots));
     for (int i = 0; i < nroots; i++) root_ptrs[i] = roots[i];
-    hr = asb_mappings_set(VM_AT(idx).unique_id, items, count, root_ptrs, nroots, error, error_chars);
+    hr = asb_mappings_set(VM_AT(idx).unique_id, items, count, root_ptrs, nroots, check_only, error, error_chars);
     config_unlock();
-    if (SUCCEEDED(hr)) notify_state(vm, VM_AT(idx).running, g_state_ud);
+    if (SUCCEEDED(hr) && !check_only) notify_state(vm, VM_AT(idx).running, g_state_ud);
     return hr;
 }
 
+ASB_API HRESULT asb_vm_set_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
+                                          wchar_t *error, size_t error_chars)
+{
+    return set_mapped_folders(vm, list, count, FALSE, error, error_chars);
+}
+
+ASB_API HRESULT asb_vm_check_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
+                                            wchar_t *error, size_t error_chars)
+{
+    return set_mapped_folders(vm, list, count, TRUE, error, error_chars);
+}
 ASB_API int asb_vm_mapped_folder_count(AsbVm vm)
 {
     int idx = vm_index_of(vm);

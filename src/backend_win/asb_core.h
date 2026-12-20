@@ -249,6 +249,9 @@ typedef struct {
 #define ASB_MAX_MAPPED_FOLDERS 16
 ASB_API HRESULT asb_vm_set_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
                                           wchar_t *error, size_t error_chars);
+/* Validate a list as asb_vm_set_mapped_folders would, without saving it. */
+ASB_API HRESULT asb_vm_check_mapped_folders(AsbVm vm, const AsbMappedFolder *list, int count,
+                                            wchar_t *error, size_t error_chars);
 ASB_API int     asb_vm_mapped_folder_count(AsbVm vm);
 ASB_API BOOL    asb_vm_mapped_folder(AsbVm vm, int index, wchar_t *host_path, wchar_t *guest_path,
                                      BOOL *read_only, int *state, wchar_t *reason, size_t reason_chars);

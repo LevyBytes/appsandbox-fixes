@@ -1550,7 +1550,7 @@ function openEditVmModal(idx) {
     });
     document.getElementById('edit-hw-isolation').checked = vm.guestStateIsolation !== false;
     var mappedSection = document.getElementById('edit-mf-section');
-    mappedSection.style.display = vm.osType === 'windows11' ? '' : 'none';
+    mappedSection.style.display = vm.osType === 'windows11' && !hostBridge.isMac ? '' : 'none';
     mappedSection.open = mappedFoldersOf(vm).length > 0;
     renderMappedFolderRows(mappedFoldersOf(vm));
     var hardwareNote = document.getElementById('edit-hw-note');
@@ -1593,7 +1593,9 @@ function editVmValues() {
             values[field[0]] = document.getElementById('edit-' + field[1]).value.trim();
         });
         values.guestStateIsolation = document.getElementById('edit-hw-isolation').checked;
-        if (editVmState.initial.osType === 'windows11') values.mappedFolders = readMappedFolderRows();
+        /* A list the host cut short is shown but never saved back as the whole list. */
+        if (editVmState.initial.osType === 'windows11' && editVmState.initial.mappedFoldersComplete !== false)
+            values.mappedFolders = readMappedFolderRows();
     } else if (editVmState.initial.osType === 'windows11') {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
         if (values.gpuId === metalGpuId) values.gpuMemoryMb = metalMemoryValue('edit-');
@@ -1839,7 +1841,13 @@ function updateEditVmModal() {
         el.disabled = !!disabled;
     });
     markMappedFolderFields();
-    if (!disabled) document.getElementById('edit-mf-add').disabled =
+    var mappedNote = document.getElementById('edit-mf-note');
+    if (!mappedNote.dataset.text) mappedNote.dataset.text = mappedNote.textContent;
+    mappedNote.textContent = mappedNote.dataset.text;
+    if (vm.mappedFoldersComplete === false) {
+        document.querySelectorAll('#edit-mf-section input, #edit-mf-section button').forEach(function(el) { el.disabled = true; });
+        mappedNote.textContent = 'Not every mapped folder of this VM could be listed here, so they cannot be changed in this window.';
+    } else if (!disabled) document.getElementById('edit-mf-add').disabled =
         document.querySelectorAll('#edit-mf-list .mapped-folder-row').length >= MAX_MAPPED_FOLDERS;
     if (vm.protected) {
         /* A protected VM keeps its hardware identity and its guest state isolation. */
@@ -1949,6 +1957,10 @@ async function saveEditVm() {
     /* First, so that a refused folder list leaves every other setting unchanged. */
     if (mappedChanged) edits.unshift({ field: 'mappedFolders', mappedFolders: values.mappedFolders });
 
+    if (mappedChanged && values.hddGb !== vm.hddGb) {
+        showModal('Separate disk change', 'Save mapped folders separately from a disk size change.', 'OK');
+        return;
+    }
     if (values.hddGb < vm.hddGb) {
         if (edits.length) {
             showModal('Separate disk change', 'Save other settings separately before preparing or finishing a shrink.', 'OK');

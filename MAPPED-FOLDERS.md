@@ -9,12 +9,14 @@ Mappings are edited in the VM's Edit window under **Mapped folders**, or through
 App Sandbox checks each mapping when it is saved:
 
 - The host folder must exist on a local fixed drive. It cannot be a drive root, a link or a folder reached through a link, and it cannot contain or sit inside App Sandbox's data folder, its program folder or any VM's folder.
-- The guest folder must be a full path such as `C:\Shared`. It cannot be in `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData`, `Recovery`, `System Volume Information`, `Boot`, `EFI` or a top-level folder whose name starts with `$`, and it cannot be the `Users` folder itself. An existing guest folder must be empty.
+- The guest folder must be a full path such as `C:\Shared`. It cannot be in `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData`, `Recovery`, `System Volume Information`, `Boot`, `EFI` or a top-level folder whose name starts with `$`, and it cannot be the `Users` folder itself.
 - No two mappings of a VM can overlap on the host or in the guest.
+
+Two conditions are checked in the guest each time the VM starts, so a saved mapping can still fail then: the guest folder's parent folder must exist, and the guest folder, if it exists, must be empty.
 
 The mappings are stored per VM in `%ProgramData%\AppSandbox\vms.cfg.mappings`.
 
-The folders are connected over the VM's SSH channel, so the VM needs SSH with the App Sandbox key. Each folder appears at its guest path once the VM has started and the key is deployed. While the VM runs, each mapping shows its state in the VM list: connecting, connected or failed with the reason.
+App Sandbox starts the guest setup over SSH once per start, so the VM needs SSH with the App Sandbox key. The folder contents travel over the virtual SMB device on VMBus, not over SSH. Each folder appears at its guest path once the VM has started and the key is deployed. While the VM runs, each mapping shows its state in the VM list: connecting, connected or failed with the reason.
 
 ## How a folder is connected
 
@@ -30,6 +32,8 @@ In the guest, a PowerShell script runs once as SYSTEM through a one-time schedul
 2. binds the instance to the VM's VMBus transport;
 3. holds a handle on the empty share `k` to keep the connection open;
 4. joins each share to its guest folder with the Windows Bind Filter, read-only where the mapping is read-only.
+
+When a mapping fails after its share was added, the share stays attached to the VM until it stops. hcsshim also leaves direct-mapped shares in place, because removing one can break handles still open on it.
 
 Nothing is installed in the guest. The guest steps follow Microsoft's [hcsshim gcs-sidecar](https://github.com/microsoft/hcsshim/blob/main/internal/gcs-sidecar/vsmb.go), which keeps its handle on the empty `defaultEmptyShare` that [hcsshim](https://github.com/microsoft/hcsshim/blob/main/internal/uvm/create_wcow.go) adds with the same options. The folder binding follows [go-winio's bind filter](https://github.com/microsoft/go-winio/blob/main/pkg/bindfilter/bind_filter.go).
 
