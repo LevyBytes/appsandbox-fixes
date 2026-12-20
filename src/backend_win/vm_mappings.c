@@ -6,6 +6,7 @@
 #include "asb_core.h"
 #include "ui.h"
 #include "asb_events.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,9 @@ static SRWLOCK    g_lock = SRWLOCK_INIT;
    an activation holds the value it started with, and any stop, change or deletion of the
    VM's list makes that value stale. */
 static volatile LONG g_epoch;
+/* TRUE when the saved file exists but could not be read in full: nothing is saved then,
+   since a save writes the whole file from the partial list. */
+static BOOL g_load_failed;
 
 /* ---- storage ---- */
 
@@ -60,6 +64,7 @@ static BOOL save_locked(void)
     wchar_t path[MAX_PATH], tmp[MAX_PATH];
     FILE *f = NULL;
     BOOL ok;
+    if (g_load_failed) return FALSE;
     mappings_path(path, MAX_PATH, L"");
     mappings_path(tmp, MAX_PATH, L".tmp");
     if (_wfopen_s(&f, tmp, L"w, ccs=UTF-8") || !f) return FALSE;
@@ -83,10 +88,13 @@ void asb_mappings_load(void)
 {
     wchar_t path[MAX_PATH], line[1024];
     FILE *f = NULL;
+    errno_t open_error;
     mappings_path(path, MAX_PATH, L"");
     AcquireSRWLockExclusive(&g_lock);
     ZeroMemory(g_maps, sizeof(g_maps));
-    if (!_wfopen_s(&f, path, L"r, ccs=UTF-8") && f) {
+    open_error = _wfopen_s(&f, path, L"r, ccs=UTF-8");
+    g_load_failed = open_error && open_error != ENOENT;
+    if (!open_error && f) {
         while (fgetws(line, ARRAYSIZE(line), f)) {
             wchar_t *ctx = NULL, *id_w, *ro, *host, *guest;
             char id[ASB_VM_ID_TEXT_SIZE + 1] = {0};
@@ -106,6 +114,7 @@ void asb_mappings_load(void)
             m->items[m->count].read_only = ro[0] != L'0';
             m->count++;
         }
+        if (ferror(f)) g_load_failed = TRUE;
         fclose(f);
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -169,6 +178,22 @@ void asb_mappings_vm_stopped(UINT64 vm_id)
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
+}
+
+void asb_mappings_fail(UINT64 vm_id, const wchar_t *reason)
+{
+    BOOL changed = FALSE;
+    AcquireSRWLockExclusive(&g_lock);
+    {
+        VmMappings *m = find_slot(vm_id, FALSE);
+        if (m) for (int i = 0; i < m->count; i++) {
+            m->state[i] = ASB_MAPPING_FAILED;
+            wcsncpy_s(m->reason[i], REASON_CHARS, reason, _TRUNCATE);
+            changed = TRUE;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (changed) asb_events_changed();
 }
 
 /* ---- validation ---- */
@@ -353,7 +378,9 @@ HRESULT asb_mappings_set(UINT64 vm_id, const AsbMapping *list, int count,
     if (!save_locked()) {
         *m = saved;
         ReleaseSRWLockExclusive(&g_lock);
-        set_error(error, error_chars, L"Mapped folders could not be saved.");
+        set_error(error, error_chars, g_load_failed
+            ? L"The saved mapped folders could not be read when App Sandbox started, so changes are not saved. Restart App Sandbox."
+            : L"Mapped folders could not be saved.");
         return E_FAIL;
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -480,6 +507,27 @@ static BOOL folder_id(const wchar_t *path, FILE_ID_INFO *id)
     ok = GetFileInformationByHandleEx(h, FileIdInfo, id, sizeof(*id));
     CloseHandle(h);
     return ok;
+}
+
+/* The keepalive folder, inside the VM's own folder, must be a real folder (not a link)
+   with nothing in it, since share k gives the guest read access to it. */
+static BOOL empty_folder_ok(const wchar_t *path)
+{
+    wchar_t pattern[MAX_PATH + 4];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    DWORD attrs = GetFileAttributesW(path);
+    BOOL empty = TRUE;
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return FALSE;
+    swprintf_s(pattern, ARRAYSIZE(pattern), L"%s\\*", path);
+    h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    do {
+        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) empty = FALSE;
+    } while (empty && FindNextFileW(h, &fd));
+    FindClose(h);
+    return empty;
 }
 
 /* Remove a share this worker added before the guest bound it. hcsshim's removeVSMB
@@ -630,7 +678,7 @@ static DWORD WINAPI activate_thread(void *param)
         wcsncpy_s(empty, ARRAYSIZE(empty), vm->vhdx_path, _TRUNCATE);
         slash = wcsrchr(empty, L'\\');
         if (slash && !wcsncpy_s(slash + 1, ARRAYSIZE(empty) - (slash + 1 - empty), L"vsmb-empty", _TRUNCATE) &&
-            (CreateDirectoryW(empty, NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
+            (CreateDirectoryW(empty, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) && empty_folder_ok(empty)) {
             hr = hcs_grant_vm_access(vm->name, empty);
             if (SUCCEEDED(hr)) {
                 json_escape_path(empty, empty_esc, ARRAYSIZE(empty_esc));
@@ -720,7 +768,12 @@ static DWORD WINAPI activate_thread(void *param)
             const char *map = strstr(ln, "MAP m"), *err = strstr(ln, "ERROR ");
             if (map) {
                 int idx = atoi(map + 5);
-                const char *hrtext = strstr(map, "hr=0x"), *fail = strstr(map, " FAIL ");
+                /* "MAP <share> FAIL <why>" or "MAP <share> <guest> <ro|rw> hr=0x<code>": FAIL comes
+                   right after the share name and the code is the last "hr=0x", so a guest folder
+                   name containing either text is not read as the result. */
+                const char *after = strchr(map + 4, ' '), *hrtext = NULL, *fail = NULL;
+                if (after && !strncmp(after, " FAIL ", 6)) fail = after;
+                else for (const char *s = strstr(map, " hr=0x"); s; s = strstr(s + 1, " hr=0x")) hrtext = s + 1;
                 if (idx < 0 || idx >= count || !sent[idx]) continue;
                 reported[idx] = TRUE;
                 if (hrtext && strtoul(hrtext + 5, NULL, 16) == 0 && !fail) {

@@ -1586,7 +1586,8 @@ static int handle_request(PHTTP_REQUEST req)
 {
     const wchar_t *path = req->CookedUrl.pAbsPath ? req->CookedUrl.pAbsPath : L"/";
     HTTP_VERB verb = req->Verb;
-    static char buf[ASB_MAX_VMS * 16384];
+    /* Each VM's fields, plus its full mapped-folder list (about 4.6 KB an entry). */
+    static char buf[ASB_MAX_VMS * (16384 + ASB_MAX_MAPPED_FOLDERS * 4600)];
     int pos, i;
 
     /* /v1/version is open; everything else requires the token. */

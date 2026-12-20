@@ -584,13 +584,22 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_object_end(jb);
 }
 
+/* Room for the VM list: the fixed part, plus every VM's full mapped-folder list. */
+static size_t vm_list_chars(int count)
+{
+    return 131072 + (size_t)count * ASB_MAX_MAPPED_FOLDERS * 1300;
+}
+
 static void send_vm_list(void)
 {
-    wchar_t buf[131072];
+    wchar_t *buf;
     JsonBuilder jb;
     int i, count = asb_vm_count();
+    size_t cap = vm_list_chars(count);
 
-    jb_init(&jb, buf, ARRAYSIZE(buf));
+    buf = malloc(cap * sizeof(wchar_t));
+    if (!buf) return;
+    jb_init(&jb, buf, cap);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"vmListChanged");
 
@@ -616,6 +625,7 @@ static void send_vm_list(void)
 
     jb_object_end(&jb);
     webview2_post(buf);
+    free(buf);
 }
 
 static void send_host_info(void)
@@ -679,15 +689,17 @@ static int CALLBACK disk_folder_browse_callback(HWND hwnd, UINT message, LPARAM 
 
 static void send_full_state(void)
 {
-    wchar_t buf[131072];
+    wchar_t *buf;
     JsonBuilder jb;
-    int i, count;
+    int i, count = asb_vm_count();
+    size_t cap = vm_list_chars(count);
 
-    jb_init(&jb, buf, ARRAYSIZE(buf));
+    buf = malloc(cap * sizeof(wchar_t));
+    if (!buf) return;
+    jb_init(&jb, buf, cap);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"fullState");
 
-    count = asb_vm_count();
     jb_array_begin(&jb, L"vms");
     for (i = 0; i < count; i++) {
         if (i > 0) jb_append(&jb, L",");
@@ -731,6 +743,7 @@ static void send_full_state(void)
     asb_api_append_network_choices(&jb);
     jb_object_end(&jb);
     webview2_post(buf);
+    free(buf);
 }
 
 /* ---- UI logging ---- */
