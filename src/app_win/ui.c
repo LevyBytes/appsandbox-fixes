@@ -474,6 +474,31 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_int(jb, L"sshState", (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state);
     jb_bool(jb, L"sshDeployKey", v->ssh_deploy_key);
     jb_bool(jb, L"sshKeyDeployed", v->ssh_key_deployed);
+    jb_array_begin(jb, L"mappedFolders");
+    {
+        static const wchar_t *states[] = { L"stopped", L"applying", L"active", L"failed" };
+        int n = asb_vm_mapped_folder_count(asb_vm_get(i)), m;
+        for (m = 0; m < n; m++) {
+            wchar_t host[MAX_PATH], guest[MAX_PATH], reason[160];
+            BOOL read_only = FALSE;
+            int state = 0;
+            /* An entry is at most about 1.2 K characters; stop rather than overflow. */
+            if (jb->cap - jb->len < 16384 ||
+                !asb_vm_mapped_folder(asb_vm_get(i), m, host, guest, &read_only, &state, reason, ARRAYSIZE(reason)))
+                break;
+            if (m) jb_append(jb, L",");
+            jb_object_begin(jb);
+            jb_string(jb, L"hostPath", host);
+            jb_string(jb, L"guestPath", guest);
+            jb_bool(jb, L"readOnly", read_only);
+            jb_string(jb, L"status", states[state >= 0 && state < 4 ? state : 0]);
+            jb_string(jb, L"reason", reason);
+            jb_object_end(jb);
+        }
+        jb_array_end(jb);
+        /* A list cut short for space says so; the editor then refuses to save it back. */
+        jb_bool(jb, L"mappedFoldersComplete", m == n);
+    }
 
     /* Snapshot tree */
     {
@@ -559,13 +584,22 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_object_end(jb);
 }
 
+/* Room for the VM list: the fixed part, plus every VM's full mapped-folder list. */
+static size_t vm_list_chars(int count)
+{
+    return 131072 + (size_t)count * ASB_MAX_MAPPED_FOLDERS * 1300;
+}
+
 static void send_vm_list(void)
 {
-    wchar_t buf[131072];
+    wchar_t *buf;
     JsonBuilder jb;
     int i, count = asb_vm_count();
+    size_t cap = vm_list_chars(count);
 
-    jb_init(&jb, buf, ARRAYSIZE(buf));
+    buf = malloc(cap * sizeof(wchar_t));
+    if (!buf) return;
+    jb_init(&jb, buf, cap);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"vmListChanged");
 
@@ -591,6 +625,7 @@ static void send_vm_list(void)
 
     jb_object_end(&jb);
     webview2_post(buf);
+    free(buf);
 }
 
 static void send_host_info(void)
@@ -654,15 +689,17 @@ static int CALLBACK disk_folder_browse_callback(HWND hwnd, UINT message, LPARAM 
 
 static void send_full_state(void)
 {
-    wchar_t buf[131072];
+    wchar_t *buf;
     JsonBuilder jb;
-    int i, count;
+    int i, count = asb_vm_count();
+    size_t cap = vm_list_chars(count);
 
-    jb_init(&jb, buf, ARRAYSIZE(buf));
+    buf = malloc(cap * sizeof(wchar_t));
+    if (!buf) return;
+    jb_init(&jb, buf, cap);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"fullState");
 
-    count = asb_vm_count();
     jb_array_begin(&jb, L"vms");
     for (i = 0; i < count; i++) {
         if (i > 0) jb_append(&jb, L",");
@@ -706,6 +743,7 @@ static void send_full_state(void)
     asb_api_append_network_choices(&jb);
     jb_object_end(&jb);
     webview2_post(buf);
+    free(buf);
 }
 
 /* ---- UI logging ---- */
@@ -1555,6 +1593,20 @@ static void handle_webview2_message(const wchar_t *json)
             } else if (!wcscmp(field,L"prepareShrink") || !wcscmp(field,L"finishShrink") ||
                        !wcscmp(field,L"cancelShrink")) {
                 error = edit_shrink(vm, json, field, disk_error, ARRAYSIZE(disk_error));
+            } else if (!wcscmp(field, L"mappedFolders")) {
+                static wchar_t storage[ASB_MAX_MAPPED_FOLDERS][2][MAX_PATH];
+                AsbMappedFolder folders[ASB_MAX_MAPPED_FOLDERS];
+                int folder_count = 0;
+                const char *read_error = asb_api_read_mapped_folders(json, folders, &folder_count, storage);
+                if (read_error) {
+                    MultiByteToWideChar(CP_UTF8, 0, read_error, -1, disk_error, ARRAYSIZE(disk_error));
+                    error = disk_error;
+                } else {
+                    HRESULT hr = asb_vm_set_mapped_folders(vm, folders, folder_count, disk_error, ARRAYSIZE(disk_error));
+                    if (hr == E_NOTIMPL) error = L"Mapped folders are available for Windows guests only.";
+                    else if (FAILED(hr)) error = disk_error[0] ? disk_error : L"Mapped folders could not be saved.";
+                    else error = NULL;
+                }
             } else if (disk_edit || json_get_string(json, L"value", value, ARRAYSIZE(value))) {
                 HRESULT hr = E_INVALIDARG;
                 error = NULL;
@@ -1647,6 +1699,36 @@ static void handle_webview2_message(const wchar_t *json)
                 jb_init(&jb, json_buf, 2048);
                 jb_object_begin(&jb);
                 jb_string(&jb, L"type", L"diskDirectoryBrowseResult");
+                jb_string(&jb, L"path", path);
+                jb_object_end(&jb);
+                webview2_post(json_buf);
+            }
+            CoTaskMemFree(selection);
+        }
+    } else if (wcscmp(action, L"browseMappedFolder") == 0) {
+        BROWSEINFOW browse;
+        PIDLIST_ABSOLUTE selection;
+        wchar_t initial[MAX_PATH] = {0}, path[MAX_PATH] = {0};
+        int row = -1;
+        json_get_string(json, L"path", initial, MAX_PATH);
+        json_get_int(json, L"row", &row);
+        ZeroMemory(&browse, sizeof(browse));
+        browse.hwndOwner = g_hwnd_main;
+        browse.lpszTitle = L"Choose a host folder to map into the VM";
+        browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+        if (initial[0]) {
+            browse.lpfn = disk_folder_browse_callback;
+            browse.lParam = (LPARAM)initial;
+        }
+        selection = SHBrowseForFolderW(&browse);
+        if (selection) {
+            if (SHGetPathFromIDListW(selection, path)) {
+                wchar_t json_buf[2048];
+                JsonBuilder jb;
+                jb_init(&jb, json_buf, 2048);
+                jb_object_begin(&jb);
+                jb_string(&jb, L"type", L"mappedFolderBrowseResult");
+                jb_int(&jb, L"row", row);
                 jb_string(&jb, L"path", path);
                 jb_object_end(&jb);
                 webview2_post(json_buf);

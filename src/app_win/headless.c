@@ -321,9 +321,70 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         pos += sprintf_s(out + pos, cap - pos, ",\"%ls\":", asb_hardware_field_json_name(field));
         pos = append_wstr(out, cap, pos, asb_vm_hardware_value((AsbVm)v, field));
     }
-    pos += sprintf_s(out + pos, cap - pos, ",\"guestStateIsolation\":%s}",
+    pos += sprintf_s(out + pos, cap - pos, ",\"guestStateIsolation\":%s,\"mappedFolders\":[",
         v->guest_isolation_off ? "false" : "true");
+    {
+        static const char *states[] = { "stopped", "applying", "active", "failed" };
+        int n = asb_vm_mapped_folder_count((AsbVm)v), i;
+        for (i = 0; i < n; i++) {
+            wchar_t host[MAX_PATH], guest[MAX_PATH], reason[160];
+            BOOL read_only = FALSE;
+            int state = 0;
+            /* Each entry needs at most about 4 KB; stop rather than overflow. */
+            if (cap - pos < 4600 || !asb_vm_mapped_folder((AsbVm)v, i, host, guest, &read_only, &state, reason, ARRAYSIZE(reason)))
+                break;
+            pos += sprintf_s(out + pos, cap - pos, "%s{\"hostPath\":", i ? "," : "");
+            pos = append_wstr(out, cap, pos, host);
+            pos += sprintf_s(out + pos, cap - pos, ",\"guestPath\":");
+            pos = append_wstr(out, cap, pos, guest);
+            pos += sprintf_s(out + pos, cap - pos, ",\"readOnly\":%s,\"status\":\"%s\",\"reason\":",
+                             read_only ? "true" : "false", states[state >= 0 && state < 4 ? state : 0]);
+            pos = append_wstr(out, cap, pos, reason);
+            pos += sprintf_s(out + pos, cap - pos, "}");
+        }
+        /* A list cut short for space says so: a client must not save it back as the whole list. */
+        pos += sprintf_s(out + pos, cap - pos, "],\"mappedFoldersComplete\":%s}", i == n ? "true" : "false");
+    }
     return pos;
+}
+
+/* Read "mappedFolders":[{"hostPath","guestPath","readOnly"}...] from an edit body.
+   Returns NULL on success (count set, strings in storage) or an error message. */
+const char *asb_api_read_mapped_folders(const wchar_t *body, AsbMappedFolder *list, int *count,
+                                       wchar_t (*storage)[2][MAX_PATH])
+{
+    ApiJson json;
+    ApiJsonToken *tokens = calloc(ASB_API_JSON_TOKENS, sizeof(*tokens));
+    const char *error = NULL;
+    int array, n = 0;
+    *count = 0;
+    if (!tokens) return "Out of memory.";
+    if (!api_json_parse(&json, body, tokens, ASB_API_JSON_TOKENS) ||
+        (array = api_json_field(&json, 0, L"mappedFolders")) < 0 || tokens[array].type != API_JSON_ARRAY) {
+        free(tokens);
+        return "mappedFolders must be an array.";
+    }
+    for (int i = array + 1; i < tokens[array].next && !error; i = tokens[i].next) {
+        int host, guest, ro, read_only = 1;
+        if (n >= ASB_MAX_MAPPED_FOLDERS) { error = "At most 16 mapped folders per VM."; break; }
+        if (tokens[i].type != API_JSON_OBJECT) { error = "Each mapped folder must be an object."; break; }
+        host = api_json_field(&json, i, L"hostPath");
+        guest = api_json_field(&json, i, L"guestPath");
+        ro = api_json_field(&json, i, L"readOnly");
+        if (host < 0 || guest < 0 ||
+            !api_json_string(&json, host, storage[n][0], MAX_PATH) ||
+            !api_json_string(&json, guest, storage[n][1], MAX_PATH)) {
+            error = "Each mapped folder needs hostPath and guestPath strings."; break;
+        }
+        if (ro >= 0 && !api_json_bool(&json, ro, &read_only)) { error = "readOnly must be true or false."; break; }
+        list[n].host_path = storage[n][0];
+        list[n].guest_path = storage[n][1];
+        list[n].read_only = read_only != 0;   /* read-only unless asked otherwise */
+        n++;
+    }
+    free(tokens);
+    if (!error) *count = n;
+    return error;
 }
 
 static int append_template_json(char *out,int cap,int pos,AsbTemplateId id)
@@ -1525,7 +1586,8 @@ static int handle_request(PHTTP_REQUEST req)
 {
     const wchar_t *path = req->CookedUrl.pAbsPath ? req->CookedUrl.pAbsPath : L"/";
     HTTP_VERB verb = req->Verb;
-    static char buf[ASB_MAX_VMS * 16384];
+    /* Each VM's fields, plus its full mapped-folder list (about 4.6 KB an entry). */
+    static char buf[ASB_MAX_VMS * (16384 + ASB_MAX_MAPPED_FOLDERS * 4600)];
     int pos, i;
 
     /* /v1/version is open; everything else requires the token. */
@@ -1977,6 +2039,31 @@ static int handle_request(PHTTP_REQUEST req)
                              "another VM already uses this hardware UUID");
                     return 0;
                 }
+                /* Mapped folders are checked here and saved after every other setting of the
+                   request succeeded, so a refused request leaves the saved list unchanged. */
+                static wchar_t map_storage[ASB_MAX_MAPPED_FOLDERS][2][MAX_PATH];
+                AsbMappedFolder map_list[ASB_MAX_MAPPED_FOLDERS];
+                int map_count = -1;   /* -1: the request leaves the list alone */
+                if (api_json_has_key(body, L"mappedFolders")) {
+                    wchar_t reason[512] = {0};
+                    char message[1024] = {0};
+                    int folder_count = 0;
+                    const char *map_error = asb_api_read_mapped_folders(body, map_list, &folder_count, map_storage);
+                    if (map_error) { send_err(req->RequestId, 400, "Bad Request", "invalid_arg", map_error); return 0; }
+                    hr = asb_vm_check_mapped_folders(vm, map_list, folder_count, reason, ARRAYSIZE(reason));
+                    if (hr == E_NOTIMPL) {
+                        send_err(req->RequestId, 409, "Conflict", "not_supported", "Mapped folders are available for Windows guests only.");
+                        return 0;
+                    }
+                    if (FAILED(hr)) {
+                        WideCharToMultiByte(CP_UTF8, 0, reason[0] ? reason : L"Mapped folders could not be saved.", -1,
+                                            message, sizeof(message), NULL, NULL);
+                        send_err(req->RequestId, hr == E_INVALIDARG ? 400 : 409, hr == E_INVALIDARG ? "Bad Request" : "Conflict",
+                                 "mapped_folders", message);
+                        return 0;
+                    }
+                    map_count = folder_count;
+                }
                 if (hdd_gb) {
                     hr = asb_vm_set_disk_size(vm, (DWORD)hdd_gb);
                     if (hr == E_INVALIDARG) {
@@ -2023,6 +2110,18 @@ static int handle_request(PHTTP_REQUEST req)
                     if (hr == ASB_E_VM_PROTECTED) {
                         send_err(req->RequestId, 403, "Forbidden", "vm_protected",
                                  "this VM is protected; its guest state isolation cannot be changed");
+                        return 0;
+                    }
+                }
+                if (SUCCEEDED(hr) && map_count >= 0) {
+                    wchar_t reason[512] = {0};
+                    char reason8[1024] = {0}, message[1280] = {0};
+                    if (FAILED(asb_vm_set_mapped_folders(vm, map_list, map_count, reason, ARRAYSIZE(reason)))) {
+                        WideCharToMultiByte(CP_UTF8, 0, reason[0] ? reason : L"they could not be saved.", -1,
+                                            reason8, sizeof(reason8), NULL, NULL);
+                        _snprintf_s(message, sizeof(message), _TRUNCATE,
+                                    "The other settings in this request were saved; the mapped folders were not: %s", reason8);
+                        send_err(req->RequestId, 409, "Conflict", "mapped_folders", message);
                         return 0;
                     }
                 }

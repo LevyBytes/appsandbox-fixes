@@ -9,6 +9,7 @@
 #include "asb_core.h"
 #include "hcn_network.h"
 #include "gpu_delivery.h"
+#include "vm_mappings.h"
 #include "ui.h"
 #include <stdio.h>
 
@@ -593,13 +594,16 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         vm->ssh_key_deployed = TRUE;
         ui_log(L"SSH key deployed for \"%s\".", vm->name);
         notify_agent_status(vm);
+        asb_mappings_activate(vm);   /* mapped folders need SSH in the guest */
     } else if (strcmp(buf, "ssh_key_failed") == 0) {
         ui_log(L"SSH key deploy FAILED for \"%s\".", vm->name);
         notify_agent_status(vm);
+        asb_mappings_fail(vm->unique_id, L"The App Sandbox SSH key could not be deployed in the VM, so mapped folders cannot be connected.");
     } else if (strcmp(buf, "ssh_failed") == 0) {
         vm->ssh_state = 3;
         ui_log(L"SSH install failed for \"%s\".", vm->name);
         notify_agent_status(vm);
+        asb_mappings_fail(vm->unique_id, L"SSH could not be installed in the VM, so mapped folders cannot be connected.");
     } else if (strcmp(buf, "ssh_installing") == 0) {
         vm->ssh_state = 1;
         ui_log(L"SSH installing for \"%s\"...", vm->name);

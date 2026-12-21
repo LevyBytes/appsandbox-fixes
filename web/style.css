@@ -580,3 +580,11 @@ th.icon-col, td.icon-col {
 .hardware-identity input[type="text"] { width: 280px; max-width: 100%; }
 .hardware-note { font-size: 12px; opacity: 0.75; margin-top: 6px; }
 .hardware-switch { display: block; margin-top: 8px; }
+.mapped-folders { grid-column: 1 / -1; }
+.mapped-folders summary { cursor: pointer; margin-bottom: 6px; }
+.mapped-folder-row { border: 1px solid rgba(128, 128, 128, 0.35); border-radius: 6px; padding: 8px; margin-bottom: 8px; }
+.mapped-folder-row .mf-line { display: flex; align-items: center; gap: 8px; }
+.mapped-folder-row .mf-line + .mf-line { margin-top: 6px; }
+.mapped-folder-row .mf-label { flex: 0 0 82px; font-size: 13px; opacity: 0.8; }
+.mapped-folder-row input[type="text"] { flex: 1 1 auto; min-width: 0; }
+.mapped-folder-row input.mf-invalid { border-color: #d9534f; }

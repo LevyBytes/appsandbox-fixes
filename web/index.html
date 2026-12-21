@@ -287,6 +287,13 @@
                     <label class="hardware-switch"><input type="checkbox" id="edit-hw-isolation"> Guest state isolation</label>
                     <div class="hardware-note" id="edit-hw-note">Used from the next start. A blank name takes this PC's value; a blank UUID or serial number gets a new random one. With guest state isolation on, Windows passes only the UUID and serial number to the VM, not the five names; with it off, the VM has no TPM. After a change, Windows in the VM may ask to be activated again.</div>
                 </details>
+
+                <details class="win-only mapped-folders" id="edit-mf-section">
+                    <summary>Mapped folders</summary>
+                    <div id="edit-mf-list" role="group" aria-label="Mapped folders"></div>
+                    <button type="button" id="edit-mf-add" onclick="addMappedFolderRow()">Add folder</button>
+                    <div class="hardware-note" id="edit-mf-note">Used from the next start. Needs SSH with the App Sandbox key: each folder appears at its guest path after the VM starts and the key is deployed. Host folders must be on a local fixed drive. A guest folder must be missing or empty. New folders are read-only unless you clear Read-only.</div>
+                </details>
             </div>
             <span id="edit-vm-warn" class="field-warn" aria-live="polite"></span>
         </div>

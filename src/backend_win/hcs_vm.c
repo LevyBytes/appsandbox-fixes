@@ -121,6 +121,7 @@ static PFN_HcsGetComputeSystemProperties pfnGetProps;
 static PFN_HcsModifyComputeSystem      pfnModify;
 static PFN_HcsOpenComputeSystem        pfnOpen;
 static PFN_HcsGrantVmAccess           pfnGrantAccess;
+static PFN_HcsGrantVmAccess           pfnRevokeAccess;   /* HcsRevokeVmAccess, same signature */
 static PFN_HcsCreateEmptyGuestStateFile   pfnCreateVmgs;
 static PFN_HcsCreateEmptyRuntimeStateFile pfnCreateVmrs;
 static PFN_HcsEnumerateComputeSystems     pfnEnumSystems;
@@ -768,6 +769,7 @@ BOOL hcs_init(void)
     pfnModify    = (PFN_HcsModifyComputeSystem)GetProcAddress(g_hcs_dll, "HcsModifyComputeSystem");
     pfnOpen      = (PFN_HcsOpenComputeSystem)GetProcAddress(g_hcs_dll, "HcsOpenComputeSystem");
     pfnGrantAccess = (PFN_HcsGrantVmAccess)GetProcAddress(g_hcs_dll, "HcsGrantVmAccess");
+    pfnRevokeAccess = (PFN_HcsGrantVmAccess)GetProcAddress(g_hcs_dll, "HcsRevokeVmAccess");
     pfnCreateVmgs  = (PFN_HcsCreateEmptyGuestStateFile)GetProcAddress(g_hcs_dll, "HcsCreateEmptyGuestStateFile");
     pfnCreateVmrs  = (PFN_HcsCreateEmptyRuntimeStateFile)GetProcAddress(g_hcs_dll, "HcsCreateEmptyRuntimeStateFile");
     pfnEnumSystems = (PFN_HcsEnumerateComputeSystems)GetProcAddress(g_hcs_dll, "HcsEnumerateComputeSystems");
@@ -841,6 +843,25 @@ void hcs_destroy_stale(const wchar_t *name)
     pump_sleep(2000);
 }
 
+/* Terminate a compute system App Sandbox holds no handle to, opened by name for the call. */
+HRESULT hcs_terminate_by_name(const wchar_t *name)
+{
+    HCS_SYSTEM sys = NULL;
+    HCS_OPERATION op;
+    HRESULT hr;
+    if (!g_hcs_dll || !pfnOpen || !pfnTerminate || !pfnClose) return E_NOT_VALID_STATE;
+    hr = pfnOpen(name, GENERIC_ALL, &sys);
+    if (FAILED(hr) || !sys) return FAILED(hr) ? hr : E_HANDLE;
+    op = pfnCreateOp(NULL, NULL);
+    if (op) {
+        hr = pfnTerminate(sys, op, NULL);
+        hr = hcs_exec_and_wait(hr, op);
+    } else {
+        hr = E_OUTOFMEMORY;
+    }
+    pfnClose(sys);
+    return hr;
+}
 /* Try to open an existing HCS compute system by name.
    If found and running, populates instance->handle and returns TRUE.
    If not found or not running, returns FALSE. */
@@ -1069,7 +1090,8 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t guest_state_section[1024];
     wchar_t video_section[2048];
     wchar_t comports_section[512];
-    wchar_t plan9_section[5120];
+    wchar_t plan9_section[8448];   /* holds "shares" (8192) plus its wrapper */
+    wchar_t vsmb_section[64];
     wchar_t service_table[8192];
     wchar_t vmgs_path[MAX_PATH];
     wchar_t vmrs_path[MAX_PATH];
@@ -1268,10 +1290,17 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         }
 
         if (share_count > 0) {
-            swprintf_s(plan9_section, 5120,
+            swprintf_s(plan9_section, ARRAYSIZE(plan9_section),
                 L",\"Plan9\":{\"Shares\":[%s]}", shares);
         }
     }
+
+    /* Mapped folders: an empty virtual SMB device. The shares themselves are
+       added after start (asb_mappings_activate), as Windows Sandbox does. */
+    vsmb_section[0] = L'\0';
+    if (config->vsmb_device && is_windows && !config->is_template)
+        wcscpy_s(vsmb_section, ARRAYSIZE(vsmb_section),
+                 L",\"VirtualSmb\":{\"DirectFileMappingInMB\":1024}");
 
     /* ServiceTable: list the AppSandbox service GUIDs the guest is
        permitted to bind on. Windows guests get the a5b0cafe-XXXX-...
@@ -1371,6 +1400,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                 L"\"Mouse\":{}"
                 L"%s"
                 L"%s"
+                L"%s"
             L"}"
             L"%s"
             L"%s"
@@ -1389,6 +1419,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         service_table,
         net_section,
         plan9_section,
+        vsmb_section,
         security_section,
         guest_state_section);
 
@@ -1897,7 +1928,9 @@ wchar_t *hcs_query_properties(VmInstance *instance, const wchar_t *query)
     return doc; /* Caller must LocalFree */
 }
 
-static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
+/* listed (optional) is TRUE only when the list was read and parsed and named the VM at most
+   once, so a FALSE result then means the VM is not listed. */
+static BOOL hcs_find_enum_record_ex(const wchar_t *vm_name, HcsBasicRecord *record, BOOL *listed)
 {
     HCS_OPERATION op;
     HRESULT immediate;
@@ -1905,8 +1938,9 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
     PWSTR result_doc = NULL;
     ApiJson json;
     ApiJsonToken *tokens = NULL;
-    BOOL found = FALSE;
+    BOOL found = FALSE, read = FALSE;
 
+    if (listed) *listed = FALSE;
     if (!g_hcs_dll || !pfnEnumSystems || !pfnCreateOp || !pfnWaitOp)
         return FALSE;
 
@@ -1929,6 +1963,7 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
     if (tokens && api_json_parse(&json, result_doc, tokens, 8192) &&
         json.tokens[0].type == API_JSON_ARRAY) {
         int i;
+        read = TRUE;
         for (i = 1; i < json.tokens[0].next; i = json.tokens[i].next) {
             HcsBasicRecord candidate;
             if (!parse_basic_object(&json, i, &candidate) || !candidate.has_id ||
@@ -1936,6 +1971,7 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
                 continue;
             if (found) {
                 found = FALSE;
+                read = FALSE;   /* named twice: no answer either way */
                 break;
             }
             *record = candidate;
@@ -1945,7 +1981,24 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
 
     free(tokens);
     LocalFree(result_doc);
+    if (listed) *listed = read;
     return found;
+}
+
+static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
+{
+    return hcs_find_enum_record_ex(vm_name, record, NULL);
+}
+
+/* 1 running; 0 confirmed not running: absent from a list that was read, or listed Stopped;
+   -1 anything else: the list could not be read, or the VM is paused or in a state not known. */
+int hcs_enum_running_state(const wchar_t *vm_name)
+{
+    HcsBasicRecord record;
+    BOOL listed;
+    if (hcs_find_enum_record_ex(vm_name, &record, &listed))
+        return record.state == HCS_BASIC_RUNNING ? 1 : record.state == HCS_BASIC_STOPPED ? 0 : -1;
+    return listed ? 0 : -1;
 }
 
 BOOL hcs_is_running_by_enum(const wchar_t *vm_name)
@@ -1967,4 +2020,31 @@ BOOL hcs_find_runtime_id(const wchar_t *vm_name, GUID *out)
     ui_log(L"hcs_find_runtime_id: found %08lx-%04x-%04x-...",
            out->Data1, out->Data2, out->Data3);
     return TRUE;
+}
+
+/* Apply one HcsModifyComputeSystem request to a running VM (mapped folders). */
+HRESULT hcs_modify_vm(VmInstance *instance, const wchar_t *request)
+{
+    HCS_OPERATION op;
+    HRESULT hr;
+    if (!instance || !instance->handle || !request || !pfnModify || !pfnCreateOp)
+        return E_INVALIDARG;
+    op = pfnCreateOp(NULL, NULL);
+    if (!op) return E_OUTOFMEMORY;
+    hr = pfnModify(instance->handle, op, request, NULL);
+    return hcs_exec_and_wait(hr, op);
+}
+
+/* Remove the ACL entry HcsGrantVmAccess added for the VM (HcsRevokeVmAccess). */
+HRESULT hcs_revoke_vm_access(const wchar_t *vm_name, const wchar_t *path)
+{
+    if (!pfnRevokeAccess) return E_NOTIMPL;
+    return pfnRevokeAccess(vm_name, path);
+}
+
+/* Let the VM's worker process open a host path (HcsGrantVmAccess). */
+HRESULT hcs_grant_vm_access(const wchar_t *vm_name, const wchar_t *path)
+{
+    if (!pfnGrantAccess) return E_NOTIMPL;
+    return pfnGrantAccess(vm_name, path);
 }
