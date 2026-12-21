@@ -4030,8 +4030,9 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     no_handle = !inst->handle;
     if (no_handle) {
         hr = hcs_terminate_by_name(inst->name);
-        /* Gone from HCS already: nothing is left to stop, so the record is reset as stopped. */
-        if (FAILED(hr) && hcs_is_running_by_enum(inst->name)) {
+        /* Reset as stopped only when a list HCS returned confirms the VM is not running; a
+           list that could not be read keeps the termination error. */
+        if (FAILED(hr) && hcs_enum_running_state(inst->name) != 0) {
             asb_log(L"Error: VM \"%s\" could not be opened to stop it (0x%08X).", inst->name, hr);
             return hr;
         }

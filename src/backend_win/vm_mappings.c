@@ -733,6 +733,8 @@ static DWORD WINAPI activate_thread(void *param)
             for (int i = 0; i < count; i++) set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
             goto out;
         }
+        /* A stop during these steps has already revoked; take back the grant made after it. */
+        if (!live_vm(a)) { (void)hcs_revoke_vm_access(vm_name, empty); goto out; }
     }
 
     for (int i = 0; i < count; i++) {
@@ -760,18 +762,22 @@ static DWORD WINAPI activate_thread(void *param)
                 ? L"{\"ReadOnly\":true,\"ShareRead\":true,\"CacheIo\":true,\"PseudoOplocks\":true}" : L"{}");
         hr = hcs_modify_vm(vm, request);
         if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && hr != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)) {
+            if (!live_vm(a)) { (void)hcs_revoke_vm_access(vm_name, items[i].host_path); goto out; }
             swprintf_s(reason, ARRAYSIZE(reason), L"The host could not share this folder with the VM (0x%08X).", hr);
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
             continue;
         }
         /* Checked again once added: the VM is still this start, and the path still names the
            folder that was checked. Otherwise the share goes before the guest can bind it. */
-        if (!live_vm(a)) { remove_share(vm, share); goto out; }
+        /* A stop that ran meanwhile has already revoked access, so this worker revokes the
+           grant it made after that, besides removing its share. */
+        if (!live_vm(a)) { remove_share(vm, share); (void)hcs_revoke_vm_access(vm_name, items[i].host_path); goto out; }
         why[0] = 0;
         if (!host_still_valid(items[i].host_path, why, ARRAYSIZE(why)) || !folder_id(items[i].host_path, &attached) ||
             checked.VolumeSerialNumber != attached.VolumeSerialNumber ||
             memcmp(&checked.FileId, &attached.FileId, sizeof(checked.FileId))) {
             remove_share(vm, share);
+            (void)hcs_revoke_vm_access(vm_name, items[i].host_path);
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED,
                       why[0] ? why : L"The host folder changed while it was being connected.");
             continue;

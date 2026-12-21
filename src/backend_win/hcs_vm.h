@@ -203,6 +203,7 @@ BOOL hcs_try_open_vm(VmInstance *instance);
 
 /* Check if a VM is running via HCS enumeration (does not require opening). */
 BOOL hcs_is_running_by_enum(const wchar_t *vm_name);
+int hcs_enum_running_state(const wchar_t *vm_name);   /* 1 running, 0 not running, -1 unknown */
 
 /* Register a callback for VM state changes (e.g. guest-initiated shutdown).
    The callback receives the VmInstance pointer. Called from a worker thread. */

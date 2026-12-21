@@ -1928,7 +1928,9 @@ wchar_t *hcs_query_properties(VmInstance *instance, const wchar_t *query)
     return doc; /* Caller must LocalFree */
 }
 
-static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
+/* listed (optional) is TRUE only when the list was read and parsed and named the VM at most
+   once, so a FALSE result then means the VM is not listed. */
+static BOOL hcs_find_enum_record_ex(const wchar_t *vm_name, HcsBasicRecord *record, BOOL *listed)
 {
     HCS_OPERATION op;
     HRESULT immediate;
@@ -1936,8 +1938,9 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
     PWSTR result_doc = NULL;
     ApiJson json;
     ApiJsonToken *tokens = NULL;
-    BOOL found = FALSE;
+    BOOL found = FALSE, read = FALSE;
 
+    if (listed) *listed = FALSE;
     if (!g_hcs_dll || !pfnEnumSystems || !pfnCreateOp || !pfnWaitOp)
         return FALSE;
 
@@ -1960,6 +1963,7 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
     if (tokens && api_json_parse(&json, result_doc, tokens, 8192) &&
         json.tokens[0].type == API_JSON_ARRAY) {
         int i;
+        read = TRUE;
         for (i = 1; i < json.tokens[0].next; i = json.tokens[i].next) {
             HcsBasicRecord candidate;
             if (!parse_basic_object(&json, i, &candidate) || !candidate.has_id ||
@@ -1967,6 +1971,7 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
                 continue;
             if (found) {
                 found = FALSE;
+                read = FALSE;   /* named twice: no answer either way */
                 break;
             }
             *record = candidate;
@@ -1976,7 +1981,22 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
 
     free(tokens);
     LocalFree(result_doc);
+    if (listed) *listed = read;
     return found;
+}
+
+static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
+{
+    return hcs_find_enum_record_ex(vm_name, record, NULL);
+}
+
+/* 1 running, 0 confirmed not running (absent or another state), -1 the list could not be read. */
+int hcs_enum_running_state(const wchar_t *vm_name)
+{
+    HcsBasicRecord record;
+    BOOL listed;
+    if (hcs_find_enum_record_ex(vm_name, &record, &listed)) return record.state == HCS_BASIC_RUNNING;
+    return listed ? 0 : -1;
 }
 
 BOOL hcs_is_running_by_enum(const wchar_t *vm_name)
