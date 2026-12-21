@@ -4030,7 +4030,8 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     no_handle = !inst->handle;
     if (no_handle) {
         hr = hcs_terminate_by_name(inst->name);
-        if (FAILED(hr)) {
+        /* Gone from HCS already: nothing is left to stop, so the record is reset as stopped. */
+        if (FAILED(hr) && hcs_is_running_by_enum(inst->name)) {
             asb_log(L"Error: VM \"%s\" could not be opened to stop it (0x%08X).", inst->name, hr);
             return hr;
         }
@@ -4151,7 +4152,8 @@ ASB_API HRESULT asb_vm_delete(AsbVm vm)
     int idx = vm_index_of(vm);
     UINT64 id = idx >= 0 ? VM_AT(idx).unique_id : 0;
     HRESULT hr = delete_instance(vm,FALSE);
-    if (SUCCEEDED(hr) && id) asb_mappings_forget(id);
+    if (SUCCEEDED(hr) && id && !asb_mappings_forget(id))
+        asb_log(L"Warning: the deleted VM's mapped folders could not be removed from the saved file.");
     return hr;
 }
 

@@ -1109,8 +1109,13 @@ function updateStatusCell(td, vm) {
         return f.guestPath + ' \u2190 ' + f.hostPath + (f.readOnly ? ' (read-only): ' : ' (read-write): ') + state +
             (f.status === 'failed' && f.reason ? ' \u2014 ' + f.reason : '');
     }).join('\n') : '';
+    /* A list cut short can hide a failed folder: say so rather than show it as complete. */
+    var mappedIncomplete = vm.running && !vm.isTemplate && vm.mappedFoldersComplete === false;
+    if (mappedIncomplete) td.title += (td.title ? '\n' : 'Mapped folders:\n') + 'Not every mapped folder could be listed here.';
     if (!needsSpinner && mapped.some(function(f) { return f.status === 'failed'; }))
         label += ' \u00B7 folder mapping failed';
+    else if (!needsSpinner && mappedIncomplete)
+        label += ' \u00B7 not every mapped folder listed';
 
     td.className = className;
 

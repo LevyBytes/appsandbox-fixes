@@ -169,6 +169,7 @@ HRESULT hcs_modify_vm(VmInstance *instance, const wchar_t *request);
 
 /* Grant the VM's worker process access to a host path (HcsGrantVmAccess). */
 HRESULT hcs_grant_vm_access(const wchar_t *vm_name, const wchar_t *path);
+HRESULT hcs_revoke_vm_access(const wchar_t *vm_name, const wchar_t *path);
 
 /* Graceful shutdown. */
 HRESULT hcs_stop_vm(VmInstance *instance);

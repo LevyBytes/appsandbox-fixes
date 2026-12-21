@@ -24,7 +24,7 @@ App Sandbox starts the guest setup over SSH once per start, so the VM needs SSH 
 
 When a VM with mappings starts, App Sandbox adds the HCS `VirtualSmb` device. This is the virtual SMB device Windows Sandbox uses. Once the guest's SSH key is deployed, App Sandbox:
 
-1. grants the VM access to each host folder;
+1. grants the VM access to each host folder, revoked again when the VM stops;
 2. adds an empty read-only share `k` (`ReadOnly`, `ShareRead`, `NoOplocks`) from the VM's `vsmb-empty` folder;
 3. adds one share per mapping: read-only shares use `ReadOnly`, `ShareRead`, `CacheIo` and `PseudoOplocks`, and read-write shares use the default options.
 

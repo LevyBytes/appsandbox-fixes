@@ -121,6 +121,7 @@ static PFN_HcsGetComputeSystemProperties pfnGetProps;
 static PFN_HcsModifyComputeSystem      pfnModify;
 static PFN_HcsOpenComputeSystem        pfnOpen;
 static PFN_HcsGrantVmAccess           pfnGrantAccess;
+static PFN_HcsGrantVmAccess           pfnRevokeAccess;   /* HcsRevokeVmAccess, same signature */
 static PFN_HcsCreateEmptyGuestStateFile   pfnCreateVmgs;
 static PFN_HcsCreateEmptyRuntimeStateFile pfnCreateVmrs;
 static PFN_HcsEnumerateComputeSystems     pfnEnumSystems;
@@ -768,6 +769,7 @@ BOOL hcs_init(void)
     pfnModify    = (PFN_HcsModifyComputeSystem)GetProcAddress(g_hcs_dll, "HcsModifyComputeSystem");
     pfnOpen      = (PFN_HcsOpenComputeSystem)GetProcAddress(g_hcs_dll, "HcsOpenComputeSystem");
     pfnGrantAccess = (PFN_HcsGrantVmAccess)GetProcAddress(g_hcs_dll, "HcsGrantVmAccess");
+    pfnRevokeAccess = (PFN_HcsGrantVmAccess)GetProcAddress(g_hcs_dll, "HcsRevokeVmAccess");
     pfnCreateVmgs  = (PFN_HcsCreateEmptyGuestStateFile)GetProcAddress(g_hcs_dll, "HcsCreateEmptyGuestStateFile");
     pfnCreateVmrs  = (PFN_HcsCreateEmptyRuntimeStateFile)GetProcAddress(g_hcs_dll, "HcsCreateEmptyRuntimeStateFile");
     pfnEnumSystems = (PFN_HcsEnumerateComputeSystems)GetProcAddress(g_hcs_dll, "HcsEnumerateComputeSystems");
@@ -2009,6 +2011,13 @@ HRESULT hcs_modify_vm(VmInstance *instance, const wchar_t *request)
     if (!op) return E_OUTOFMEMORY;
     hr = pfnModify(instance->handle, op, request, NULL);
     return hcs_exec_and_wait(hr, op);
+}
+
+/* Remove the ACL entry HcsGrantVmAccess added for the VM (HcsRevokeVmAccess). */
+HRESULT hcs_revoke_vm_access(const wchar_t *vm_name, const wchar_t *path)
+{
+    if (!pfnRevokeAccess) return E_NOTIMPL;
+    return pfnRevokeAccess(vm_name, path);
 }
 
 /* Let the VM's worker process open a host path (HcsGrantVmAccess). */

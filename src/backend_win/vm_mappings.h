@@ -47,7 +47,7 @@ HRESULT asb_mappings_set(UINT64 vm_id, const AsbMapping *list, int count,
 int asb_core_protected_roots(wchar_t (*roots)[MAX_PATH], int max);
 
 /* Remove a deleted VM's mappings. */
-void asb_mappings_forget(UINT64 vm_id);
+BOOL asb_mappings_forget(UINT64 vm_id);   /* FALSE when the saved file could not be rewritten */
 
 /* Current state and reason text of mapping index for a VM. */
 AsbMappingState asb_mappings_state(UINT64 vm_id, int index, wchar_t *reason, size_t reason_chars);
