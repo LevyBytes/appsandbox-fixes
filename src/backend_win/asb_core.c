@@ -1401,6 +1401,9 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
         if (event == 0x00000001) {
             /* VM exited */
             if (!InterlockedCompareExchange((LONG *)&instance->running, FALSE, TRUE)) break;
+            /* First, before the slower stops below: an edit allowed once running is FALSE must
+               not drop the list whose folder access this revokes, and no state may stay active. */
+            asb_mappings_vm_stopped(instance->unique_id);
             instance->shutdown_requested = FALSE;
             instance->hyperv_video_off = FALSE;
             /* Re-deploy on next boot: the guest disk may change while stopped
@@ -1413,7 +1416,6 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
             vm_ssh_proxy_stop(instance);
             vm_agent_stop(instance);
             idd_probe_stop(instance);
-            asb_mappings_vm_stopped(instance->unique_id);
             asb_log(L"VM \"%s\" exited (event=0x%08X).", instance->name, event);
 
             asb_vm_cleanup_network(instance);
@@ -4039,6 +4041,9 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     }
 
     inst->running = FALSE;
+    /* running is now FALSE, so the exit callback returns early: reset mappings and revoke
+       folder access here, first, before an edit could change the list. */
+    asb_mappings_vm_stopped(inst->unique_id);
     inst->shutdown_requested = FALSE;
     asb_file_forget(inst->unique_id);
     asb_headless_forget(inst->unique_id);
@@ -4048,8 +4053,6 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     vm_ssh_proxy_stop(inst);
     vm_agent_stop(inst);
     idd_probe_stop(inst);
-    /* running is already FALSE, so the exit callback returns early: reset mappings here. */
-    asb_mappings_vm_stopped(inst->unique_id);
 
     asb_log(L"Force stopping VM \"%s\"...", inst->name);
     InterlockedExchange(&inst->shrink_clean, FALSE);
