@@ -31,6 +31,10 @@ static volatile LONG g_epoch;
 /* TRUE when the saved file exists but could not be read in full: nothing is saved then,
    since a save writes the whole file from the partial list. */
 static BOOL g_load_failed;
+/* Orders VM access grants with the stop's revoke: a grant happens only while its start is
+   live, under this lock, and a stop marks its start ended and revokes under it too. So no
+   grant outlives a stop, and no worker ever revokes (which could undo a later start's grant). */
+static SRWLOCK g_access_lock = SRWLOCK_INIT;
 
 /* ---- storage ---- */
 
@@ -178,6 +182,7 @@ void asb_mappings_vm_stopped(UINT64 vm_id)
     wchar_t hosts[ASB_MAX_MAPPINGS][MAX_PATH];
     int n = 0;
     VmInstance *vm;
+    AcquireSRWLockExclusive(&g_access_lock);
     AcquireSRWLockExclusive(&g_lock);
     {
         VmMappings *m = find_slot(vm_id, FALSE);
@@ -199,6 +204,7 @@ void asb_mappings_vm_stopped(UINT64 vm_id)
         if (slash && !wcsncpy_s(slash + 1, ARRAYSIZE(empty) - (slash + 1 - empty), L"vsmb-empty", _TRUNCATE))
             (void)hcs_revoke_vm_access(vm->name, empty);
     }
+    ReleaseSRWLockExclusive(&g_access_lock);
 }
 
 void asb_mappings_fail(UINT64 vm_id, const wchar_t *reason)
@@ -510,6 +516,18 @@ static VmInstance *live_vm(const ActivateArgs *a)
     return vm && vm->running && IsEqualGUID(&vm->runtime_id, &a->runtime) ? vm : NULL;
 }
 
+/* Grant the VM access to path only while this activation's start is live (see g_access_lock).
+   FALSE when the start has ended; *hr is the grant's result otherwise. */
+static BOOL grant_live(const ActivateArgs *a, const wchar_t *path, HRESULT *hr)
+{
+    VmInstance *vm;
+    AcquireSRWLockExclusive(&g_access_lock);
+    vm = live_vm(a);
+    if (vm) *hr = hcs_grant_vm_access(vm->name, path);
+    ReleaseSRWLockExclusive(&g_access_lock);
+    return vm != NULL;
+}
+
 /* At activation, the saved host folder must still be the same real folder outside App
    Sandbox's own folders: nothing may have replaced it with a link, or created an App
    Sandbox or VM folder inside it, since it was saved. */
@@ -717,7 +735,7 @@ static DWORD WINAPI activate_thread(void *param)
         slash = wcsrchr(empty, L'\\');
         if (slash && !wcsncpy_s(slash + 1, ARRAYSIZE(empty) - (slash + 1 - empty), L"vsmb-empty", _TRUNCATE) &&
             (CreateDirectoryW(empty, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) && empty_folder_ok(empty)) {
-            hr = hcs_grant_vm_access(vm->name, empty);
+            if (!grant_live(a, empty, &hr)) goto out;
             if (SUCCEEDED(hr)) {
                 json_escape_path(empty, empty_esc, ARRAYSIZE(empty_esc));
                 swprintf_s(request, ARRAYSIZE(request),
@@ -733,8 +751,6 @@ static DWORD WINAPI activate_thread(void *param)
             for (int i = 0; i < count; i++) set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
             goto out;
         }
-        /* A stop during these steps has already revoked; take back the grant made after it. */
-        if (!live_vm(a)) { (void)hcs_revoke_vm_access(vm_name, empty); goto out; }
     }
 
     for (int i = 0; i < count; i++) {
@@ -752,7 +768,7 @@ static DWORD WINAPI activate_thread(void *param)
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, why);
             continue;
         }
-        hr = hcs_grant_vm_access(vm->name, items[i].host_path);
+        if (!grant_live(a, items[i].host_path, &hr)) goto out;
         if (FAILED(hr)) ui_log(L"Mapped folder %s: VM access grant failed (0x%08X).", items[i].host_path, hr);
         json_escape_path(items[i].host_path, path_esc, ARRAYSIZE(path_esc));
         swprintf_s(request, ARRAYSIZE(request),
@@ -762,22 +778,18 @@ static DWORD WINAPI activate_thread(void *param)
                 ? L"{\"ReadOnly\":true,\"ShareRead\":true,\"CacheIo\":true,\"PseudoOplocks\":true}" : L"{}");
         hr = hcs_modify_vm(vm, request);
         if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && hr != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)) {
-            if (!live_vm(a)) { (void)hcs_revoke_vm_access(vm_name, items[i].host_path); goto out; }
             swprintf_s(reason, ARRAYSIZE(reason), L"The host could not share this folder with the VM (0x%08X).", hr);
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED, reason);
             continue;
         }
         /* Checked again once added: the VM is still this start, and the path still names the
            folder that was checked. Otherwise the share goes before the guest can bind it. */
-        /* A stop that ran meanwhile has already revoked access, so this worker revokes the
-           grant it made after that, besides removing its share. */
-        if (!live_vm(a)) { remove_share(vm, share); (void)hcs_revoke_vm_access(vm_name, items[i].host_path); goto out; }
+        if (!live_vm(a)) { remove_share(vm, share); goto out; }
         why[0] = 0;
         if (!host_still_valid(items[i].host_path, why, ARRAYSIZE(why)) || !folder_id(items[i].host_path, &attached) ||
             checked.VolumeSerialNumber != attached.VolumeSerialNumber ||
             memcmp(&checked.FileId, &attached.FileId, sizeof(checked.FileId))) {
             remove_share(vm, share);
-            (void)hcs_revoke_vm_access(vm_name, items[i].host_path);
             set_state(a->vm_id, a->generation, i, ASB_MAPPING_FAILED,
                       why[0] ? why : L"The host folder changed while it was being connected.");
             continue;

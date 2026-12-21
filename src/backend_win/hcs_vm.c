@@ -1990,12 +1990,14 @@ static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
     return hcs_find_enum_record_ex(vm_name, record, NULL);
 }
 
-/* 1 running, 0 confirmed not running (absent or another state), -1 the list could not be read. */
+/* 1 running; 0 confirmed not running: absent from a list that was read, or listed Stopped;
+   -1 anything else: the list could not be read, or the VM is paused or in a state not known. */
 int hcs_enum_running_state(const wchar_t *vm_name)
 {
     HcsBasicRecord record;
     BOOL listed;
-    if (hcs_find_enum_record_ex(vm_name, &record, &listed)) return record.state == HCS_BASIC_RUNNING;
+    if (hcs_find_enum_record_ex(vm_name, &record, &listed))
+        return record.state == HCS_BASIC_RUNNING ? 1 : record.state == HCS_BASIC_STOPPED ? 0 : -1;
     return listed ? 0 : -1;
 }
 
