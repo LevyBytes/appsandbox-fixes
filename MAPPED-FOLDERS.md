@@ -16,6 +16,8 @@ A new VM's disk location cannot be inside the host folder of any mapping.
 
 Two conditions are checked in the guest each time the VM starts, so a saved mapping can still fail then: the guest folder's parent folder must exist, and the guest folder, if it exists, must be empty.
 
+A mapping names a path, not a particular folder: whatever real folder is at that path when the VM starts is mapped, so a folder can be replaced without editing the mapping.
+
 The mappings are stored per VM in `%ProgramData%\AppSandbox\vms.cfg.mappings`.
 
 App Sandbox starts the guest setup over SSH once per start, so the VM needs SSH with the App Sandbox key. The folder contents travel over the virtual SMB device on VMBus, not over SSH. Each folder appears at its guest path once the VM has started and the key is deployed. While the VM runs, each mapping shows its state in the VM list: connecting, connected or failed with the reason.
